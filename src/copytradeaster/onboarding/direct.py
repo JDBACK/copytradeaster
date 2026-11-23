@@ -8,22 +8,28 @@ only after that commit and accounts are always persisted paused.
 
 from __future__ import annotations
 
-import ipaddress
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from decimal import Decimal
-from inspect import isawaitable
 from typing import Any
 from urllib.parse import urlsplit
 
 from eth_account import Account
-from eth_utils import is_address, to_checksum_address
 
-from copytradeaster.aster.models import AgentDTO
 from copytradeaster.aster.network_profile import is_official_combination
-from copytradeaster.aster.trading_api import AsterError
 from copytradeaster.domain.models import TradingIdentity
 from copytradeaster.logging_utils import get_logger
+from copytradeaster.onboarding.common import (
+    activate_account,
+    check_identity_conflict,
+    normalize_address,
+    read_signed_bundle,
+    validate_agent_permissions,
+    validate_master_not_same,
+    validate_signed_bundle,
+    validate_telegram_user_id,
+    verify_agent_with_client,
+)
 from copytradeaster.onboarding.errors import OnboardingError, OnboardingErrorCode
 from copytradeaster.onboarding.models import (
     AgentValidationSnapshot,
@@ -42,13 +48,13 @@ from copytradeaster.onboarding.providers import (
     EphemeralKeyProvider,
     OnboardingClientFactory,
     OnboardingStore,
-    SignedReadClient,
     maybe_await,
 )
 
 log = get_logger(__name__)
 
 EPHEMERAL_ACCOUNT_ID = "__onboarding_preflight__"
+_normalize_address = normalize_address
 
 
 class _PreparedOnboarding:
@@ -116,7 +122,12 @@ class DirectOnboardingService:
     async def onboard(self, request: DirectOnboardingRequest) -> DirectOnboardingResult:
         """Preflight, atomic commit, then paused runtime activation."""
         local = self._validate_local(request)
-        await self._check_conflict(local["telegram_user_id"], local["user_address"])
+        await check_identity_conflict(
+            self._store,
+            local["telegram_user_id"],
+            local["user_address"],
+            context="direct onboarding",
+        )
         prepared = await self._prepare_validated(local)
 
         payload = OnboardingCommit(
@@ -136,16 +147,7 @@ class DirectOnboardingService:
             raise OnboardingError(OnboardingErrorCode.COMMIT_FAILED) from None
         account_id = prepared.account_id
 
-        if self._activation is not None:
-            try:
-                activated = self._activation(account_id)
-                if isawaitable(activated):
-                    await activated
-            except Exception:
-                # The atomic row remains paused and can be activated on retry
-                # or during boot; never roll back a successful commit here.
-                log.error("direct onboarding runtime activation failed")
-                raise OnboardingError(OnboardingErrorCode.ACTIVATION_FAILED) from None
+        await activate_account(self._activation, account_id, context="direct onboarding")
 
         return DirectOnboardingResult(
             account_id=account_id,
@@ -174,21 +176,22 @@ class DirectOnboardingService:
         identity_provider = EphemeralIdentityProvider(EPHEMERAL_ACCOUNT_ID, identity)
         key_provider = EphemeralKeyProvider(EPHEMERAL_ACCOUNT_ID, local["signer_private_key"])
         try:
-            client_result = self._client_factory(identity_provider, key_provider)
-            client = await maybe_await(client_result)
+            client = await maybe_await(self._client_factory(identity_provider, key_provider))
         except Exception:
             log.error("direct onboarding client construction failed")
             raise OnboardingError(OnboardingErrorCode.SIGNED_READ_FAILED) from None
 
-        agent = await self._read_agent(client)
-        validation = validate_agent_permissions(
-            agent,
+        validation = await verify_agent_with_client(
+            client,
+            EPHEMERAL_ACCOUNT_ID,
             local["signer_address"],
             self._config,
             checked_at_ms=self._clock_ms(),
+            context="direct onboarding",
+            not_found_code=OnboardingErrorCode.AGENT_NOT_FOUND,
         )
-        bundle = await self._read_bundle(client)
-        self._validate_bundle(bundle)
+        bundle = await read_signed_bundle(client, EPHEMERAL_ACCOUNT_ID, context="direct onboarding")
+        validate_signed_bundle(bundle, expected_position_mode=self._config.expected_position_mode)
 
         return _PreparedOnboarding(
             account_id=local["account_id"],
@@ -200,38 +203,14 @@ class DirectOnboardingService:
             read_bundle=bundle,
         )
 
-    async def _check_conflict(self, telegram_user_id: int, user_address: str) -> None:
-        try:
-            conflict = await self._store.find_identity_conflict(telegram_user_id, user_address)
-        except Exception:
-            log.error("direct onboarding conflict check failed")
-            raise OnboardingError(OnboardingErrorCode.COMMIT_FAILED) from None
-        if conflict == "owner":
-            raise OnboardingError(OnboardingErrorCode.OWNER_CONFLICT)
-        if conflict in {"user", "address", "master"}:
-            raise OnboardingError(
-                OnboardingErrorCode.MASTER_ADDRESS
-                if conflict == "master"
-                else OnboardingErrorCode.USER_ADDRESS_CONFLICT
-            )
-        if conflict:
-            # The store may return an implementation-specific conflict marker;
-            # do not expose it to a user or treat it as permission to proceed.
-            raise OnboardingError(OnboardingErrorCode.USER_ADDRESS_CONFLICT)
-
     def _validate_local(self, request: DirectOnboardingRequest) -> dict[str, Any]:
         self._validate_testnet_url()
         if not isinstance(request, DirectOnboardingRequest):
             raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-        if (
-            isinstance(request.telegram_user_id, bool)
-            or not isinstance(request.telegram_user_id, int)
-            or request.telegram_user_id <= 0
-        ):
-            raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
+        validate_telegram_user_id(request.telegram_user_id)
 
-        user_address = _normalize_address(request.user_address)
-        declared_signer = _normalize_address(request.declared_signer_address)
+        user_address = normalize_address(request.user_address)
+        declared_signer = normalize_address(request.declared_signer_address)
         private_key = (
             request.signer_private_key.strip()
             if isinstance(request.signer_private_key, str)
@@ -246,14 +225,7 @@ class DirectOnboardingService:
         if derived_signer.lower() != declared_signer.lower():
             raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
 
-        master = self._config.master_user_address
-        if master:
-            try:
-                normalized_master = to_checksum_address(master.strip())
-            except Exception:
-                raise OnboardingError(OnboardingErrorCode.INVALID_CONFIG) from None
-            if user_address.lower() == normalized_master.lower():
-                raise OnboardingError(OnboardingErrorCode.MASTER_ADDRESS)
+        validate_master_not_same(user_address, self._config.master_user_address)
 
         try:
             account_id = stable_account_id(request.telegram_user_id)
@@ -277,142 +249,6 @@ class DirectOnboardingService:
             raise OnboardingError(OnboardingErrorCode.INVALID_CONFIG)
         if self._config.expected_position_mode not in {None, "ONE_WAY", "HEDGE"}:
             raise OnboardingError(OnboardingErrorCode.INVALID_CONFIG)
-
-    async def _read_agent(self, client: SignedReadClient) -> AgentDTO:
-        try:
-            return await client.agent(EPHEMERAL_ACCOUNT_ID)
-        except AsterError as exc:
-            log.warning("direct onboarding agent read failed code=%s", exc.code)
-            if exc.code in {-2015, -2016}:
-                raise OnboardingError(
-                    OnboardingErrorCode.AGENT_NOT_FOUND, exchange_code=exc.code
-                ) from None
-            raise OnboardingError(
-                OnboardingErrorCode.SIGNED_READ_FAILED, exchange_code=exc.code
-            ) from None
-        except Exception:
-            log.warning("direct onboarding agent read failed type=unknown")
-            raise OnboardingError(OnboardingErrorCode.SIGNED_READ_FAILED) from None
-
-    async def _read_bundle(self, client: SignedReadClient) -> SignedReadBundle:
-        try:
-            balances = tuple(await client.balance(EPHEMERAL_ACCOUNT_ID))
-            positions = tuple(await client.position_risk(EPHEMERAL_ACCOUNT_ID))
-            open_orders = tuple(await client.open_orders(EPHEMERAL_ACCOUNT_ID))
-            dual_side_position = await client.get_position_mode(EPHEMERAL_ACCOUNT_ID)
-            return SignedReadBundle(
-                balances=balances,
-                positions=positions,
-                open_orders=open_orders,
-                dual_side_position=bool(dual_side_position),
-            )
-        except AsterError as exc:
-            log.warning("direct onboarding signed read failed code=%s", exc.code)
-            raise OnboardingError(
-                OnboardingErrorCode.SIGNED_READ_FAILED, exchange_code=exc.code
-            ) from None
-        except Exception:
-            log.warning("direct onboarding signed read failed type=unknown")
-            raise OnboardingError(OnboardingErrorCode.SIGNED_READ_FAILED) from None
-
-    def _validate_bundle(self, bundle: SignedReadBundle) -> None:
-        if not bundle.is_flat:
-            raise OnboardingError(OnboardingErrorCode.ACCOUNT_NOT_FLAT)
-        if bundle.open_orders:
-            raise OnboardingError(OnboardingErrorCode.OPEN_ORDERS_PRESENT)
-        expected = self._config.expected_position_mode
-        if expected is not None and bundle.position_mode != expected:
-            raise OnboardingError(OnboardingErrorCode.POSITION_MODE_MISMATCH)
-
-
-def _normalize_address(value: str) -> str:
-    if not isinstance(value, str) or not value.strip() or not is_address(value.strip()):
-        raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-    try:
-        return to_checksum_address(value.strip())
-    except Exception:
-        raise OnboardingError(OnboardingErrorCode.INVALID_INPUT) from None
-
-
-def _ip_whitelist_text(value: str | list[str] | None) -> str:
-    if isinstance(value, str):
-        return " ".join(value.split())
-    if isinstance(value, list):
-        return " ".join(str(item).strip() for item in value if str(item).strip())
-    return ""
-
-
-def _parse_networks(value: str | Iterable[str] | None) -> list[ipaddress._BaseNetwork]:
-    if value is None:
-        return []
-    tokens = value.split() if isinstance(value, str) else [str(item).strip() for item in value]
-    out: list[ipaddress._BaseNetwork] = []
-    for token in tokens:
-        if not token:
-            continue
-        try:
-            out.append(ipaddress.ip_network(token, strict=False))
-        except ValueError:
-            return []
-    return out
-
-
-def _network_covers(candidate: ipaddress._BaseNetwork, expected: ipaddress._BaseNetwork) -> bool:
-    return candidate.version == expected.version and expected.subnet_of(candidate)
-
-
-def validate_agent_permissions(
-    agent: AgentDTO,
-    signer_address: str,
-    config: DirectOnboardingConfig,
-    *,
-    checked_at_ms: int,
-) -> AgentValidationSnapshot:
-    """Validate one signed Agent response and return its safe persisted snapshot.
-
-    Direct onboarding and later resume/status refreshes must enforce exactly
-    the same signer, permission, expiry, and whitelist policy.  Keeping this
-    pure check public avoids a second, subtly different validator in the
-    Stage 2 runtime adapter.
-    """
-    if not agent.agent_address or not agent.expired:
-        raise OnboardingError(OnboardingErrorCode.AGENT_INVALID)
-    try:
-        agent_address = _normalize_address(agent.agent_address)
-        expected_signer = _normalize_address(signer_address)
-    except OnboardingError:
-        raise OnboardingError(OnboardingErrorCode.AGENT_INVALID) from None
-    if agent_address.lower() != expected_signer.lower():
-        raise OnboardingError(OnboardingErrorCode.AGENT_SIGNER_MISMATCH)
-    if agent.can_read is not True:
-        raise OnboardingError(OnboardingErrorCode.AGENT_READ_PERMISSION)
-    if agent.can_perp_trade is not True:
-        raise OnboardingError(OnboardingErrorCode.AGENT_PERP_PERMISSION)
-    if agent.can_withdraw is not False:
-        raise OnboardingError(OnboardingErrorCode.AGENT_WITHDRAW_PERMISSION)
-    if int(agent.expired) <= checked_at_ms + config.expiry_safety_margin_ms:
-        raise OnboardingError(OnboardingErrorCode.AGENT_EXPIRED)
-
-    if config.require_agent_ip_whitelist:
-        agent_networks = _parse_networks(agent.ip_whitelist)
-        expected_networks = _parse_networks(config.expected_egress_ips)
-        if not agent_networks or not expected_networks:
-            raise OnboardingError(OnboardingErrorCode.AGENT_IP_WHITELIST)
-        if not all(
-            any(_network_covers(candidate, expected) for candidate in agent_networks)
-            for expected in expected_networks
-        ):
-            raise OnboardingError(OnboardingErrorCode.AGENT_IP_WHITELIST)
-
-    return AgentValidationSnapshot(
-        signer_address=expected_signer,
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=int(agent.expired),
-        ip_whitelist=_ip_whitelist_text(agent.ip_whitelist),
-        checked_at_ms=int(checked_at_ms),
-    )
 
 
 __all__ = [

@@ -1,0 +1,216 @@
+"""Authoritative follower REST snapshot reader (balance + positionRisk + scoped openOrders).
+
+Fetches ``position_risk()`` BEFORE ``open_orders()`` so scoped sweeps always
+cover ``requested_scope | open_position_symbols`` — preserving 100% protective
+stop visibility for account-budget checks while avoiding weight-40 unscoped
+``openOrders`` calls on the hot path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Collection
+from decimal import Decimal
+
+from copytradeaster.aster.trading_api import AsterClient
+from copytradeaster.domain.models import (
+    AccountState,
+    PositionKey,
+    PositionState,
+    PosSide,
+    ProtectiveOrder,
+    normalize_margin_type,
+)
+from copytradeaster.logging_utils import get_logger
+from copytradeaster.trading.leverage import LeverageManager
+
+log = get_logger(__name__)
+
+STOP_TYPES = ("STOP_MARKET", "STOP")
+TP_TYPES = ("TAKE_PROFIT_MARKET", "TAKE_PROFIT")
+SCOPED_OPEN_ORDERS_LIMIT = 40
+
+
+def bot_owned(order) -> bool:
+    """Follower orders owned by this engine use Executor's reserved prefix."""
+    return str(order.client_order_id).startswith("ct")
+
+
+def as_protective(order) -> ProtectiveOrder:
+    return ProtectiveOrder(
+        client_order_id=str(order.client_order_id),
+        order_id=int(order.order_id),
+        type=str(order.type),
+        side=order.side,
+        stop_price=order.stop_price,
+        reduce_only=bool(order.reduce_only),
+        close_position=bool(order.close_position),
+        working_type=str(order.working_type),
+        orig_qty=order.orig_qty,
+    )
+
+
+def pick_with_extras(orders: list, order_types: tuple[str, ...]):
+    """Newest protective order of the slot plus every duplicate beyond it."""
+    candidates = sorted(
+        (o for o in orders if o.type in order_types and bot_owned(o)),
+        key=lambda o: o.update_time,
+    )
+    if not candidates:
+        return None, ()
+    return as_protective(candidates[-1]), tuple(as_protective(o) for o in candidates[:-1])
+
+
+async def read_follower_snapshot(
+    account_id: str,
+    client: AsterClient,
+    *,
+    snapshot_scope: Collection[str] | None,
+    leverage: LeverageManager | None,
+    snapshot_observer: Callable[[AccountState], None] | None,
+) -> AccountState:
+    """Fetch authoritative follower balances, positions, and open protective orders."""
+    balances = await client.balance(account_id)
+    available = Decimal(0)
+    equity = Decimal(0)
+    for b in balances:
+        if b.asset == "USDT":
+            available = b.available_balance
+            equity = getattr(b, "balance", available) + getattr(b, "cross_un_pnl", Decimal(0))
+            break
+
+    # Fetch positionRisk FIRST (weight=5, all symbols) so scoped openOrders
+    # always covers every currently open follower position in addition to
+    # the requested scope.
+    risk_rows = await client.position_risk(account_id)
+    normalized_scope = (
+        {
+            str(symbol).strip().upper()
+            for symbol in snapshot_scope
+            if str(symbol or "").strip() and str(symbol or "").strip() != "*"
+        }
+        if snapshot_scope
+        else set()
+    )
+    if normalized_scope:
+        open_pos_symbols = {str(p.symbol).strip().upper() for p in risk_rows if p.position_amt != 0}
+        effective_scope = normalized_scope | open_pos_symbols
+        if len(effective_scope) < SCOPED_OPEN_ORDERS_LIMIT:
+            sorted_scope = sorted(effective_scope)
+            batches = await asyncio.gather(
+                *(client.open_orders(account_id, symbol=symbol) for symbol in sorted_scope)
+            )
+            orders = [
+                order
+                for symbol, batch in zip(sorted_scope, batches, strict=True)
+                for order in batch
+                if str(getattr(order, "symbol", symbol)).strip().upper() == symbol
+            ]
+        else:
+            orders = await client.open_orders(account_id)
+    else:
+        orders = await client.open_orders(account_id)
+
+    orders_by_symbol: dict[str, list] = {}
+    for o in orders:
+        orders_by_symbol.setdefault(o.symbol, []).append(o)
+
+    positions: dict[PositionKey, PositionState] = {}
+    leverages_by_symbol: dict[str, set[int]] = {}
+    margins_by_symbol: dict[str, set[str | None]] = {}
+    for p in risk_rows:
+        lev = int(p.leverage)
+        margin_type = normalize_margin_type(getattr(p, "margin_type", None))
+        margins_by_symbol.setdefault(p.symbol, set()).add(margin_type)
+        if lev > 0:
+            leverages_by_symbol.setdefault(p.symbol, set()).add(lev)
+        key = PositionKey(symbol=p.symbol, pos_side=p.position_side)
+        leg_orders = [
+            o
+            for o in orders_by_symbol.get(p.symbol, [])
+            if o.position_side in (key.pos_side, PosSide.BOTH)
+        ]
+        if p.position_amt == 0 and key.pos_side == PosSide.BOTH and not leg_orders:
+            continue
+        stop, extra_stops = pick_with_extras(leg_orders, STOP_TYPES)
+        tp, extra_tps = pick_with_extras(leg_orders, TP_TYPES)
+        positions[key] = PositionState(
+            key=key,
+            qty=p.position_amt,
+            entry_price=p.entry_price,
+            leverage=lev,
+            mark_price=p.mark_price,
+            liquidation_price=p.liquidation_price,
+            stop=stop,
+            take_profit=tp,
+            extra_stops=extra_stops,
+            extra_tps=extra_tps,
+            unrealized_profit=getattr(p, "un_realized_profit", Decimal(0)),
+            margin_type=margin_type,
+            isolated_margin=getattr(p, "isolated_margin", None),
+        )
+
+    conditional_types = STOP_TYPES + TP_TYPES
+    for o in orders:
+        if o.type not in conditional_types or not bot_owned(o):
+            continue
+        key = PositionKey(symbol=o.symbol, pos_side=o.position_side)
+        if key in positions:
+            continue
+        leg_orders = [
+            x for x in orders_by_symbol.get(o.symbol, []) if x.position_side == o.position_side
+        ]
+        stop, extra_stops = pick_with_extras(leg_orders, STOP_TYPES)
+        tp, extra_tps = pick_with_extras(leg_orders, TP_TYPES)
+        positions[key] = PositionState(
+            key=key,
+            qty=Decimal(0),
+            entry_price=Decimal(0),
+            leverage=0,
+            mark_price=Decimal(0),
+            liquidation_price=Decimal(0),
+            stop=stop,
+            take_profit=tp,
+            extra_stops=extra_stops,
+            extra_tps=extra_tps,
+        )
+
+    symbol_leverages = {
+        symbol: next(iter(values))
+        for symbol, values in leverages_by_symbol.items()
+        if len(values) == 1
+    }
+    symbol_margin_types = {
+        symbol: next(iter(values))
+        for symbol, values in margins_by_symbol.items()
+        if len(values) == 1 and None not in values
+    }
+    if leverage is not None and symbol_leverages:
+        leverage.observe(account_id, symbol_leverages)
+
+    state = AccountState(
+        account_id=account_id,
+        available_usdt=available,
+        equity_usdt=equity,
+        positions=positions,
+        symbol_leverages=symbol_leverages,
+        symbol_margin_types=symbol_margin_types,
+        open_orders=[o.model_dump() for o in orders],
+    )
+    if snapshot_observer is not None:
+        try:
+            snapshot_observer(state)
+        except Exception:  # noqa: BLE001 - presentation cannot break reconciliation
+            log.exception("follower snapshot observer failed account_id=%s", account_id)
+    return state
+
+
+__all__ = [
+    "SCOPED_OPEN_ORDERS_LIMIT",
+    "STOP_TYPES",
+    "TP_TYPES",
+    "as_protective",
+    "bot_owned",
+    "pick_with_extras",
+    "read_follower_snapshot",
+]

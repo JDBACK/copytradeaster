@@ -6,7 +6,7 @@ from cryptography.exceptions import InvalidTag
 from eth_account import Account
 
 from copytradeaster.credentials import crypto
-from copytradeaster.credentials.service import SqliteCredentials
+from copytradeaster.credentials.service import SqliteCredentials, credentials_aad
 from copytradeaster.storage.database import Database
 
 KEY32 = bytes(range(32))
@@ -73,11 +73,13 @@ async def test_blob_is_encrypted_json(db):
     row = await db.fetchone(
         "SELECT encrypted, algo FROM credentials WHERE account_id=?", ("copyc1",)
     )
-    assert row["algo"] == "AESGCM-v1"
+    assert row["algo"] == "AESGCM-v2"
     raw = bytes(row["encrypted"])
     with pytest.raises(UnicodeDecodeError):
         json.loads(raw)  # not plaintext
-    data = json.loads(crypto.decrypt(KEY32, raw))
+    with pytest.raises(InvalidTag):
+        crypto.decrypt(KEY32, raw)  # fails without account-bound AAD
+    data = json.loads(crypto.decrypt(KEY32, raw, aad=credentials_aad("copyc1")))
     assert data["signer_key"] == SIGNER_KEY
 
 

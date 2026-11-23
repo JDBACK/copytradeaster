@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Literal
 
 from copytradeaster.aster.models import BalanceDTO, OrderDTO, PositionDTO
 from copytradeaster.aster.network_profile import AsterNetworkProfile
@@ -221,6 +222,7 @@ class BuilderOnboardingConfig:
     base_url: str = "https://fapi.asterdex-testnet.com"
     trading_chain_id: int = 714
     registration_chain_id: int = 56
+    aster_chain: Literal["Mainnet", "Testnet"] = "Testnet"
     builder_address: str = ""
     builder_name: str = "copytradeaster"
     max_fee_rate: str = "0.0001"
@@ -242,6 +244,7 @@ class BuilderOnboardingConfig:
             "base_url": profile.rest_base_url,
             "trading_chain_id": profile.trading_chain_id,
             "registration_chain_id": profile.registration_chain_id,
+            "aster_chain": profile.aster_chain,
         }
         fields.update(overrides)
         return cls(**fields)  # type: ignore[arg-type]

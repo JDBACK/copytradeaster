@@ -28,11 +28,27 @@ _FILE_HANDLER = "file"
 _SAFE_FRAGMENT = re.compile(r"[^A-Za-z0-9_.:-]+")
 _ADDRESS = re.compile(r"(?i)^(?:0x)?[0-9a-f]{40}$")
 _HEX_ADDRESS_IN_MESSAGE = re.compile(r"(?i)(?<![0-9a-f])0x[0-9a-f]{40}(?![0-9a-f])")
+_EVM_SIG_IN_MESSAGE = re.compile(r"(?i)(?<![0-9a-f])(?:0x)?[0-9a-f]{130}(?![0-9a-f])")
 _HEX_SECRET_IN_MESSAGE = re.compile(r"(?i)(?<![0-9a-f])0x[0-9a-f]{64}(?![0-9a-f])")
-_URL_QUERY = re.compile(r"(?P<base>(?:https?://|/)[^\s?]+)\?[^\s]+", re.IGNORECASE)
+_BARE_HEX_SECRET_IN_MESSAGE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+_WS_LISTEN_KEY = re.compile(r"(?i)(wss?://[^\s/]+/ws/)([A-Za-z0-9_-]{16,})")
+_BOT_API_TOKEN = re.compile(r"bot\d{8,12}:[A-Za-z0-9_-]{30,}")
+_RAW_BOT_TOKEN = re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{35,}\b")
+_URL_QUERY = re.compile(
+    r"(?P<base>(?:(?:https?|wss?)://|/)[^\s?\"'<>]+)\?[^\s\"'<>]+", re.IGNORECASE
+)
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(?P<key>private[_ -]?key|api[_ -]?key|access[_ -]?token|token|"
-    r"signature|secret|listen[_ -]?key)\s*[:=]\s*(?P<value>[^\s,;&]+)"
+    r"(?i)(?<![A-Za-z0-9_])(?P<key>private[_ -]?key|api[_ -]?key|access[_ -]?token|token|"
+    r"signature|secret|listen[_ -]?key|x-telegram-init-data|init[_ -]?data|ticket|hash|"
+    r"user|signer)\s*[:=]\s*(?P<value>[^\s,;&\"'<>]+)"
+)
+_NETWORK_EXC_MODULE_PREFIXES = (
+    "httpx",
+    "httpcore",
+    "websockets",
+    "aiohttp",
+    "aiogram",
+    "copytradeaster.aster",
 )
 
 # These values are deliberately closed: a control audit record describes one
@@ -116,17 +132,34 @@ def get_logger(name: str = "copytradeaster") -> logging.Logger:
     return logging.getLogger(name)
 
 
-def _safe_fragment(value: Any, fallback: str = "unknown", limit: int = 80) -> str:
-    """Return a bounded non-secret identifier for an audit field."""
+def safe_fragment(value: Any, fallback: str = "unknown", limit: int = 80) -> str:
+    """Return a bounded non-secret identifier suitable for audit/log keys."""
     if isinstance(value, bool):
         return fallback
     if isinstance(value, int):
-        return str(value) if value > 0 else fallback
+        return str(value) if value != 0 else fallback
     text = str(value or "")
     if _ADDRESS.fullmatch(text.strip()):
         return "redacted"
     result = _SAFE_FRAGMENT.sub("_", text)[:limit].strip("_")
     return result or fallback
+
+
+def error_category(exc: BaseException, *, separator: str = "_") -> str:
+    """Map an exception to a secret-safe category (exchange code or class name)."""
+    code = getattr(exc, "code", None)
+    if code is not None:
+        if code == 0 and separator == ":":
+            return "aster"
+        return f"aster{separator}{safe_fragment(code, 'error')}"
+    return safe_fragment(type(exc).__name__, "error")
+
+
+def _safe_fragment(value: Any, fallback: str = "unknown", limit: int = 80) -> str:
+    """Audit helper: positive integers only for IDs, otherwise :func:`safe_fragment`."""
+    if isinstance(value, int) and not isinstance(value, bool) and value <= 0:
+        return fallback
+    return safe_fragment(value, fallback, limit)
 
 
 def _control_fixed(value: Any, allowed: frozenset[str], fallback: str = "unknown") -> str:
@@ -171,20 +204,49 @@ def _control_changed_fields(values: Any) -> tuple[str, ...]:
 
 
 def _redact_handler_message(message: str) -> str:
-    """Best-effort last line of defence for the persistent local sink.
+    """Best-effort last line of defence for console and persistent file sinks.
 
-    Call sites are still required to construct safe messages.  This filter
-    catches accidental URL/query and common credential assignment strings in
-    third-party or legacy log records before they reach our handlers.
+    Call sites are still required to construct safe messages.  This filter and
+    the secret-safe formatter catch accidental WebSocket listenKey URLs, signed
+    query strings, bot tokens, EVM signatures, raw 64-hex keys, wallet
+    addresses, and common credential assignments in both messages and
+    exception tracebacks before they reach stderr or disk.
     """
+    message = _WS_LISTEN_KEY.sub(r"\1<redacted>", message)
     message = _URL_QUERY.sub(r"\g<base>?<redacted>", message)
+    message = _BOT_API_TOKEN.sub("bot<redacted-bot-token>", message)
+    message = _RAW_BOT_TOKEN.sub("<redacted-bot-token>", message)
     message = _SECRET_ASSIGNMENT.sub(r"\g<key>=<redacted>", message)
-    # The application contract must never pass addresses or private keys to a
-    # logger.  These two narrow substitutions are only defense-in-depth for
-    # legacy/third-party records; they intentionally do not attempt to infer
-    # arbitrary secrets from opaque strings.
+    # Longest hex sequences first so 130-hex signatures are never partially
+    # rewritten by 64-hex or 40-hex patterns.
+    message = _EVM_SIG_IN_MESSAGE.sub("<redacted-sig>", message)
     message = _HEX_SECRET_IN_MESSAGE.sub("0x<redacted>", message)
+    message = _BARE_HEX_SECRET_IN_MESSAGE.sub("<redacted-hex64>", message)
     return _HEX_ADDRESS_IN_MESSAGE.sub("0x<redacted>", message)
+
+
+def _is_network_or_client_exception(exc: BaseException | None) -> bool:
+    seen: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        module = getattr(type(current), "__module__", "") or ""
+        if any(module.startswith(prefix) for prefix in _NETWORK_EXC_MODULE_PREFIXES):
+            return True
+        if (
+            getattr(current, "request", None) is not None
+            or getattr(current, "response", None) is not None
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+class _SecretSafeFormatter(logging.Formatter):
+    """Formatter that redacts the full rendered record (message + exc_text + stack_info)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_handler_message(super().format(record))
 
 
 class _SecretSafeHandlerFilter(logging.Filter):
@@ -201,6 +263,12 @@ class _SecretSafeHandlerFilter(logging.Filter):
             # message was cleaned.  Do not persist it through our sinks.
             record.exc_info = None
             record.exc_text = None
+            return True
+        if record.exc_info:
+            exc = record.exc_info[1] if isinstance(record.exc_info, tuple) else None
+            if _is_network_or_client_exception(exc):
+                record.exc_info = None
+                record.exc_text = None
         return True
 
 
@@ -309,7 +377,7 @@ def setup_logging(
     """
     root = logging.getLogger()
     root.setLevel(level.upper())
-    formatter = logging.Formatter(LOG_FORMAT)
+    formatter = _SecretSafeFormatter(LOG_FORMAT)
     _configure_console(root, formatter)
     _configure_file(root, formatter, log_path, max_bytes, backup_count)
     # httpx logs complete request URLs at INFO.  Signed Aster USER_DATA
@@ -422,9 +490,11 @@ __all__ = [
     "DEFAULT_LOG_BACKUP_COUNT",
     "DEFAULT_LOG_MAX_BYTES",
     "DEFAULT_LOG_PATH",
+    "error_category",
     "get_logger",
     "log_control_audit",
     "log_onboarding_audit",
     "redact",
+    "safe_fragment",
     "setup_logging",
 ]
