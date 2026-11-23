@@ -96,6 +96,9 @@ class _App:
         del reason
         self.reconcile_calls.append(account_id)
 
+    async def drain_master_deltas(self) -> None:
+        return None
+
     def follower_lifecycle(self, account_id: str):
         del account_id
 
