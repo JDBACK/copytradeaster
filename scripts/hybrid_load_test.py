@@ -36,6 +36,7 @@ from copytradeaster.domain.models import PosSide, Side, SymbolFilters
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
+    AgentValidationRepo,
     NonceStore,
     SettingsRepo,
 )
@@ -91,8 +92,12 @@ async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path)
         account_repo = AccountRepo(target)
         source_settings = SettingsRepo(source)
         target_settings = SettingsRepo(target)
+        source_validations = AgentValidationRepo(source)
+        target_validations = AgentValidationRepo(target)
         rows = await source.fetchall(
-            "SELECT id, role, label, user_address, enabled FROM accounts "
+            "SELECT id, role, label, user_address, enabled, identity_source, builder_address, "
+            "builder_name, builder_max_fee_rate, builder_agent_expires_at_ms, "
+            "builder_verified_at, builder_fee_policy FROM accounts "
             "WHERE COALESCE(execution_mode, 'REAL')='REAL' ORDER BY id"
         )
         if not any(str(row["id"]) == "main" for row in rows):
@@ -107,8 +112,20 @@ async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path)
                 execution_mode="REAL",
             )
             await target.execute_write(
-                "UPDATE accounts SET enabled=? WHERE id=?",
-                (int(row["enabled"]), account_id),
+                "UPDATE accounts SET enabled=?, identity_source=?, builder_address=?, "
+                "builder_name=?, builder_max_fee_rate=?, builder_agent_expires_at_ms=?, "
+                "builder_verified_at=?, builder_fee_policy=? WHERE id=?",
+                (
+                    int(row["enabled"]),
+                    str(row["identity_source"] or "direct"),
+                    row["builder_address"],
+                    row["builder_name"],
+                    row["builder_max_fee_rate"],
+                    row["builder_agent_expires_at_ms"],
+                    row["builder_verified_at"],
+                    row["builder_fee_policy"],
+                    account_id,
+                ),
             )
             cred_row = await source.fetchone(
                 "SELECT encrypted, algo, updated_at FROM credentials WHERE account_id=?",
@@ -132,6 +149,9 @@ async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path)
             policy = await source_settings.get_policy(account_id)
             if policy is not None:
                 await target_settings.upsert_policy(policy, account_id)
+            validation = await source_validations.get(account_id)
+            if validation is not None:
+                await target_validations.upsert(account_id, dict(validation))
     finally:
         await source.close()
         await target.close()
@@ -428,6 +448,13 @@ async def _cancel_master_order(
     raise RuntimeError(f"could not cancel master order {client_order_id}")
 
 
+def _observer_poll_interval(follower_count: int) -> float:
+    """Scale observer polling so 30-follower checks never starve App's request limiter."""
+    if follower_count <= 5:
+        return 0.5
+    return max(1.5, 0.1 * follower_count)
+
+
 async def _wait_until(predicate, timeout: float, description: str, interval: float = 0.15):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -453,22 +480,23 @@ async def _follower_state(
     await asyncio.gather(*(wait_for_generation(fr) for fr in app.followers))
     if not app._ingest_queue.empty():
         return False
-    checks = []
     for fr in app.followers:
         positions, orders = await asyncio.gather(
             fr.client.position_risk(fr.account_id, symbol),
             fr.client.open_orders(fr.account_id, symbol),
         )
         held = any(p.position_amt != 0 for p in positions)
-        protections = [
-            o
-            for o in orders
-            if o.type in {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
-        ]
-        checks.append(held == want_open)
+        if held != want_open:
+            return False
         if want_protection is not None:
-            checks.append(bool(protections) == want_protection)
-    return all(checks)
+            protections = [
+                o
+                for o in orders
+                if o.type in {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+            ]
+            if bool(protections) != want_protection:
+                return False
+    return True
 
 
 async def _follower_protection_complete(app, *, symbol: str = SYMBOL) -> bool:
@@ -511,6 +539,7 @@ async def _wait_follower_state_with_recovery(
     """Wait for fan-out and use the real master snapshot if WS delivery lags."""
     started = time.monotonic()
     recovered = False
+    poll_interval = _observer_poll_interval(len(app.followers))
     while time.monotonic() - started < timeout:
         if await _follower_state(app, want_open, want_protection, symbol=symbol):
             return
@@ -523,7 +552,7 @@ async def _wait_follower_state_with_recovery(
                 )
                 retry_stats["authoritative_recoveries"] += 1
                 recovered = True
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(poll_interval)
     raise TimeoutError(f"timed out waiting for {description}")
 
 

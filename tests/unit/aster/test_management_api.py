@@ -129,14 +129,81 @@ class TestApproveAgent:
 
 class TestApproveBuilder:
     @respx.mock
-    async def test_sends_max_fee_rate_and_signature(self):
+    async def test_sends_official_eip712_field_order_builder_name_and_valid_signature(self):
         route = respx.post(f"{BASE}/fapi/v3/approveBuilder").respond(json=APPROVE_OK)
-        client = make_client()
+        client = make_client(builder_address="0x" + "bb" * 20)
         await client.approve_builder("copyc1", max_fee_rate="0.0005")
-        sent = query_of(route.calls[0])
+        pairs = parse_qsl(urlsplit(str(route.calls[0].request.url)).query, keep_blank_values=True)
+        keys = [k for k, _ in pairs]
+        assert keys == [
+            "builder",
+            "maxFeeRate",
+            "builderName",
+            "asterChain",
+            "user",
+            "nonce",
+            "signature",
+            "signatureChainId",
+        ]
+        sent = dict(pairs)
+        assert sent["builder"].lower() == "0x" + "bb" * 20
         assert sent["maxFeeRate"] == "0.0005"
+        assert sent["builderName"] == "copytradeaster"
+        assert sent["asterChain"] == "Testnet"
         assert sent["signatureChainId"] == "56"
         assert sent["user"] == USER
+
+        # Recover MAIN_ADDRESS against official ApproveBuilder EIP-712 field order.
+        types = {
+            "ApproveBuilder": [
+                {"name": "Builder", "type": "string"},
+                {"name": "MaxFeeRate", "type": "string"},
+                {"name": "BuilderName", "type": "string"},
+                {"name": "AsterChain", "type": "string"},
+                {"name": "User", "type": "string"},
+                {"name": "Nonce", "type": "uint256"},
+            ]
+        }
+        msg = {
+            "Builder": sent["builder"],
+            "MaxFeeRate": sent["maxFeeRate"],
+            "BuilderName": sent["builderName"],
+            "AsterChain": sent["asterChain"],
+            "User": sent["user"],
+            "Nonce": int(sent["nonce"]),
+        }
+        typed = encode_typed_data(
+            domain_data={
+                "name": "AsterSignTransaction",
+                "version": "1",
+                "chainId": 56,
+                "verifyingContract": "0x0000000000000000000000000000000000000000",
+            },
+            message_types=types,
+            message_data=msg,
+        )
+        recovered = Account.recover_message(typed, signature="0x" + sent["signature"])
+        assert recovered == MAIN_ADDRESS
+
+    async def test_rejects_empty_builder_name_fail_closed(self):
+        import pytest
+
+        cfg = Settings(
+            _env_file=None,
+            encryption_key="ab" * 32,
+            builder_address="0x" + "bb" * 20,
+        ).model_copy(update={"builder_name": "   "})
+        client = ManagementClient(
+            http=httpx.AsyncClient(),
+            base_url=BASE,
+            limiter=RateLimits(10**9, 10**9, 10**9),
+            identities=FakeIdentities(),
+            keys=FakeKeys(main_key=MAIN_KEY),
+            nonces=FakeNonces(),
+            cfg=cfg,
+        )
+        with pytest.raises(ValueError, match="builder_name"):
+            await client.approve_builder("copyc1", max_fee_rate="0.0001")
 
     async def test_requires_main_key(self):
         client = make_client(with_main=False)

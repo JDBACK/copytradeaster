@@ -59,6 +59,8 @@ from copytradeaster.domain.models import RiskPolicy
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
+    AgentValidation,
+    AgentValidationRepo,
     NonceStore,
     SettingsRepo,
     TelegramUserRepo,
@@ -82,6 +84,7 @@ MAX_COUNT = 35
 DEFAULT_CONCURRENCY = 3
 MAX_CONCURRENCY = 5
 DEFAULT_AGENT_EXPIRY_DAYS = 180
+DEFAULT_MAX_ENTRY_DEVIATION_PCT = Decimal("0.05")
 DEFAULT_FAUCET_USDT = "1000"
 DEFAULT_FAUCET_ASTER = "1000"
 MIN_FUNDED_USDT = Decimal("100")
@@ -357,6 +360,17 @@ def _read_source_account_readonly(src_db: Path, account_id: str) -> dict[str, An
             "enabled, allow_new_entries FROM copy_settings WHERE account_id = ?",
             (account_id,),
         ).fetchone()
+        validation_row = None
+        has_validations = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_validations'"
+        ).fetchone()
+        if has_validations is not None:
+            validation_row = conn.execute(
+                "SELECT signer_address, can_read, can_perp_trade, can_withdraw, "
+                "expired_ms, ip_whitelist, status, checked_at, last_error_code "
+                "FROM agent_validations WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
         return {
             "account": dict(account_row),
             "credential": {
@@ -365,6 +379,7 @@ def _read_source_account_readonly(src_db: Path, account_id: str) -> dict[str, An
                 "updated_at": str(cred_row["updated_at"] or datetime.now(UTC).isoformat()),
             },
             "copy_settings": dict(settings_row) if settings_row is not None else None,
+            "agent_validation": dict(validation_row) if validation_row is not None else None,
         }
     finally:
         conn.close()
@@ -435,11 +450,18 @@ async def _clone_account_into_target(
             risk_percent=Decimal(str(raw_settings["risk_percent"])),
             max_leverage=int(raw_settings["max_leverage"]),
             max_entry_deviation_pct=Decimal(str(raw_settings["max_entry_deviation_pct"])),
-            risk_base=str(raw_settings.get("risk_base") or "available_balance"),
             enabled=bool(raw_settings.get("enabled", 1)),
             allow_new_entries=bool(raw_settings.get("allow_new_entries", 1)),
         )
-        await SettingsRepo(target_db).upsert_policy(policy, account_id)
+        await SettingsRepo(target_db).upsert_policy(
+            policy,
+            account_id,
+            risk_base=str(raw_settings.get("risk_base") or "available_balance"),
+        )
+
+    raw_validation = snapshot.get("agent_validation")
+    if raw_validation is not None:
+        await AgentValidationRepo(target_db).upsert(account_id, raw_validation)
 
     return ProvisionOutcome(
         account_id=account_id,
@@ -601,10 +623,15 @@ async def _verify_and_normalize(
 ) -> dict[str, Any]:
     """Step 4: signed /agent + /builder + /balance + /positionSide/dual normalization."""
     agent_dto = await client.agent(account_id)
-    if not agent_dto.can_perp_trade or agent_dto.can_withdraw:
+    if (
+        agent_dto.can_read is not True
+        or agent_dto.can_perp_trade is not True
+        or agent_dto.can_withdraw is not False
+    ):
         raise RuntimeError(
             f"unexpected agent permissions for {account_id}: "
-            f"can_perp_trade={agent_dto.can_perp_trade}, can_withdraw={agent_dto.can_withdraw}"
+            f"can_read={agent_dto.can_read}, can_perp_trade={agent_dto.can_perp_trade}, "
+            f"can_withdraw={agent_dto.can_withdraw}"
         )
 
     builder_verified = False
@@ -630,7 +657,36 @@ async def _verify_and_normalize(
         "position_mode": "HEDGE" if current_dual else "ONE_WAY",
         "multi_assets": multi_assets,
         "agent_expires_at_ms": agent_dto.expired,
+        "agent_dto": agent_dto,
     }
+
+
+def _build_agent_validation(
+    agent_dto: Any,
+    *,
+    signer_address: str,
+    default_expiry_ms: int,
+    checked_at: str,
+) -> AgentValidation:
+    ip_whitelist = getattr(agent_dto, "ip_whitelist", None)
+    if isinstance(ip_whitelist, list):
+        whitelist_text = ",".join(str(item).strip() for item in ip_whitelist if str(item).strip())
+    else:
+        whitelist_text = str(ip_whitelist or "")
+    expired_raw = getattr(agent_dto, "expired", None)
+    expired_ms = int(expired_raw) if expired_raw else default_expiry_ms
+    resolved_signer = str(getattr(agent_dto, "agent_address", None) or signer_address)
+    return AgentValidation(
+        signer_address=resolved_signer,
+        can_read=bool(getattr(agent_dto, "can_read", True)),
+        can_perp_trade=bool(getattr(agent_dto, "can_perp_trade", True)),
+        can_withdraw=bool(getattr(agent_dto, "can_withdraw", False)),
+        expired_ms=expired_ms,
+        ip_whitelist=whitelist_text,
+        status="VALID",
+        checked_at=checked_at,
+        last_error_code=None,
+    )
 
 
 async def _provision_one_follower(
@@ -645,6 +701,7 @@ async def _provision_one_follower(
     want_dual: bool,
     start_paused: bool,
     semaphore: asyncio.Semaphore,
+    max_entry_deviation_pct: Decimal = DEFAULT_MAX_ENTRY_DEVIATION_PCT,
 ) -> ProvisionOutcome:
     async with semaphore:
         await asyncio.sleep(random.uniform(0.15, 0.55))
@@ -667,6 +724,16 @@ async def _provision_one_follower(
                     expected_builder=cfg.builder_address,
                 )
                 if verified["usdt"] >= MIN_FUNDED_USDT:
+                    verified_at = datetime.now(UTC).isoformat()
+                    await AgentValidationRepo(db).upsert(
+                        account_id,
+                        _build_agent_validation(
+                            verified["agent_dto"],
+                            signer_address=identity.signer,
+                            default_expiry_ms=default_expiry_ms,
+                            checked_at=verified_at,
+                        ),
+                    )
                     return ProvisionOutcome(
                         account_id=account_id,
                         role="follower",
@@ -755,11 +822,20 @@ async def _provision_one_follower(
                 account_id,
             ),
         )
+        await AgentValidationRepo(db).upsert(
+            account_id,
+            _build_agent_validation(
+                verified["agent_dto"],
+                signer_address=identity.signer,
+                default_expiry_ms=default_expiry_ms,
+                checked_at=verified_at,
+            ),
+        )
         await SettingsRepo(db).upsert_policy(
             RiskPolicy(
                 risk_percent=Decimal("0.01"),
                 max_leverage=20,
-                max_entry_deviation_pct=Decimal("0.01"),
+                max_entry_deviation_pct=max_entry_deviation_pct,
                 enabled=True,
                 allow_new_entries=not start_paused,
             ),
@@ -861,6 +937,15 @@ def _parser() -> argparse.ArgumentParser:
         help="Seed newly provisioned followers with allow_new_entries=False.",
     )
     parser.add_argument(
+        "--max-entry-deviation-pct",
+        type=Decimal,
+        default=DEFAULT_MAX_ENTRY_DEVIATION_PCT,
+        help=(
+            "Max entry deviation fraction for newly provisioned followers "
+            f"(0 < val < 1, default {DEFAULT_MAX_ENTRY_DEVIATION_PCT})."
+        ),
+    )
+    parser.add_argument(
         "--report",
         type=Path,
         default=None,
@@ -881,6 +966,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     cfg = ensure_testnet_settings(Settings())
     if args.concurrency < 1 or args.concurrency > MAX_CONCURRENCY:
         raise ValueError(f"--concurrency must be in 1..{MAX_CONCURRENCY}, got {args.concurrency}")
+    max_entry_deviation_pct = Decimal(str(args.max_entry_deviation_pct))
+    if not (Decimal(0) < max_entry_deviation_pct < Decimal(1)):
+        raise ValueError(
+            f"--max-entry-deviation-pct must be in (0, 1), got {max_entry_deviation_pct}"
+        )
     scale_ids = plan_scale_account_ids(args.count, args.prefix)
     clone_specs = [parse_clone_spec(spec) for spec in args.clone_account]
     effective_position_mode = (args.position_mode or cfg.position_mode).upper()
@@ -907,6 +997,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             "builder_masked": mask_address(cfg.builder_address) if cfg.builder_address else None,
             "max_fee_rate": cfg.max_fee_rate if cfg.builder_address else None,
             "position_mode": effective_position_mode,
+            "max_entry_deviation_pct": str(max_entry_deviation_pct),
             "concurrency": args.concurrency,
             "clones": clone_preview,
             "planned_followers": scale_ids,
@@ -963,6 +1054,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                         want_dual=want_dual,
                         start_paused=args.paused,
                         semaphore=semaphore,
+                        max_entry_deviation_pct=max_entry_deviation_pct,
                     )
                     outcomes.append(outcome)
                 except Exception as exc:  # noqa: BLE001 - collect per-wallet errors for resumability
@@ -1005,6 +1097,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         "builder_masked": mask_address(cfg.builder_address) if cfg.builder_address else None,
         "max_fee_rate": cfg.max_fee_rate if cfg.builder_address else None,
         "position_mode": effective_position_mode,
+        "max_entry_deviation_pct": str(max_entry_deviation_pct),
         "total_outcomes": len(outcomes),
         "error_count": len(errors),
         "outcomes": [asdict(item) for item in sorted(outcomes, key=lambda o: o.account_id)],

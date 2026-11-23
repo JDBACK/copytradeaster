@@ -206,11 +206,17 @@ class ManagementClient:
         rate = _validate_builder_fee_rate(
             self._cfg.max_fee_rate if max_fee_rate is None else max_fee_rate
         )
-        params: dict = {
-            "maxFeeRate": rate,
-        }
-        if self._cfg.builder_address:
-            params["builder"] = self._cfg.builder_address
+        builder_address = (self._cfg.builder_address or "").strip()
+        builder_name = (self._cfg.builder_name or "").strip()
+        if not builder_name:
+            raise ValueError("builder_name must be non-empty for approve_builder")
+        # Official Aster V3 ApproveBuilder EIP-712 field order:
+        # builder, maxFeeRate, builderName (+ asterChain, user, nonce in _post_registration).
+        params: dict = {}
+        if builder_address:
+            params["builder"] = builder_address
+        params["maxFeeRate"] = rate
+        params["builderName"] = builder_name
         return await self._post_registration(
             account_id, "/fapi/v3/approveBuilder", params, weight=50
         )

@@ -30,6 +30,7 @@ from hybrid_load_test import (
     _compute_trigger_price,
     _follower_protection_complete,
     _live_mark_price,
+    _observer_poll_interval,
     _position,
     _preflight,
     _snap_down,
@@ -197,6 +198,7 @@ async def _cycle(
         ),
         stats,
     )
+    poll_interval = _observer_poll_interval(len(app.followers))
     await _wait_follower_state_with_recovery(
         app,
         main,
@@ -211,6 +213,7 @@ async def _cycle(
         lambda: _slots_match(app, symbol=symbol, stop_price=stop_price, tp_price=None),
         timeout,
         f"soak initial stop slots {cycle}",
+        interval=poll_interval,
     )
     initial_qty = await _follower_qty(app, symbol=symbol)
 
@@ -230,10 +233,17 @@ async def _cycle(
     )
 
     async def reduced() -> bool:
-        current = await _follower_qty(app, symbol=symbol)
-        return all(Decimal(0) < current[aid] < qty for aid, qty in initial_qty.items())
+        for fr in app.followers:
+            positions = await fr.client.position_risk(fr.account_id, symbol)
+            qty = sum(
+                (abs(p.position_amt) for p in positions if p.position_amt != 0),
+                Decimal(0),
+            )
+            if not (Decimal(0) < qty < initial_qty[fr.account_id]):
+                return False
+        return True
 
-    await _wait_until(reduced, timeout, f"soak follower reduce {cycle}")
+    await _wait_until(reduced, timeout, f"soak follower reduce {cycle}", interval=poll_interval)
     reduced_qty = await _follower_qty(app, symbol=symbol)
     if not await _follower_protection_complete(app, symbol=symbol):
         raise RuntimeError(f"incomplete protection after reduce, soak cycle {cycle}")
@@ -253,10 +263,17 @@ async def _cycle(
     )
 
     async def grown() -> bool:
-        current = await _follower_qty(app, symbol=symbol)
-        return all(current[aid] > qty for aid, qty in reduced_qty.items())
+        for fr in app.followers:
+            positions = await fr.client.position_risk(fr.account_id, symbol)
+            qty = sum(
+                (abs(p.position_amt) for p in positions if p.position_amt != 0),
+                Decimal(0),
+            )
+            if not (qty > reduced_qty[fr.account_id]):
+                return False
+        return True
 
-    await _wait_until(grown, timeout, f"soak follower grow {cycle}")
+    await _wait_until(grown, timeout, f"soak follower grow {cycle}", interval=poll_interval)
     if not await _follower_protection_complete(app, symbol=symbol):
         raise RuntimeError(f"incomplete protection after grow, soak cycle {cycle}")
 
@@ -285,6 +302,7 @@ async def _cycle(
         lambda: _slots_match(app, symbol=symbol, stop_price=moved_stop, tp_price=None),
         timeout,
         f"soak moved stop {cycle}",
+        interval=poll_interval,
     )
 
     tp_price = _compute_trigger_price(ref_price, filters.tick_size, direction=1, pct=tp_pct)
@@ -307,6 +325,7 @@ async def _cycle(
         lambda: _slots_match(app, symbol=symbol, stop_price=moved_stop, tp_price=tp_price),
         timeout,
         f"soak initial TP {cycle}",
+        interval=poll_interval,
     )
 
     moved_tp = _compute_trigger_price(ref_price, filters.tick_size, direction=1, pct=moved_tp_pct)
@@ -332,6 +351,7 @@ async def _cycle(
         lambda: _slots_match(app, symbol=symbol, stop_price=moved_stop, tp_price=moved_tp),
         timeout,
         f"soak moved TP {cycle}",
+        interval=poll_interval,
     )
 
     await _cancel_master_order(main, symbol, new_stop_coid, stats)
@@ -585,6 +605,7 @@ async def run(args: argparse.Namespace) -> dict:
             "stream_connect_count_final_runtime": app._stream_connect_count,
             "stream_reconnect_count_final_runtime": app._stream_reconnect_count,
             "ingest_dropped_final_runtime": app._ingest_dropped,
+            "metrics": app.metrics.snapshot(),
             "command_counts_before_cleanup": journal_health["status_counts"],
             "journal_health": journal_health,
             "in_flight_before_cleanup": journal_health["in_flight_count"],
@@ -601,6 +622,7 @@ async def run(args: argparse.Namespace) -> dict:
             "cycles": cycles,
             "events": events,
             "periodic_flat_audits": audits,
+            "metrics": app.metrics.snapshot() if app is not None else None,
             "error": f"{type(exc).__name__}: {exc}",
         }
         raise
