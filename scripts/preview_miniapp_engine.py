@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -35,8 +36,19 @@ PREVIEW_DB = Path("data/miniapp-preview.sqlite3")
 PROD_DB = Path("data/copytrade.sqlite3")
 
 
+def _chmod_sqlite_files(db_path: Path) -> None:
+    """Enforce owner-only 0600 permissions on SQLite DB and sidecar files (SEC-10)."""
+    for candidate in (
+        db_path,
+        db_path.with_name(db_path.name + "-wal"),
+        db_path.with_name(db_path.name + "-shm"),
+    ):
+        if candidate.exists():
+            os.chmod(candidate, 0o600)
+
+
 def _backup_sqlite(src_path: Path, dst_path: Path) -> None:
-    """Create a consistent point-in-time SQLite copy using SQLite backup API."""
+    """Create a consistent point-in-time SQLite copy with 0600 permissions."""
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     if dst_path.exists():
         dst_path.unlink()
@@ -45,6 +57,10 @@ def _backup_sqlite(src_path: Path, dst_path: Path) -> None:
         sidecar = dst_path.with_name(dst_path.name + suffix)
         if sidecar.exists():
             sidecar.unlink()
+
+    # Pre-create destination with 0600 before writing encrypted credential rows.
+    fd = os.open(dst_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
 
     src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
     try:
@@ -55,6 +71,7 @@ def _backup_sqlite(src_path: Path, dst_path: Path) -> None:
             dst_conn.close()
     finally:
         src_conn.close()
+    _chmod_sqlite_files(dst_path)
 
 
 def _settings(port: int) -> Settings:
@@ -70,23 +87,26 @@ def _settings(port: int) -> Settings:
         telegram_bot_token=None,
         telegram_notifications_enabled=False,
     )
-    if not settings.is_testnet:
+    if not settings.is_testnet or settings.allow_mainnet:
         sys.exit(
             "ERROR: preview_miniapp_engine can only be run against Aster Testnet.\n"
-            f"rest_base_url={settings.rest_base_url!r}, ws_user_base={settings.ws_user_base!r}"
+            f"rest_base_url={settings.rest_base_url!r}, ws_user_base={settings.ws_user_base!r}, "
+            f"allow_mainnet={settings.allow_mainnet!r}"
         )
     return settings
 
 
 async def main(account_id: str, port: int) -> None:
+    # Fail-closed testnet verification BEFORE copying production DB.
+    settings = _settings(port)
     if PROD_DB.exists():
         _backup_sqlite(PROD_DB, PREVIEW_DB)
         log.info("consistent database backup created at %s", PREVIEW_DB)
 
-    settings = _settings(port)
     db = Database(settings.db_path)
     await db.connect()
     await db.migrate()
+    _chmod_sqlite_files(settings.db_path)
 
     app = App(settings, db=db)
     composition = build_stage2_composition(app, admin_ids=[])

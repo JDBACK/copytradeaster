@@ -6,8 +6,8 @@ against the in-process ShadowExchange. The production coordinator, planner,
 executor and journal are shared by both paths.
 
 Safety properties:
-- refuses a non-testnet REST URL;
-- clones only encrypted REAL credentials into a run database;
+- refuses a non-testnet REST URL or allow_mainnet=True;
+- clones only encrypted REAL credentials into a 0600 run database;
 - never creates credentials for SHADOW rows;
 - refuses to start if real accounts are not flat and order-free;
 - always attempts cleanup of real and shadow accounts in ``finally``.
@@ -19,10 +19,11 @@ import argparse
 import asyncio
 import contextlib
 import json
+import os
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import ROUND_FLOOR, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 
 import httpx
@@ -31,7 +32,7 @@ from copytradeaster.aster.rate_limits import RateLimits
 from copytradeaster.aster.trading_api import AsterClient, AsterError, PlaceOrderRequest
 from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
-from copytradeaster.domain.models import PosSide, Side
+from copytradeaster.domain.models import PosSide, Side, SymbolFilters
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
@@ -40,12 +41,13 @@ from copytradeaster.storage.repositories import (
     SettingsRepo,
 )
 
-SYMBOL = "BTCUSDT"
-DEFAULT_QTY = Decimal("0.002")
-DEFAULT_STOP_DISTANCE = Decimal("500")
+SYMBOL = "SOLUSDT"
+DEFAULT_STOP_PCT = Decimal("0.04")
 DEFAULT_CYCLES = 100
 DEFAULT_FOLLOWERS = 30
-DEFAULT_TIMEOUT_S = 30.0
+DEFAULT_TIMEOUT_S = 60.0
+MIN_CYCLE_NOTIONAL_USDT = Decimal("25")
+PERCENT_PRICE_ERROR_CODE = -4131
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -53,17 +55,33 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-db", type=Path, default=None)
     parser.add_argument("--run-db", type=Path, default=None)
     parser.add_argument("--report", type=Path, default=None)
+    parser.add_argument("--symbol", type=str, default=SYMBOL)
     parser.add_argument("--followers", type=int, default=DEFAULT_FOLLOWERS)
+    parser.add_argument("--max-followers", type=int, default=None)
     parser.add_argument("--cycles", type=int, default=DEFAULT_CYCLES)
-    parser.add_argument("--quantity", type=Decimal, default=DEFAULT_QTY)
-    parser.add_argument("--stop-distance", type=Decimal, default=DEFAULT_STOP_DISTANCE)
+    parser.add_argument("--quantity", type=Decimal, default=None)
+    parser.add_argument("--stop-pct", type=Decimal, default=DEFAULT_STOP_PCT)
+    parser.add_argument("--stop-distance", type=Decimal, default=None)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
     return parser
+
+
+def _chmod_db_private(db_path: Path) -> None:
+    for candidate in (
+        db_path,
+        db_path.with_name(db_path.name + "-wal"),
+        db_path.with_name(db_path.name + "-shm"),
+    ):
+        if candidate.exists():
+            os.chmod(candidate, 0o600)
 
 
 async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path) -> None:
     if run_path.exists():
         raise RuntimeError(f"refusing to overwrite existing run database: {run_path}")
+    run_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(run_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.close(fd)
     source = Database(source_path)
     target = Database(run_path)
     await source.connect()
@@ -103,11 +121,13 @@ async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path)
     finally:
         await source.close()
         await target.close()
+    _chmod_db_private(run_path)
 
 
 async def _seed_shadow_followers(
     db_path: Path, total_followers: int, shadow_balance: Decimal = Decimal("1000")
 ) -> list[str]:
+    del shadow_balance
     db = Database(db_path)
     await db.connect()
     try:
@@ -148,6 +168,7 @@ async def _seed_shadow_followers(
         ]
     finally:
         await db.close()
+    _chmod_db_private(db_path)
 
 
 async def _real_account_ids(db_path: Path) -> list[str]:
@@ -187,7 +208,7 @@ async def _preflight(cfg: Settings, db_path: Path) -> dict[str, bool]:
     try:
         rows = await db.fetchall(
             "SELECT id FROM accounts WHERE COALESCE(execution_mode, 'REAL')='REAL' "
-            "AND (role='master' OR role='follower') ORDER BY id"
+            "AND enabled=1 AND (role='master' OR role='follower') ORDER BY id"
         )
         modes: dict[str, bool] = {}
         for row in rows:
@@ -210,8 +231,59 @@ def _snap_down(value: Decimal, tick: Decimal) -> Decimal:
     return (value / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
 
 
-async def _position(client, account_id: str) -> list:
-    return [p for p in await client.position_risk(account_id, SYMBOL) if p.position_amt != 0]
+def _snap_up(value: Decimal, step: Decimal) -> Decimal:
+    return (value / step).to_integral_value(rounding=ROUND_CEILING) * step
+
+
+async def _live_mark_price(client: AsterClient, symbol: str) -> Decimal:
+    positions = await client.position_risk("main", symbol)
+    for pos in positions:
+        if pos.mark_price and pos.mark_price > 0:
+            return pos.mark_price
+    marks = await client.mark_prices([symbol])
+    ticker = marks.get(symbol, Decimal(0))
+    if ticker <= 0:
+        raise RuntimeError(f"invalid live mark price for {symbol}: {ticker}")
+    return ticker
+
+
+def _auto_quantity(filters: SymbolFilters, mark_price: Decimal) -> Decimal:
+    """Choose a small quantity valid for open + 50% partial resize on any symbol."""
+    target_notional = max(MIN_CYCLE_NOTIONAL_USDT, filters.min_notional * Decimal("3"))
+    raw_qty = target_notional / mark_price
+    double_step = filters.step_size * 2
+    qty = _snap_up(max(raw_qty, filters.min_qty * 2), double_step)
+    half = _snap_down(qty / 2, filters.step_size)
+    if half < filters.min_qty:
+        qty = _snap_up(filters.min_qty * 2, double_step)
+    return qty
+
+
+def _compute_trigger_price(
+    reference_price: Decimal,
+    tick_size: Decimal,
+    *,
+    direction: int,
+    pct: Decimal,
+    absolute_distance: Decimal | None = None,
+) -> Decimal:
+    """Compute a tick-aligned SL (direction=-1) or TP (direction=+1) trigger price."""
+    if reference_price <= 0:
+        raise ValueError(f"reference_price must be positive, got {reference_price}")
+    if absolute_distance is not None:
+        raw = reference_price + (absolute_distance * direction)
+    else:
+        if pct <= 0 or pct >= Decimal("0.5"):
+            raise ValueError(f"trigger pct must be in (0, 0.5), got {pct}")
+        raw = reference_price * (Decimal(1) + pct * direction)
+    price = _snap_down(raw, tick_size)
+    if price <= 0:
+        raise ValueError(f"computed trigger price is non-positive: {price}")
+    return price
+
+
+async def _position(client, account_id: str, symbol: str = SYMBOL) -> list:
+    return [p for p in await client.position_risk(account_id, symbol) if p.position_amt != 0]
 
 
 def _unknown_order_error(exc: Exception) -> bool:
@@ -225,8 +297,14 @@ def _unknown_order_error(exc: Exception) -> bool:
     return exc.code == 0 and ("timeout" in message or "timed out" in message)
 
 
-async def _master_position_abs(client, account_id: str, position_side: PosSide) -> Decimal:
-    positions = await client.position_risk(account_id, SYMBOL)
+async def _master_position_abs(
+    client,
+    account_id: str,
+    position_side: PosSide,
+    *,
+    symbol: str = SYMBOL,
+) -> Decimal:
+    positions = await client.position_risk(account_id, symbol)
     return sum(
         (abs(p.position_amt) for p in positions if p.position_side == position_side),
         Decimal(0),
@@ -238,15 +316,18 @@ async def _submit_master_order(
     request: PlaceOrderRequest,
     retry_stats: dict[str, int],
 ) -> str:
-    """Submit a master order with outcome-unknown recovery.
+    """Submit a master order with outcome-unknown recovery and bounded -4131 retry.
 
     A timed-out HTTP response is not treated as a safe rejection. The order is
     queried first; market requests additionally reconcile the actual position
     and retry only the residual quantity, preventing an accidental duplicate
-    close/open.
+    close/open. Transient exchange -4131 (PERCENT_PRICE) rejections never fill
+    and retry with bounded backoff and a fresh clientOrderId.
     """
     current = request
-    before_abs = await _master_position_abs(client, "main", request.position_side)
+    before_abs = await _master_position_abs(
+        client, "main", request.position_side, symbol=request.symbol
+    )
     requested_abs = abs(request.quantity or Decimal(0))
     target_abs = (
         before_abs + requested_abs
@@ -257,7 +338,20 @@ async def _submit_master_order(
         try:
             order = await client.place_order("main", current)
             return order.client_order_id or current.new_client_order_id
-        except Exception as exc:  # noqa: BLE001 - classify only unknown outcomes below
+        except Exception as exc:  # noqa: BLE001 - classify transient/unknown outcomes below
+            if isinstance(exc, AsterError) and exc.code == PERCENT_PRICE_ERROR_CODE:
+                retry_stats["percent_price_retries"] = (
+                    retry_stats.get("percent_price_retries", 0) + 1
+                )
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.8 * (attempt + 1))
+                retry_stats["retries"] += 1
+                current = replace(
+                    current,
+                    new_client_order_id=f"{request.new_client_order_id}-p{attempt + 2}"[:36],
+                )
+                continue
             if not _unknown_order_error(exc):
                 raise
             retry_stats["unknown_outcomes"] += 1
@@ -271,7 +365,9 @@ async def _submit_master_order(
                     return found.client_order_id
                 if current.type != "MARKET":
                     continue
-                actual_abs = await _master_position_abs(client, "main", current.position_side)
+                actual_abs = await _master_position_abs(
+                    client, "main", current.position_side, symbol=current.symbol
+                )
                 if current.side == Side.BUY and actual_abs >= target_abs:
                     retry_stats["resolved_by_position"] += 1
                     return current.new_client_order_id
@@ -328,7 +424,13 @@ async def _wait_until(predicate, timeout: float, description: str, interval: flo
     raise TimeoutError(f"timed out waiting for {description}")
 
 
-async def _follower_state(app, want_open: bool, want_protection: bool | None = None) -> bool:
+async def _follower_state(
+    app,
+    want_open: bool,
+    want_protection: bool | None = None,
+    *,
+    symbol: str = SYMBOL,
+) -> bool:
     async def wait_for_generation(fr) -> None:
         await app.executor.wait_until_idle(fr.account_id)
         async with fr.lock:
@@ -340,8 +442,8 @@ async def _follower_state(app, want_open: bool, want_protection: bool | None = N
     checks = []
     for fr in app.followers:
         positions, orders = await asyncio.gather(
-            fr.client.position_risk(fr.account_id, SYMBOL),
-            fr.client.open_orders(fr.account_id, SYMBOL),
+            fr.client.position_risk(fr.account_id, symbol),
+            fr.client.open_orders(fr.account_id, symbol),
         )
         held = any(p.position_amt != 0 for p in positions)
         protections = [
@@ -355,12 +457,12 @@ async def _follower_state(app, want_open: bool, want_protection: bool | None = N
     return all(checks)
 
 
-async def _follower_protection_complete(app) -> bool:
+async def _follower_protection_complete(app, *, symbol: str = SYMBOL) -> bool:
     """Every live leg has one full bot protection under the exchange contract."""
     for fr in app.followers:
         positions, orders = await asyncio.gather(
-            fr.client.position_risk(fr.account_id, SYMBOL),
-            fr.client.open_orders(fr.account_id, SYMBOL),
+            fr.client.position_risk(fr.account_id, symbol),
+            fr.client.open_orders(fr.account_id, symbol),
         )
         for position in (p for p in positions if p.position_amt != 0):
             matching = [
@@ -390,15 +492,16 @@ async def _wait_follower_state_with_recovery(
     timeout: float,
     description: str,
     retry_stats: dict[str, int],
+    symbol: str = SYMBOL,
 ) -> None:
     """Wait for fan-out and use the real master snapshot if WS delivery lags."""
     started = time.monotonic()
     recovered = False
     while time.monotonic() - started < timeout:
-        if await _follower_state(app, want_open, want_protection):
+        if await _follower_state(app, want_open, want_protection, symbol=symbol):
             return
         if not recovered and time.monotonic() - started >= 8.0:
-            master_positions = await _position(main, "main")
+            master_positions = await _position(main, "main", symbol=symbol)
             if (want_open and master_positions) or (not want_open and not master_positions):
                 await app.projector.rebuild_full(main, "main")
                 await app.reconciler.reconcile(
@@ -408,6 +511,73 @@ async def _wait_follower_state_with_recovery(
                 recovered = True
         await asyncio.sleep(0.5)
     raise TimeoutError(f"timed out waiting for {description}")
+
+
+def _extract_command_symbol(payload_raw: str | None) -> str:
+    if not payload_raw:
+        return ""
+    try:
+        parsed = json.loads(payload_raw)
+    except ValueError:
+        return ""
+    return str(parsed.get("symbol") or "") if isinstance(parsed, dict) else ""
+
+
+async def _classify_journal_health(db: Database) -> dict[str, object]:
+    """Distinguish transient healed failures from unhealed failures and in-flight rows."""
+    rows = await db.fetchall(
+        "SELECT command_key, account_id, kind, payload, status, last_error, created_at, updated_at "
+        "FROM execution_commands ORDER BY created_at ASC, command_key ASC"
+    )
+    status_counts: dict[str, int] = {}
+    in_flight: list[dict[str, str]] = []
+    entries: list[dict[str, str]] = []
+    for row in rows:
+        status = str(row["status"])
+        status_counts[status] = status_counts.get(status, 0) + 1
+        entry = {
+            "command_key": str(row["command_key"]),
+            "account_id": str(row["account_id"]),
+            "kind": str(row["kind"]),
+            "symbol": _extract_command_symbol(row["payload"]),
+            "status": status,
+            "last_error": str(row["last_error"] or ""),
+            "updated_at": str(row["updated_at"]),
+        }
+        entries.append(entry)
+        if status in {"PENDING", "SENDING", "SUBMITTED", "UNKNOWN"}:
+            in_flight.append(entry)
+
+    healed_failures: list[dict[str, str]] = []
+    unhealed_failures: list[dict[str, str]] = []
+    for index, entry in enumerate(entries):
+        if entry["status"] != "FAILED":
+            continue
+        later = entries[index + 1 :]
+        healed = any(
+            candidate["status"] == "CONFIRMED"
+            and candidate["account_id"] == entry["account_id"]
+            and candidate["symbol"] == entry["symbol"]
+            and (
+                candidate["kind"] == entry["kind"]
+                or candidate["kind"] in {"MARKET_CLOSE", "CANCEL_ORDER"}
+            )
+            for candidate in later
+        )
+        if healed:
+            healed_failures.append(entry)
+        else:
+            unhealed_failures.append(entry)
+
+    return {
+        "status_counts": status_counts,
+        "in_flight_count": len(in_flight),
+        "healed_failure_count": len(healed_failures),
+        "unhealed_failure_count": len(unhealed_failures),
+        "in_flight": in_flight[:20],
+        "healed_failures": healed_failures[:20],
+        "unhealed_failures": unhealed_failures[:20],
+    }
 
 
 async def _cancel_all(client, account_id: str) -> None:
@@ -511,32 +681,45 @@ async def _audit(app) -> dict[str, object]:
 
 async def run(args: argparse.Namespace) -> dict[str, object]:
     cfg = Settings()
-    if "testnet" not in cfg.rest_base_url.lower():
-        raise RuntimeError(f"load run is testnet-only, got {cfg.rest_base_url!r}")
-    if args.followers <= 0 or args.cycles <= 0 or args.quantity <= 0:
-        raise ValueError("followers, cycles and quantity must be positive")
+    if not cfg.is_testnet or cfg.allow_mainnet:
+        raise RuntimeError(
+            f"load run is testnet-only, got rest_base_url={cfg.rest_base_url!r}, "
+            f"allow_mainnet={cfg.allow_mainnet!r}"
+        )
+    if args.followers <= 0 or args.cycles <= 0:
+        raise ValueError("followers and cycles must be positive")
+    if args.quantity is not None and args.quantity <= 0:
+        raise ValueError("quantity must be positive")
+    if args.max_followers is not None and args.max_followers < args.followers:
+        raise ValueError("--max-followers must be >= --followers")
+    symbol = args.symbol.upper().strip()
     source_db = args.source_db or cfg.db_path
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_db = args.run_db or Path("data") / f"hybrid-load-{stamp}.sqlite3"
     report_path = args.report or run_db.with_suffix(".json")
     await _clone_real_accounts(cfg, source_db, run_db)
-    real_ids = await _seed_shadow_followers(run_db, args.followers)
+    await _seed_shadow_followers(run_db, args.followers)
     original_modes = await _preflight(cfg, run_db)
-    del real_ids
 
+    effective_max_followers = (
+        args.max_followers
+        if args.max_followers is not None
+        else max(cfg.max_followers, args.followers)
+    )
     run_cfg = cfg.model_copy(
         update={
             "db_path": run_db,
+            "max_followers": effective_max_followers,
             "shadow_accounts_enabled": True,
             "shadow_auto_trigger_conditionals": False,
             "log_level": "WARNING",
-            "follower_snapshot_symbols": [SYMBOL],
+            "follower_snapshot_symbols": [symbol],
         }
     )
     from copytradeaster.app import App
 
     app = App(run_cfg)
-    # Per-command console notifications make 30-way runs unreadable; the JSON
+    # Per-command console notifications make multi-follower runs unreadable; the JSON
     # progress and durable journal remain the authoritative load evidence.
     app.coordinator._on_notify = None
     app.executor._on_confirmed = None
@@ -544,6 +727,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
     cycles: list[dict[str, object]] = []
     cleanup: dict[str, object] = {"errors": ["not-run"]}
     result: dict[str, object] = {
+        "symbol": symbol,
         "run_db": str(run_db),
         "cycles_requested": args.cycles,
         "cycles_completed": 0,
@@ -559,10 +743,17 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 f"follower count mismatch: expected {args.followers}, got {len(app.followers)}"
             )
         info = await app.master_client.exchange_info(force=True)
-        filters = info.tradable_filters()[SYMBOL]
-        quantity = _snap_down(args.quantity, filters.step_size)
-        if quantity < filters.min_qty or quantity * Decimal("65000") < filters.min_notional:
-            raise RuntimeError(f"quantity {quantity} does not pass {SYMBOL} filters")
+        filters = info.tradable_filters()[symbol]
+        live_mark = await _live_mark_price(app.master_client, symbol)
+        quantity = (
+            _snap_down(args.quantity, filters.step_size)
+            if args.quantity is not None
+            else _auto_quantity(filters, live_mark)
+        )
+        if quantity < filters.min_qty or quantity * live_mark < filters.min_notional:
+            raise RuntimeError(
+                f"quantity {quantity} @ mark {live_mark} does not pass {symbol} filters"
+            )
         hedge = await app.master_client.get_position_mode("main")
         position_side = PosSide.LONG if hedge else PosSide.BOTH
         main = app.master_client
@@ -571,6 +762,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             "resolved_by_query": 0,
             "resolved_by_position": 0,
             "partial_residuals": 0,
+            "percent_price_retries": 0,
             "retries": 0,
             "authoritative_recoveries": 0,
         }
@@ -583,7 +775,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             await _submit_master_order(
                 main,
                 PlaceOrderRequest(
-                    symbol=SYMBOL,
+                    symbol=symbol,
                     side=Side.BUY,
                     type="MARKET",
                     quantity=quantity,
@@ -594,16 +786,23 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 master_retry_stats,
             )
             await _wait_until(
-                lambda: _position(main, "main"),
+                lambda: _position(main, "main", symbol=symbol),
                 args.timeout,
                 f"main open cycle {cycle}",
             )
-            position = (await _position(main, "main"))[0]
-            stop_price = _snap_down(position.entry_price - args.stop_distance, filters.tick_size)
+            position = (await _position(main, "main", symbol=symbol))[0]
+            ref_price = position.mark_price if position.mark_price > 0 else position.entry_price
+            stop_price = _compute_trigger_price(
+                ref_price,
+                filters.tick_size,
+                direction=-1,
+                pct=args.stop_pct,
+                absolute_distance=args.stop_distance,
+            )
             live_stop_coid = await _submit_master_order(
                 main,
                 PlaceOrderRequest(
-                    symbol=SYMBOL,
+                    symbol=symbol,
                     side=Side.SELL,
                     type="STOP_MARKET",
                     quantity=abs(position.position_amt),
@@ -623,13 +822,11 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 timeout=args.timeout,
                 description=f"follower open/protection cycle {cycle}",
                 retry_stats=master_retry_stats,
+                symbol=symbol,
             )
-            if not await _follower_protection_complete(app):
+            if not await _follower_protection_complete(app, symbol=symbol):
                 raise RuntimeError(f"incomplete follower protection after open, cycle {cycle}")
 
-            # Corrective profile: real partial reduce and grow while the master
-            # trigger remains unchanged. Followers must stay protected after
-            # both transitions (closePosition or exact fixed quantity).
             resize_qty = _snap_down(abs(position.position_amt) / 2, filters.step_size)
             if resize_qty < filters.min_qty:
                 raise RuntimeError(
@@ -638,7 +835,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             await _submit_master_order(
                 main,
                 PlaceOrderRequest(
-                    symbol=SYMBOL,
+                    symbol=symbol,
                     side=Side.SELL,
                     type="MARKET",
                     quantity=resize_qty,
@@ -657,14 +854,15 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 timeout=args.timeout,
                 description=f"follower reduce/protection cycle {cycle}",
                 retry_stats=master_retry_stats,
+                symbol=symbol,
             )
-            if not await _follower_protection_complete(app):
+            if not await _follower_protection_complete(app, symbol=symbol):
                 raise RuntimeError(f"incomplete follower protection after reduce, cycle {cycle}")
 
             await _submit_master_order(
                 main,
                 PlaceOrderRequest(
-                    symbol=SYMBOL,
+                    symbol=symbol,
                     side=Side.BUY,
                     type="MARKET",
                     quantity=resize_qty,
@@ -682,26 +880,22 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 timeout=args.timeout,
                 description=f"follower grow/protection cycle {cycle}",
                 retry_stats=master_retry_stats,
+                symbol=symbol,
             )
-            if not await _follower_protection_complete(app):
+            if not await _follower_protection_complete(app, symbol=symbol):
                 raise RuntimeError(f"incomplete follower protection after grow, cycle {cycle}")
 
-            position = (await _position(main, "main"))[0]
-            stop_orders = await main.open_orders("main", SYMBOL)
+            position = (await _position(main, "main", symbol=symbol))[0]
+            stop_orders = await main.open_orders("main", symbol)
             live_stop = next((o for o in stop_orders if o.client_order_id == live_stop_coid), None)
             if live_stop is None:
                 raise RuntimeError(f"master stop disappeared before cancel, cycle {cycle}")
-            await _cancel_master_order(main, SYMBOL, live_stop.client_order_id, master_retry_stats)
-            # Existing follower protection is intentionally retained when the
-            # master removes its own stop (safety-first policy). The next real
-            # master close is the authoritative transition to flat; waiting
-            # for every background post-fill task here can otherwise delay the
-            # master close itself.
+            await _cancel_master_order(main, symbol, live_stop.client_order_id, master_retry_stats)
             await asyncio.sleep(0.5)
             await _submit_master_order(
                 main,
                 PlaceOrderRequest(
-                    symbol=SYMBOL,
+                    symbol=symbol,
                     side=Side.SELL,
                     type="MARKET",
                     quantity=abs(position.position_amt),
@@ -720,6 +914,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 timeout=args.timeout,
                 description=f"follower flat cycle {cycle}",
                 retry_stats=master_retry_stats,
+                symbol=symbol,
             )
             if app._ingest_dropped:
                 raise RuntimeError(f"master ingest dropped {app._ingest_dropped} events")
@@ -729,6 +924,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 print(
                     json.dumps(
                         {
+                            "symbol": symbol,
                             "progress": f"{cycle}/{args.cycles}",
                             "elapsed_s": round(elapsed, 3),
                             "real_followers": len(real_follower_ids),
@@ -739,16 +935,15 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                     flush=True,
                 )
 
-        command_rows = await app.db.fetchall(
-            "SELECT status, COUNT(*) AS n FROM execution_commands GROUP BY status"
-        )
-        command_counts = {str(row["status"]): int(row["n"]) for row in command_rows}
+        journal_health = await _classify_journal_health(app.db)
         final_audit = await _audit(app)
-        non_confirmed = {
-            status: count for status, count in command_counts.items() if status != "CONFIRMED"
-        }
-        if non_confirmed:
-            raise RuntimeError(f"non-confirmed execution journal rows: {non_confirmed}")
+        if journal_health["in_flight_count"] or journal_health["unhealed_failure_count"]:
+            raise RuntimeError(
+                "unhealed or in-flight execution journal rows: "
+                f"in_flight={journal_health['in_flight_count']}, "
+                f"unhealed_failures={journal_health['unhealed_failure_count']}, "
+                f"healed_failures={journal_health['healed_failure_count']}"
+            )
         dirty_accounts = {
             account_id: state
             for account_id, state in final_audit.items()
@@ -765,8 +960,11 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
 
         result = {
             "started_at": datetime.now(UTC).isoformat(),
+            "symbol": symbol,
+            "quantity": str(quantity),
             "rest_base_url": run_cfg.rest_base_url,
             "run_db": str(run_db),
+            "max_followers_effective": effective_max_followers,
             "followers_requested": args.followers,
             "followers_loaded": len(app.followers),
             "real_followers": real_follower_ids,
@@ -779,7 +977,8 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 "p95": percentile(0.95),
                 "max": max(elapsed_values),
             },
-            "command_counts_before_cleanup": command_counts,
+            "command_counts_before_cleanup": journal_health["status_counts"],
+            "journal_health": journal_health,
             "master_retry_stats": master_retry_stats,
             "shadow_signed_requests": app.shadow_exchange.signed_requests,
             "shadow_metrics": shadow_metrics,
@@ -796,13 +995,14 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
         if started:
             cleanup = await _cleanup(app, original_modes)
             try:
-                result["cleanup"] = cleanup  # type: ignore[name-defined]
-                result["audit_after_cleanup"] = await _audit(app)  # type: ignore[name-defined]
+                result["cleanup"] = cleanup
+                result["audit_after_cleanup"] = await _audit(app)
             except Exception as exc:  # noqa: BLE001
                 cleanup.setdefault("errors", []).append(f"final audit: {exc}")
             await app.stop()
         else:
             result = {
+                "symbol": symbol,
                 "run_db": str(run_db),
                 "cycles_requested": args.cycles,
                 "cycles_completed": 0,

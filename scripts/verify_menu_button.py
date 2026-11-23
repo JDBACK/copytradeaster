@@ -33,6 +33,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 API_TIMEOUT_S = 15
 BUTTON_TEXT = "ASTER COPY"
+_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+
+def _redact_secrets(text: str, token: str | None = None) -> str:
+    """Strip Telegram bot tokens from exception messages and stdout/stderr (SEC-12)."""
+    redacted = _BOT_TOKEN_RE.sub("bot<redacted>", text)
+    if token:
+        redacted = redacted.replace(token, "<redacted>")
+    return redacted
 
 
 def _read_token() -> str | None:
@@ -87,10 +96,16 @@ def _api(token: str, method: str, payload: dict | None = None) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=API_TIMEOUT_S) as response:
-        body = json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=API_TIMEOUT_S) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Bot API {method} request failed ({type(exc).__name__}): "
+            f"{_redact_secrets(str(exc), token)}"
+        ) from None
     if not body.get("ok"):
-        raise RuntimeError(f"Bot API {method} not ok: {body}")
+        raise RuntimeError(f"Bot API {method} not ok: {_redact_secrets(str(body), token)}")
     return body["result"]
 
 
@@ -115,7 +130,9 @@ def main(expected_url: str, fix: bool) -> int:
         try:
             state = _api(token, "getChatMenuButton", params)
         except Exception as exc:  # noqa: BLE001 — reported, never raised
-            print(f"{label}: CHECK FAILED ({type(exc).__name__}: {exc})")
+            print(
+                f"{label}: CHECK FAILED ({type(exc).__name__}: {_redact_secrets(str(exc), token)})"
+            )
             failed = True
             continue
         current = _button_url(state)
@@ -140,7 +157,9 @@ def main(expected_url: str, fix: bool) -> int:
                 },
             )
         except Exception as exc:  # noqa: BLE001 — reported, never raised
-            print(f"{label}: REPAIR FAILED ({type(exc).__name__}: {exc})")
+            print(
+                f"{label}: REPAIR FAILED ({type(exc).__name__}: {_redact_secrets(str(exc), token)})"
+            )
             failed = True
             continue
         # The Bot API answers SET ok:true but a get immediately afterwards can
@@ -152,7 +171,10 @@ def main(expected_url: str, fix: bool) -> int:
             try:
                 state = _api(token, "getChatMenuButton", params)
             except Exception as exc:  # noqa: BLE001 — reported, never raised
-                print(f"{label}: RECHECK FAILED ({type(exc).__name__}: {exc})")
+                print(
+                    f"{label}: RECHECK FAILED ({type(exc).__name__}: "
+                    f"{_redact_secrets(str(exc), token)})"
+                )
                 break
             if _button_url(state) == expected:
                 confirmed = True
