@@ -200,13 +200,12 @@ stop-loss budget, не модель гарантированного испол�
 
 ### `trading/`
 
-Главное прикладное ядро.
-- `coordinator` — запускает пересчёт для затронутых followers;
-- `planner` — сравнивает actual state с target state и строит минимальный набор действий;
-- `executor` — выполняет подготовленные действия через Aster;
+Главное прикладное ядро:
+- `coordinator` (фасад + `snapshot_reader`, `target_builder`, `external_close`, `post_execution`) — пересчёт затронутых followers; снимки сначала читают `positionRisk`, затем scoped `openOrders` (S1);
+- `planner` — сравнивает actual state с target state и строит минимальный DAG действий;
+- `executor` (+ `recovery`) — выполняет план через Aster и восстанавливает in-flight `UNKNOWN` при старте;
 - `reconciler` — повторно сверяет фактическое состояние и исправляет расхождения;
-- `leverage` — RAM control-plane плеча: кандидатный каталог + account-confirmed
-  состояние, фоновая сверка и preparation (см. §4 `risk/`).
+- `leverage`, `registry`, `master_boundary` (`DeltaDispatcher` с генерационной очередью, S2), `follower_lifecycle` — управление плечом, CoW-реестр и границы мастера/фолловеров.
 
 ### `storage/`
 
@@ -215,10 +214,9 @@ stop-loss budget, не модель гарантированного испол�
 Для этапов 1–2 достаточно SQLite + WAL. PostgreSQL нужен только когда появится реальная причина разделять процессы или возрастёт нагрузка.
 
 Для load-only проверки масштаба `accounts.execution_mode` может быть `REAL` или
-`SHADOW`. `SHADOW` rows не имеют credentials и направляются в локальный
-`aster/shadow.py`; режим разрешён только явным opt-in на testnet и не является
-production execution path. Миграции — упорядоченный список в
-`storage/database.py` (`MIGRATIONS`), репозитории — `storage/repositories.py`.
+`SHADOW` (`aster/shadow.py`, только opt-in на testnet). Миграции — в
+`storage/database.py` (`MIGRATIONS`, каталог/БД `0700`/`0600`), репозитории —
+фасад `storage/repositories.py` над `accounts`, `trading_repos`, `telegram_repos`, `onboarding_repos`, `sql_helpers`.
 
 History projection использует отдельный durable revision contract. Импорт fills и
 изменение complete coverage в одной транзакции повышают `facts_revision` и держат
@@ -238,8 +236,7 @@ restart и late backfill без отдельного accumulator-сервиса.
 
 Шифрование и получение signer credentials — для путей `onboarding/direct` и `onboarding/builder` (оба через `credentials/` + OnboardingStore; builder-commit несёт `identity_source=builder` со snapshot).
 
-Приватные signer keys в БД хранятся только зашифрованными (AESGCM, ключ вне БД:
-`CT_ENCRYPTION_KEY`). Реализация: `credentials/service.py` + `credentials/crypto.py`.
+Приватные signer keys и `builder_onboarding_attempts` в БД шифруются `AESGCM-v2` с AAD-привязкой (`CT_ENCRYPTION_KEY`, чтение `AESGCM-v1` сохранено как переходный fallback; `credentials/service.py` кэширует `signer_address`). Реализация: `credentials/crypto.py`.
 
 Асимметрия Builder-пути (этап 3): при комбинированном ApproveAgent (builder-поля внутри одного user-signed POST `/fapi/v3/approveAgent`, `signature_plan=combined_approve_agent`; отдельного POST approveBuilder в Mini App-флоу нет) сгенерированный signer-ключ шифруется и персистится в `credentials/` после успешного commit, а главный приватный ключ пользователя в backend никогда не передаётся и не сохраняется. До момента commit промежуточное состояние онбординга хранится в таблице `builder_onboarding_attempts` (состояния: `PREPARED -> APPROVAL_SENT -> APPROVED -> COMMITTED`).
 
@@ -304,27 +301,13 @@ enum в безопасный actionable copy.
 
 ### `miniapp/`
 
-Транспорт Mini App. `miniapp/server.py` — aiohttp на `/miniapp/`: 27 POST
-`/miniapp/api/*` с HMAC-проверкой Telegram initData, dev-сессия только при
-`CT_MINIAPP_DEV_UNSIGNED` и явном `CT_MINIAPP_DEV_USER_ID` (и то и другое
-проверяется fail-closed), статика собранного Vite-бандла и security-заголовки.
-`miniapp/live.py` — live-презентация: single-use ticket (TTL 20 c), GET
-`/miniapp/api/live` WebSocket, account-scoped bounded latest-wins hub с
-per-process `epoch`, private-стрим на каждый published REAL follower
-(coalesced REST re-snapshot) и один общий public mark-price стрим с
-посимвольным REST-fallback'ом (`premiumIndex`, weight 10). Бизнес-логики здесь
-нет: хендлеры знают только `UserApplicationService` и typed public codes.
-Frontend (`miniapp/`, карта — `miniapp/AGENTS.md`) держит session-scoped
-live-клиент, читает инвалидации тем же weak/strong-контрактом ресурсов и никогда
-не считает live-событие authoritative источником торгового состояния.
+Транспорт Mini App. `miniapp/server.py` (фасад с 27 POST `/miniapp/api/*` + `transport.py`, `handlers_read.py`, `handlers_write.py`, `ws.py`): строгий HMAC `initData`, loopback/no-proxy dev-сессия (`CT_MINIAPP_DEV_UNSIGNED`, fail-closed), статика Vite-бандла, security-заголовки (CSP `frame-ancestors`, HSTS, `Permissions-Policy`, `CORP`, `no-store` на `/miniapp/api/*`, в т.ч. на `HTTPException`), dotfile `404`, `Host`-allowlist и tiered HTTP rate-limit.
+`miniapp/live.py` (+ `live_hub.py`, `live_quotes.py`): single-use tickets (per-user cap), GET `/miniapp/api/live` WebSocket с **first-frame auth**, account-scoped bounded latest-wins hub (`epoch`, `4003`-эвикция при отзыве/disconnect), **on-demand** private-стримы REAL-фолловеров (только при активных подписчиках, idle detach) и общий public mark-price стрим с посимвольным REST-fallback (`premiumIndex`, weight 10). Хендлеры знают только `UserApplicationService` и typed codes.
+Frontend (`miniapp/`, карта — `miniapp/AGENTS.md`) держит session-scoped live-клиент, слабые/сильные чтения ресурсов и никогда не трактует live-событие как торговый источник.
 
 ### `application/` и `telegram/`
 
-`UserApplicationService` — единая бизнес-граница для Telegram Bot и Mini
-App: authorization/ownership, dashboard/status, direct credentials, risk,
-pause/resume, notifications, account lifecycle и admin controls. Concrete
-`AppStage2RuntimeAdapter` связывает её с готовым Stage 1 core; Telegram handlers
-зависят только от `ApplicationProtocol`.
+`UserApplicationService` (фасад `service.py` + 9 субмодулей, `dto/`, `adapters_{onboarding,runtime}.py`) — единая бизнес-граница для Telegram Bot и Mini App: authorization/ownership, dashboard/status, direct (testnet-only) и Builder onboarding, risk, pause/resume (с `drain_master_deltas`), notifications, account lifecycle (`evict_user`/`evict_account` при отзыве/disconnect) и admin controls. Concrete `AppStage2RuntimeAdapter` связывает её с ядром; Telegram (`telegram/menu/`, `routers/admin.py`, `flow.py`, `confirmations.py`) зависит только от `ApplicationProtocol`.
 
 Follower может менять только `risk_percent`. Leverage caps и entry-deviation
 остаются legacy storage/runtime полями для совместимости, но application
@@ -903,16 +886,11 @@ Live mode остаётся внутри существующего asyncio-пр�
 
 1. process-local `FollowerSnapshotStore` хранит только последний нормализованный
    `AccountState`, UTC `captured_at` и monotonic revision на account;
-2. follower private streams дают быстрый сигнал переснять REST state, но никогда
-   не мутируют trading target напрямую;
-3. `MiniAppLiveHub` публикует authenticated browser-клиентам только безопасные
-   resource invalidations/health/revisions через bounded latest-wins queues;
-4. frontend live client перечитывает существующие application DTO слабым запросом
-   из общего cache и сохраняет last-good DTO во время reconnect.
+2. **on-demand** follower private streams открываются при первом активном WS-подписчике аккаунта и отключаются по idle TTL (нулевой вес для headless followers), переснимая REST state без мутации trading target;
+3. `MiniAppLiveHub` публикует authenticated browser-клиентам безопасные invalidations/health/revisions через bounded latest-wins queues и поддерживает немедленную эвикцию `4003` (`evict_user`/`evict_account`);
+4. frontend live client перечитывает application DTO слабым запросом из общего cache и сохраняет last-good DTO во время reconnect.
 
-WebSocket handshake не передаёт Telegram `initData` в URL. Сначала
-аутентифицированный POST выдаёт short-lived single-use opaque ticket, затем GET
-upgrade атомарно его поглощает. User/account scope определяется сервером.
+WebSocket handshake не передаёт ни `initData`, ни `?ticket=` в URL (`?ticket=` отвергается HTTP `400`, чужой `Origin` — `403`). Сначала `POST /miniapp/api/live-ticket` выдаёт short-lived single-use opaque ticket (per-user cap `8`), затем клиент открывает `GET /miniapp/api/live` и шлёт first-frame `{"type":"auth","ticket":"..."}` (таймаут `5 c`, `max_msg_size=1024`, `5 c` send timeout). Коды закрытия: `4001` (auth fail/replay/timeout), `4003` (revoked/disconnected), `4009` (превышен per-user cap `4`, вытеснен старейший), `1008` (post-auth кадр клиента). HTML/API ответы отдают CSP `frame-ancestors`, HSTS (при HTTPS), `Permissions-Policy`, `CORP` и `Cache-Control: no-store` на `/miniapp/api/*` (включая `HTTPException`).
 
 Порядок freshness:
 

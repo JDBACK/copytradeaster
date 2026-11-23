@@ -29,7 +29,7 @@ main.tsx -> App.tsx Phase machine (gate|wizard|attempt_recovery|success|home)
   -> onboarding onConnected or session->home opens one MiniAppResources owner per session generation; success reuses it, home mounts AppShell with it
   -> AppShell (navigation.ts RouteState tab + nested[] stack) shares that owner
   -> screens/resources -> api.ts -> 27 POST /miniapp/api/* -> UserApplicationService
-  -> live.ts (one client per owner) -> POST /miniapp/api/live-ticket -> GET /miniapp/api/live (WebSocket)
+  -> live.ts (one client per owner) -> POST /miniapp/api/live-ticket -> GET /miniapp/api/live WS (first-frame `{"type":"auth","ticket":...}`)
      -> resource invalidation -> weak cache read of the active screen -> resources.ts -> api.ts
 ```
 
@@ -84,7 +84,7 @@ main.tsx -> App.tsx Phase machine (gate|wizard|attempt_recovery|success|home)
 | `screens/TradeListScreen.tsx` / `screens/TradeDetailScreen.tsx` | S3 history lists, independent fills/events pagination, grouped executions, owned split choice and stale/partial detail states |
 | `components/PositionSummaryCard.tsx` / `TradeSummaryCard.tsx` / `TradeEventRow.tsx` | S3 position, trade and event presentation |
 | `useResource.ts` | `useSyncExternalStore` subscription/activation bridge over `MiniAppResources`; StrictMode-safe shared reads + foreground/TTL + bounded self-heal retry (the ladder restarts only when a read actually landed: a retry clears the error slot, and resetting on that pinned every attempt at 1 s) + `useLiveSnapshot` (rail state for screens) + `useTransportStale` (error or live-stale, never a routine re-read) |
-| `live.ts` | Session-scoped live client: ticket → WebSocket, epoch-aware revision watermark, gap reconciliation, backoff reconnect with a silence grace before anything is shown, heartbeat/stale deadline, resource invalidation |
+| `live.ts` | Session-scoped live client: first-frame auth (`{"type":"auth","ticket":...}`, no `?ticket=`), close codes `4001`/`4003`/`4009`/`1008`, `established`-gated `revisionGap`, epoch watermark, backoff reconnect, heartbeat/stale deadline, resource invalidation |
 | `liveStatus.ts` | Pure rail copy: `LIVE`/`Подключаем`/`Восстанавливаем связь…`/`Нет связи · N сек назад` |
 | `pullToRefresh.ts` | Pure damped pull tracker: slop, threshold, ownership rules, release/cancel semantics. The app's only manual refresh path |
 | `usePaging.ts` | Paging feedback bound to the tap: "Загружаем…"/disabled only while the user's own `more()` call runs, so a background re-read never repaints the control |
@@ -92,13 +92,14 @@ main.tsx -> App.tsx Phase machine (gate|wizard|attempt_recovery|success|home)
 | `trustSteps.ts` | Connection-step copy for Home/Status/wizard (`Кошелёк`/`Agent`/`Builder`/`Сверка`), one source instead of three literals |
 | `resourceScopeContext.ts` | Connected-session owner context for direct screen-owned paths such as Activity so auth loss still hits the hard session boundary |
 | `settingsPrefetch.ts` | Settings-only bounded speculative queue: max two concurrent weak reads; click priority/join; no hidden signed refresh |
-| `wallet.ts` | Adapters: injected EIP-1193 first, lazy WalletConnect second; BSC-56 signing domain; typed `WalletError` (`VITE_WC_PROJECT_ID`) |
+| `wallet.ts` | Adapters: injected EIP-1193 first, lazy WalletConnect second (`resolveWalletAdapter`), BSC-56 domain, WYSIWYS `validateApproveAgentTypedData`, typed `WalletError` (`VITE_WC_PROJECT_ID`) |
 | `telegram.ts` | Sole Telegram wrapper: initData, setup, haptics, close, closing-confirm, BackButton registry, vertical-swipe handoff (Bot API 7.7+, optional) |
 | `errors.ts` | Server-code → Russian `{title,hint}` map + FALLBACK; never leaks raw payloads |
 | `types.ts` | DTO mirrors of backend `application/models.py` (session/dashboard/positions/activity+feed/risk+preview/notifications/status/confirmation/builder+reauthorize/account-builder/trade history+events/overview/resume) |
 | `wizard.ts` | Pure onboarding machine: wallet→review→signing→sync + trust-rail index |
 | `accountBuilder.ts` | Shared verdict (verified-only), state/reason copy, local-only disconnect copy |
-| `revalidate.ts` | Unused warm-activation primitive (no callers; Activity reads via `useHistory` over HistoryResources): active-only TTL/invalidation/foreground edges, busy guard, retry/revalidate split; `HOME_REVALIDATE_MS` reused as `useResource` TTL, `ACTIVITY_REVALIDATE_MS` covered by keep-alive tests; resource-backed screens use `useResource` |
+| `mutationLocks.ts` / `useMutation.ts` / `useSelfHeal.ts` / `statusTones.ts` | Extracted session-scoped `MutationLockStore` (replaces legacy `createToggleGate`), shared unknown-mutation strong-reconciliation hook, self-heal retry ladder, and shared tone tokens |
+| `useShellNavigation.ts` / `components/icons.tsx` / `riskRulerController.ts` / `useAccountBuilderActions.ts` | Extracted shell nav/BackButton/Sheet hook, inline SVG icon set, RiskRuler drag/settle controller, and AccountBuilder wallet-matched action hook |
 | `screens/BuilderWizard.tsx` | Onboarding screen: resolveAdapter → prepare → one combined `approveAgent` signature → submit |
 | `screens/AccountBuilderScreen.tsx` | Read-only attestation: seq-guarded refresh, backend-gated reauthorize, local-only disconnect |
 
@@ -113,7 +114,7 @@ main.tsx -> App.tsx Phase machine (gate|wizard|attempt_recovery|success|home)
 | `SettingsScreen.tsx` (+`settingsView.ts`) | READ-ONLY capability list; bounded Settings prefetch (weak, max-2); navigation only | — (routes to nested) |
 | `NotificationsScreen.tsx` (+`notificationsView.ts`) | MUTATES single toggle (`role=switch`), server-confirmed flip + double-tap gate | `notifications`, `notifications/enabled` |
 | `SystemStatusScreen.tsx` (+`systemStatus.ts`) | READ-ONLY status slice, seq-guarded refresh, transport-stale honesty | `status` |
-| `components/ui.tsx` | Shared `Brand/TrustRail/Sheet/Row/ErrorBox` (+ inline SVG icons) | — |
+| `components/ui.tsx` | Shared `AccountBrand` (dynamic `environment` badge)/`TrustRail`/`Sheet`/`Row`/`ErrorBox` | — |
 | `components/RiskRuler.tsx` | Snap-strip control: native touch/trackpad inertia, mouse drag w/ pointer capture, gated wheel, interruptible settle animator, scrollend+fallback settle, rate-limited selection haptics, save freeze | — |
 | `components/LiveStatus.tsx` | Transport rail; renders only for the `stale` verdict (channel silent past its deadline). Healthy, connecting and reconnecting states render nothing. The verdict sits in `role="status"` and is announced once; the per-second age is a sibling outside that region, because inside it a screen reader re-announced the outage every tick | — |
 | `components/PullToRefresh.tsx` | Shell-bound pull gesture over `.shell-content`: arms only at scroll top, claims the vertical drag from Telegram while armed, opens a gap the content rides down into and places one wordless arc spinner in it (variables live on `.shell`, the caption is screen-reader only, a light tap lands at the threshold), then triggers one authoritative `resources.pullRefresh()`; the gap rests at 44 px while the read is in flight and eases shut afterwards | — |
@@ -167,7 +168,7 @@ Pairing with backend: `./scripts/dev-up.sh` (bundle + tunnel + bot), or
 | `src/telegram.ts` | Sole Telegram boundary |
 | `src/types.ts` | Backend DTO mirrors |
 | `src/index.css` | Tokens: `--canvas #070707`, `--champagne #f2c98d`, safe-area/radius |
-| `vite.config.ts` | `base: '/miniapp/'`, `/miniapp/api` proxy |
+| `vite.config.ts` | `base: '/miniapp/'`, `/miniapp/api` proxy, `sourcemap: false`, build-time `VITE_DEV_USER_ID` guard |
 | `package.json` | `dev/build/lint/preview/test` scripts; React 19, Vite 8, TS ~6, Oxlint, Vitest |
 
 ## Runtime & Tooling Preferences
