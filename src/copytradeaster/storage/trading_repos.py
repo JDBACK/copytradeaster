@@ -44,10 +44,22 @@ class CopyTradeRepo:
     async def open_trade(
         self, symbol: str, pos_side: str, master_event_id: int | None, direction: int = 0
     ) -> int:
+        key = (symbol, pos_side)
+        active_cache = getattr(self.db, "_copy_trade_active_cache", None)
+        latest_cache = getattr(self.db, "_copy_trade_latest_cache", None)
+
+        def _invalidate() -> None:
+            if active_cache is not None:
+                active_cache.invalidate_key(key)
+            if latest_cache is not None:
+                latest_cache.invalidate_key(key)
+
         _, lastrowid = await self.db.execute_write(
             "INSERT INTO copy_trades(symbol, pos_side, direction, opened_at, master_event_id)"
             " VALUES (?, ?, ?, ?, ?)",
             (symbol, pos_side, int(direction), _now_iso(), master_event_id),
+            _skip_cache_invalidation=True,
+            _on_commit=_invalidate,
         )
         trade_id = int(lastrowid)
         # A NEW master episode invalidates both kinds of per-follower entry
@@ -80,19 +92,39 @@ class CopyTradeRepo:
         )
 
     async def active_trade(self, symbol: str, pos_side: str) -> Row | None:
-        return await self.db.fetchone(
+        key = (symbol, pos_side)
+        cache = getattr(self.db, "_copy_trade_active_cache", None)
+        if cache is not None:
+            hit, value = cache.get(key)
+            if hit:
+                return value
+            token = cache.token(key)
+        row = await self.db.fetchone(
             "SELECT * FROM copy_trades WHERE symbol=? AND pos_side=? AND status='OPEN'"
             " ORDER BY trade_id DESC LIMIT 1",
             (symbol, pos_side),
         )
+        if cache is not None:
+            cache.put_if_fresh(key, row, token)
+        return row
 
     async def latest_trade(self, symbol: str, pos_side: str) -> Row | None:
         """Newest episode incl. CLOSED - attribution for late close actions."""
-        return await self.db.fetchone(
+        key = (symbol, pos_side)
+        cache = getattr(self.db, "_copy_trade_latest_cache", None)
+        if cache is not None:
+            hit, value = cache.get(key)
+            if hit:
+                return value
+            token = cache.token(key)
+        row = await self.db.fetchone(
             "SELECT * FROM copy_trades WHERE symbol=? AND pos_side=?"
             " ORDER BY trade_id DESC LIMIT 1",
             (symbol, pos_side),
         )
+        if cache is not None:
+            cache.put_if_fresh(key, row, token)
+        return row
 
     async def all_open(self) -> list[Row]:
         return await self.db.fetchall(
@@ -112,10 +144,22 @@ class OrderLinkRepo:
         follower_coid: str,
         master_coid: str | None = None,
     ) -> None:
+        cache = getattr(self.db, "_order_links_trade_cache", None)
+
+        def _invalidate() -> None:
+            if cache is None:
+                return
+            if trade_id is not None:
+                cache.invalidate_key(trade_id)
+            else:
+                cache.invalidate_all()
+
         await self.db.execute_write(
             "INSERT OR IGNORE INTO order_links(trade_id, account_id, kind,"
             " master_client_order_id, follower_client_order_id) VALUES (?, ?, ?, ?, ?)",
             (trade_id, account_id, kind, master_coid, follower_coid),
+            _skip_cache_invalidation=True,
+            _on_commit=_invalidate,
         )
 
     async def by_follower_coid(self, account_id: str, coid: str) -> Row | None:
@@ -125,9 +169,18 @@ class OrderLinkRepo:
         )
 
     async def by_trade(self, trade_id: int) -> list[Row]:
-        return await self.db.fetchall(
+        cache = getattr(self.db, "_order_links_trade_cache", None)
+        if cache is not None:
+            hit, value = cache.get(trade_id)
+            if hit:
+                return list(value)
+            token = cache.token(trade_id)
+        rows = await self.db.fetchall(
             "SELECT * FROM order_links WHERE trade_id=? ORDER BY id", (trade_id,)
         )
+        if cache is not None:
+            cache.put_if_fresh(trade_id, list(rows), token)
+        return rows
 
 
 class CommandRepo:
@@ -146,6 +199,7 @@ class CommandRepo:
         operation_id: str | None = None,
     ) -> None:
         now = _now_iso()
+        record_meta = getattr(self.db, "_record_cmd_meta", None)
         await self.db.execute_write(
             "INSERT INTO execution_commands(command_key, account_id, trade_id, kind, payload,"
             " priority, status, attempts, client_order_id, operation_id, created_at, updated_at)"
@@ -161,6 +215,12 @@ class CommandRepo:
                 operation_id,
                 now,
                 now,
+            ),
+            _skip_cache_invalidation=True,
+            _on_commit=(
+                (lambda: record_meta(command_key, account_id, kind))
+                if callable(record_meta)
+                else None
             ),
         )
 
@@ -188,8 +248,26 @@ class CommandRepo:
             sets.append("executed_qty=?")
             params.append(format(executed_qty, "f"))
         params.append(command_key)
+        skip_inv = status != "CONFIRMED"
+        on_commit = None
+        if status == "CONFIRMED":
+            cmd_meta = getattr(self.db, "_cmd_meta", None)
+            close_cache = getattr(self.db, "_close_leg_cache", None)
+            meta = cmd_meta.get(command_key) if isinstance(cmd_meta, dict) else None
+            if meta is not None:
+                skip_inv = True
+                if meta[1] == "MARKET_CLOSE" and close_cache is not None:
+                    acct_id = meta[0]
+
+                    def _invalidate_close_account() -> None:
+                        close_cache.invalidate_group(acct_id)
+
+                    on_commit = _invalidate_close_account
         await self.db.execute_write(
-            f"UPDATE execution_commands SET {', '.join(sets)} WHERE command_key=?", tuple(params)
+            f"UPDATE execution_commands SET {', '.join(sets)} WHERE command_key=?",
+            tuple(params),
+            _skip_cache_invalidation=skip_inv,
+            _on_commit=on_commit,
         )
 
     async def set_recovery_context(self, command_key: str, context_json: str) -> None:
@@ -202,6 +280,7 @@ class CommandRepo:
         await self.db.execute_write(
             "UPDATE execution_commands SET recovery_context=?, updated_at=? WHERE command_key=?",
             (context_json, _now_iso(), command_key),
+            _skip_cache_invalidation=True,
         )
 
     async def get(self, command_key: str) -> Row | None:
@@ -292,12 +371,20 @@ class CommandRepo:
         only when this cursor did not advance.  Parsing in Python keeps the
         lookup compatible with SQLite builds where JSON1 is unavailable.
         """
+        cache_key = (account_id, trade_id, symbol, pos_side)
+        cache = getattr(self.db, "_close_leg_cache", None)
+        if cache is not None:
+            hit, value = cache.get(cache_key)
+            if hit:
+                return value
+            token = cache.token(cache_key)
         rows = await self.db.fetchall(
             "SELECT command_key, payload, executed_qty FROM execution_commands"
             " WHERE account_id=? AND trade_id=? AND kind='MARKET_CLOSE'"
             " AND status='CONFIRMED' ORDER BY rowid DESC",
             (account_id, trade_id),
         )
+        matched: Row | None = None
         for row in rows:
             try:
                 payload = json.loads(str(row["payload"]))
@@ -307,8 +394,11 @@ class CommandRepo:
                 continue
             if str(payload.get("positionSide", "BOTH")) != pos_side:
                 continue
-            return row
-        return None
+            matched = row
+            break
+        if cache is not None:
+            cache.put_if_fresh(cache_key, matched, token)
+        return matched
 
 
 class NonceStore:
@@ -324,23 +414,16 @@ class NonceStore:
     async def next_nonce(self, signer_address: str) -> int:
         """Allocate a nonce atomically on the application DB connection."""
         floor = int(time.time()) * 1_000_000
-        async with self.db.write_lock:
-            cur = await self.db.execute(
-                "INSERT INTO nonce_store(signer_address, last_nonce, updated_at) VALUES (?, ?, ?)"
-                " ON CONFLICT(signer_address) DO UPDATE SET"
-                " last_nonce=CASE WHEN nonce_store.last_nonce + 1 > excluded.last_nonce"
-                " THEN nonce_store.last_nonce + 1 ELSE excluded.last_nonce END,"
-                " updated_at=excluded.updated_at"
-                " RETURNING last_nonce",
-                (signer_address, floor, _now_iso()),
-            )
-            try:
-                row = await cur.fetchone()
-            finally:
-                await cur.close()
-            if self.db.conn is None:
-                raise RuntimeError("Database.connect() must be called first")
-            await self.db.conn.commit()
+        row = await self.db.execute_write_returning(
+            "INSERT INTO nonce_store(signer_address, last_nonce, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(signer_address) DO UPDATE SET"
+            " last_nonce=CASE WHEN nonce_store.last_nonce + 1 > excluded.last_nonce"
+            " THEN nonce_store.last_nonce + 1 ELSE excluded.last_nonce END,"
+            " updated_at=excluded.updated_at"
+            " RETURNING last_nonce",
+            (signer_address, floor, _now_iso()),
+            _skip_cache_invalidation=True,
+        )
         if row is None:
             raise RuntimeError("nonce allocation returned no row")
         return int(row[0])
@@ -372,40 +455,65 @@ class SyncBasisRepo:
         }
 
     async def get(self, account_id: str, symbol: str, pos_side: str) -> Row | None:
-        return await self.db.fetchone(
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
+        if cache is not None:
+            hit, value = cache.get(key)
+            if hit:
+                return value
+            token = cache.token(key)
+        row = await self.db.fetchone(
             "SELECT * FROM sync_basis WHERE account_id=? AND symbol=? AND pos_side=?",
             (account_id, symbol, pos_side),
         )
+        if cache is not None:
+            cache.put_if_fresh(key, row, token)
+        return row
 
     async def upsert_ref(
         self, account_id: str, symbol: str, pos_side: str, ref_abs: Decimal
     ) -> None:
-        await self.db.execute_write(
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
+        await self.db.execute_write_returning(
             "INSERT INTO sync_basis(account_id, symbol, pos_side, master_ref_abs, revision,"
             " updated_at) VALUES (?, ?, ?, ?, 0, ?)"
             " ON CONFLICT(account_id, symbol, pos_side) DO UPDATE SET"
-            " master_ref_abs=excluded.master_ref_abs, updated_at=excluded.updated_at",
+            " master_ref_abs=excluded.master_ref_abs, updated_at=excluded.updated_at"
+            " RETURNING *",
             (account_id, symbol, pos_side, str(ref_abs), _now_iso()),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda row: cache.set_after_commit(key, row))
+            if cache is not None
+            else None,
         )
 
     async def bump_revision(self, account_id: str, symbol: str, pos_side: str, issued: str) -> int:
         """Register `issued` as the current desired state; returns the new revision."""
-        row = await self.get(account_id, symbol, pos_side)
-        revision = (int(row["revision"]) + 1) if row is not None else 1
-        await self.db.execute_write(
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
+        row = await self.db.execute_write_returning(
             "INSERT INTO sync_basis(account_id, symbol, pos_side, master_ref_abs, revision,"
-            " issued_target, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)"
+            " issued_target, updated_at) VALUES (?, ?, ?, 0, 1, ?, ?)"
             " ON CONFLICT(account_id, symbol, pos_side) DO UPDATE SET"
-            " revision=excluded.revision, issued_target=excluded.issued_target,"
-            " updated_at=excluded.updated_at",
-            (account_id, symbol, pos_side, revision, issued, _now_iso()),
+            " revision=sync_basis.revision+1, issued_target=excluded.issued_target,"
+            " updated_at=excluded.updated_at RETURNING *",
+            (account_id, symbol, pos_side, issued, _now_iso()),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda r: cache.set_after_commit(key, r)) if cache is not None else None,
         )
-        return revision
+        if row is None:
+            raise RuntimeError("sync_basis bump_revision returned no row")
+        return int(row["revision"])
 
     async def clear(self, account_id: str, symbol: str, pos_side: str) -> None:
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
         await self.db.execute_write(
             "DELETE FROM sync_basis WHERE account_id=? AND symbol=? AND pos_side=?",
             (account_id, symbol, pos_side),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda: cache.set_after_commit(key, None)) if cache is not None else None,
         )
 
     async def mark_zero_target(
@@ -419,14 +527,20 @@ class SyncBasisRepo:
         non-zero master vs a flat follower and re-open the position the engine
         had just closed on purpose.
         """
-        await self.db.execute_write(
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
+        await self.db.execute_write_returning(
             "INSERT INTO sync_basis(account_id, symbol, pos_side, master_ref_abs,"
             " revision, issued_target, zero_target, updated_at)"
             " VALUES (?, ?, ?, 0, 0, NULL, ?, ?)"
             " ON CONFLICT(account_id, symbol, pos_side) DO UPDATE SET"
             " issued_target=NULL, zero_target=excluded.zero_target,"
-            " updated_at=excluded.updated_at",
+            " updated_at=excluded.updated_at RETURNING *",
             (account_id, symbol, pos_side, int(zero), _now_iso()),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda row: cache.set_after_commit(key, row))
+            if cache is not None
+            else None,
         )
 
     async def is_zero_target(self, account_id: str, symbol: str, pos_side: str) -> bool:
@@ -435,10 +549,14 @@ class SyncBasisRepo:
 
     async def clear_zero_target(self, account_id: str, symbol: str, pos_side: str) -> None:
         """Drop the intentional-flat marker without touching revision/ref state."""
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
         await self.db.execute_write(
             "UPDATE sync_basis SET zero_target=0, updated_at=?"
             " WHERE account_id=? AND symbol=? AND pos_side=?",
             (_now_iso(), account_id, symbol, pos_side),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda: cache.invalidate_key(key)) if cache is not None else None,
         )
 
     async def episode_observation(
@@ -468,7 +586,9 @@ class SyncBasisRepo:
         An episode change clears the old block atomically.  Repeated snapshots
         of the same episode preserve its block until explicit re-arm.
         """
-        await self.db.execute_write(
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
+        await self.db.execute_write_returning(
             "INSERT INTO sync_basis(account_id, symbol, pos_side, master_ref_abs, revision,"
             " updated_at, episode_trade_id, last_observed_qty, last_engine_close_key,"
             " external_close_blocked, external_close_reason)"
@@ -486,7 +606,7 @@ class SyncBasisRepo:
             " own_protective_filled=CASE"
             " WHEN sync_basis.episode_trade_id=excluded.episode_trade_id"
             " THEN sync_basis.own_protective_filled ELSE 0 END,"
-            " updated_at=excluded.updated_at",
+            " updated_at=excluded.updated_at RETURNING *",
             (
                 account_id,
                 symbol,
@@ -496,6 +616,10 @@ class SyncBasisRepo:
                 format(qty, "f"),
                 engine_close_key,
             ),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda row: cache.set_after_commit(key, row))
+            if cache is not None
+            else None,
         )
 
     async def mark_external_close(
@@ -508,11 +632,15 @@ class SyncBasisRepo:
         reason: str = "EXTERNAL_OR_UNKNOWN",
     ) -> None:
         """Latch same-episode entry refusal after a proven external flat."""
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
         await self.db.execute_write(
             "UPDATE sync_basis SET external_close_blocked=1, external_close_reason=?,"
             " updated_at=? WHERE account_id=? AND symbol=? AND pos_side=?"
             " AND episode_trade_id=?",
             (reason, _now_iso(), account_id, symbol, pos_side, trade_id),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda: cache.invalidate_key(key)) if cache is not None else None,
         )
 
     async def is_external_close_blocked(
@@ -536,10 +664,14 @@ class SyncBasisRepo:
     async def mark_own_protective_filled(
         self, account_id: str, symbol: str, pos_side: str, trade_id: int
     ) -> None:
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
         await self.db.execute_write(
             "UPDATE sync_basis SET own_protective_filled=1, updated_at=?"
             " WHERE account_id=? AND symbol=? AND pos_side=? AND episode_trade_id=?",
             (_now_iso(), account_id, symbol, pos_side, trade_id),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda: cache.invalidate_key(key)) if cache is not None else None,
         )
 
     async def is_own_protective_filled(
@@ -556,12 +688,16 @@ class SyncBasisRepo:
         trade_id: int,
     ) -> bool:
         """Core persistence seam for a separately confirmed operator re-arm."""
+        key = (account_id, symbol, pos_side)
+        cache = getattr(self.db, "_sync_basis_cache", None)
         rowcount, _ = await self.db.execute_write(
             "UPDATE sync_basis SET external_close_blocked=0, external_close_reason=NULL,"
             " last_observed_qty='0', updated_at=?"
             " WHERE account_id=? AND symbol=? AND pos_side=? AND episode_trade_id=?"
             " AND external_close_blocked<>0",
             (_now_iso(), account_id, symbol, pos_side, trade_id),
+            _skip_cache_invalidation=True,
+            _on_commit=(lambda: cache.invalidate_key(key)) if cache is not None else None,
         )
         return rowcount > 0
 

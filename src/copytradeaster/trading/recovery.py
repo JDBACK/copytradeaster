@@ -587,7 +587,10 @@ async def resolve_boot_unknowns(
     query_backoff_s: float = RECOVERY_QUERY_BACKOFF_S,
 ) -> BootResolutionReport:
     """Boot-time resolution of every in-flight command: UNKNOWN / SENDING / SUBMITTED."""
-    rows = await commands.in_flight()
+    if only_account is not None and isinstance(commands, CommandRepo):
+        rows = await commands.in_flight(only_account)
+    else:
+        rows = await commands.in_flight()
     confirmed = 0
     failed_not_found = 0
     unresolved_query_error = 0

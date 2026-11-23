@@ -256,10 +256,18 @@ class Coordinator:
         token = self._snapshot_scope.set(self._delta_snapshot_scope(delta))
         try:
             master_fresh = self._state_fresh(delta.state)
+            shared_trade_cache: dict[PositionKey, int | None] = {}
+            global_entries_allowed = await self._global_entries_allowed()
 
             async def _bounded_recompute(fr: FollowerRuntime) -> int:
                 async with semaphore:
-                    return await self._recompute_follower(fr, delta, master_fresh=master_fresh)
+                    return await self._recompute_follower(
+                        fr,
+                        delta,
+                        master_fresh=master_fresh,
+                        active_trade_cache=shared_trade_cache,
+                        global_entries_allowed=global_entries_allowed,
+                    )
 
             results = await asyncio.gather(
                 *(_bounded_recompute(fr) for fr in followers),
@@ -434,17 +442,24 @@ class Coordinator:
             return True
         return (time.time() * 1000 - master.event_time) <= self._stale_master_ms
 
-    async def _entries_allowed(self, policy: RiskPolicy) -> bool:
+    async def _global_entries_allowed(self) -> bool:
         try:
             if not self._entry_admission():
                 return False
         except Exception:
             return False
-        if not policy.allow_new_entries:
-            return False
         flag = await self._app_flags.get_flag("allow_new_entries")
         emergency = await self._app_flags.get_flag("emergency_active")
         return flag != "false" and emergency != "true"
+
+    async def _entries_allowed(
+        self, policy: RiskPolicy, *, global_entries_allowed: bool | None = None
+    ) -> bool:
+        if not policy.allow_new_entries:
+            return False
+        if global_entries_allowed is not None:
+            return global_entries_allowed
+        return await self._global_entries_allowed()
 
     async def _recompute_follower(
         self,
@@ -453,6 +468,8 @@ class Coordinator:
         *,
         master_fresh: bool | None = None,
         use_latest_master: bool = False,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+        global_entries_allowed: bool | None = None,
     ) -> int:
         async with fr.lock, self._executor.mutation_context(fr.account_id):
             await self._executor.resolve_in_flight(fr.account_id, client=fr.client)
@@ -469,7 +486,15 @@ class Coordinator:
                     return 0
                 delta = MasterDelta(frozenset({"*"}), latest)
                 master_fresh = None
-            return await self._recompute_follower_locked(fr, delta, master_fresh=master_fresh)
+                active_trade_cache = None
+                global_entries_allowed = None
+            return await self._recompute_follower_locked(
+                fr,
+                delta,
+                master_fresh=master_fresh,
+                active_trade_cache=active_trade_cache,
+                global_entries_allowed=global_entries_allowed,
+            )
 
     async def _recompute_follower_locked(
         self,
@@ -477,14 +502,18 @@ class Coordinator:
         delta: MasterDelta,
         *,
         master_fresh: bool | None = None,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+        global_entries_allowed: bool | None = None,
     ) -> int:
         policy = await self._settings.get_policy(fr.account_id)
         if policy is None or not policy.enabled:
             return -1
         actual = await self._snapshot(fr)
-        active_trade_cache: dict[PositionKey, int | None] = {}
+        trade_cache: dict[PositionKey, int | None] = (
+            active_trade_cache if active_trade_cache is not None else {}
+        )
         await self._observe_external_follower_closes(
-            fr, delta.state, actual, active_trade_cache=active_trade_cache
+            fr, delta.state, actual, active_trade_cache=trade_cache
         )
         targets, skips = await self._targets_for(
             fr.account_id,
@@ -493,7 +522,8 @@ class Coordinator:
             policy,
             client=fr.client,
             master_fresh=master_fresh,
-            active_trade_cache=active_trade_cache,
+            active_trade_cache=trade_cache,
+            global_entries_allowed=global_entries_allowed,
         )
         await self._emit_skips(fr.account_id, skips, delta.state)
 
@@ -515,7 +545,9 @@ class Coordinator:
                 for a in plan.actions
             ],
         )
-        plan = await self._bind_plan_context(fr.account_id, targets, plan, actual)
+        plan = await self._bind_plan_context(
+            fr.account_id, targets, plan, actual, active_trade_cache=trade_cache
+        )
         results = await self._executor.submit(plan, client=fr.client)
         if any(
             action.kind in (ActionKind.MARKET_OPEN, ActionKind.MARKET_CLOSE)
@@ -534,7 +566,7 @@ class Coordinator:
             token = self._snapshot_scope.set(converge_scope)
             try:
                 safety_results = await self._post_execution_converge(
-                    fr, delta.state, targets, plan, results
+                    fr, delta.state, targets, plan, results, active_trade_cache=trade_cache
                 )
             finally:
                 self._snapshot_scope.reset(token)
@@ -653,10 +685,13 @@ class Coordinator:
         client: AsterClient | None = None,
         master_fresh: bool | None = None,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
+        global_entries_allowed: bool | None = None,
     ) -> tuple[list[TargetPosition], list[SkipRecord]]:
         if master_fresh is None:
             master_fresh = self._state_fresh(master)
-        entries_allowed = await self._entries_allowed(policy)
+        entries_allowed = await self._entries_allowed(
+            policy, global_entries_allowed=global_entries_allowed
+        )
         ctx = TargetBuildContext(
             account_id=account_id,
             master=master,
@@ -694,6 +729,8 @@ class Coordinator:
         targets: list[TargetPosition],
         executed_plan: ExecutionPlan,
         executed_results: list,
+        *,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
     ) -> list:
         return await post_execution_converge(
             account_id=fr.account_id,
@@ -704,10 +741,10 @@ class Coordinator:
             executed_results=executed_results,
             snapshot_fn=lambda: self._snapshot(fr),
             observe_closes_fn=lambda actual: self._observe_external_follower_closes(
-                fr, master, actual
+                fr, master, actual, active_trade_cache=active_trade_cache
             ),
             bind_plan_fn=lambda tgts, plan, actual: self._bind_plan_context(
-                fr.account_id, tgts, plan, actual
+                fr.account_id, tgts, plan, actual, active_trade_cache=active_trade_cache
             ),
             filters_provider=self._filters_provider,
             coid_factory=self._coid_factory,
@@ -743,6 +780,8 @@ class Coordinator:
         targets: list[TargetPosition],
         plan: ExecutionPlan,
         actual: AccountState,
+        *,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
     ) -> ExecutionPlan:
         return await bind_plan_context(
             account_id,
@@ -752,6 +791,7 @@ class Coordinator:
             basis=self._basis,
             trades=self._trades,
             commands=self.commands,
+            active_trade_cache=active_trade_cache,
         )
 
     @staticmethod

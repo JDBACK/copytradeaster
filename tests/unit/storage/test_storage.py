@@ -312,3 +312,69 @@ async def test_builder_onboarding_attempts_repo_lifecycle(db):
     # Delete
     assert await repo.delete(101) is True
     assert await repo.get_by_user_id(101) is None
+
+
+async def test_database_read_caches_stay_coherent_across_writes_and_transactions(db):
+    await AccountRepo(db).upsert(
+        "f1", "follower", "f1", "0x1111111111111111111111111111111111111111"
+    )
+    await AccountRepo(db).upsert(
+        "f2", "follower", "f2", "0x2222222222222222222222222222222222222222"
+    )
+
+    s1, s2 = SettingsRepo(db), SettingsRepo(db)
+    await s1.upsert_policy(RiskPolicy(Decimal("0.01"), 10, Decimal("0.01")), "f1")
+    assert (await s2.get_policy("f1")).max_leverage == 10
+    await s1.patch_policy("f1", max_leverage=15)
+    assert (await s2.get_policy("f1")).max_leverage == 15
+
+    await s1.set_flag("allow_new_entries", "true")
+    assert await s2.get_flag("allow_new_entries") == "true"
+    await db.execute("UPDATE app_state SET value='false' WHERE key='allow_new_entries'")
+    assert await s2.get_flag("allow_new_entries") == "false"
+
+    trades = CopyTradeRepo(db)
+    tid1 = await trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+    assert (await trades.active_trade("BTCUSDT", "BOTH"))["trade_id"] == tid1
+
+    b1, b2 = SyncBasisRepo(db), SyncBasisRepo(db)
+    await b1.observe_episode_qty("f1", "BTCUSDT", "BOTH", tid1, Decimal("0.5"), None)
+    await b1.mark_external_close("f1", "BTCUSDT", "BOTH", tid1, reason="MANUAL")
+    assert await b2.external_close_block_reason("f1", "BTCUSDT", "BOTH", tid1) == "MANUAL"
+    assert await b1.bump_revision("f1", "BTCUSDT", "BOTH", '{"qty":"0"}') == 1
+    assert (await b2.get("f1", "BTCUSDT", "BOTH"))["revision"] == 1
+
+    # Opening a new episode resets sync_basis across accounts via bulk SQL invalidation.
+    await trades.close_trade(tid1)
+    assert await trades.active_trade("BTCUSDT", "BOTH") is None
+    assert (await trades.latest_trade("BTCUSDT", "BOTH"))["trade_id"] == tid1
+    tid2 = await trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+    assert await b2.external_close_block_reason("f1", "BTCUSDT", "BOTH", tid2) is None
+    assert (await b2.get("f1", "BTCUSDT", "BOTH"))["episode_trade_id"] == tid2
+
+    # Per-account MARKET_CLOSE invalidation updates only the closing follower.
+    cmds = CommandRepo(db)
+    assert await cmds.latest_confirmed_market_close_for_leg("f1", tid2, "BTCUSDT", "BOTH") is None
+    assert await cmds.latest_confirmed_market_close_for_leg("f2", tid2, "BTCUSDT", "BOTH") is None
+    await cmds.insert(
+        "k-close-f1",
+        "f1",
+        tid2,
+        "MARKET_CLOSE",
+        '{"symbol":"BTCUSDT","positionSide":"BOTH"}',
+        10,
+        "ct-close-f1",
+    )
+    await cmds.set_status("k-close-f1", "CONFIRMED", executed_qty=Decimal("0.5"))
+    row = await cmds.latest_confirmed_market_close_for_leg("f1", tid2, "BTCUSDT", "BOTH")
+    assert row is not None and row["command_key"] == "k-close-f1"
+    assert await cmds.latest_confirmed_market_close_for_leg("f2", tid2, "BTCUSDT", "BOTH") is None
+
+    # OrderLinkRepo.by_trade cache invalidates on add and isolates caller list mutations.
+    links = OrderLinkRepo(db)
+    first = await links.by_trade(tid2)
+    assert first == []
+    first.append("mutated-by-caller")
+    assert await links.by_trade(tid2) == []
+    await links.add(tid2, "f1", "PLACE_STOP", "ct-stop-1")
+    assert len(await links.by_trade(tid2)) == 1

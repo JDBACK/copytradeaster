@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import replace as dc_replace
 from decimal import Decimal
 from typing import Any
@@ -99,10 +100,31 @@ def action_actual_drifted(
     return False
 
 
-async def _resolve_trade_id(trades: CopyTradeRepo, symbol: str, pos_side_value: str) -> int | None:
+async def _resolve_trade_id(
+    trades: CopyTradeRepo,
+    symbol: str,
+    pos_side_value: str,
+    active_trade_cache: dict[PositionKey, int | None] | None = None,
+) -> int | None:
+    if active_trade_cache is not None:
+        try:
+            key = PositionKey(symbol=symbol, pos_side=PosSide(pos_side_value))
+        except ValueError:
+            key = None
+        if key is not None and key in active_trade_cache:
+            cached = active_trade_cache[key]
+            if cached is not None:
+                return cached
     row = await trades.active_trade(symbol, pos_side_value)
-    if row is None:
-        row = await trades.latest_trade(symbol, pos_side_value)
+    if row is not None:
+        trade_id = int(row["trade_id"])
+        if active_trade_cache is not None:
+            with suppress(ValueError):
+                active_trade_cache[PositionKey(symbol=symbol, pos_side=PosSide(pos_side_value))] = (
+                    trade_id
+                )
+        return trade_id
+    row = await trades.latest_trade(symbol, pos_side_value)
     return int(row["trade_id"]) if row is not None else None
 
 
@@ -115,18 +137,23 @@ async def bind_plan_context(
     basis: SyncBasisRepo | None,
     trades: CopyTradeRepo,
     commands: CommandRepo,
+    active_trade_cache: dict[PositionKey, int | None] | None = None,
 ) -> ExecutionPlan:
     """Attach per-action trade attribution and idempotency revision to a plan."""
     target_by_leg = {(t.key.symbol, t.key.pos_side.value): t for t in targets}
     actions_by_leg: dict[tuple[str, str], list[tuple[int, ExecutionAction, int | None]]] = {}
     action_trade_ids: dict[int, int | None] = {}
+    resolved_legs: dict[tuple[str, str], int | None] = {}
     for index, action in enumerate(plan.actions):
         pos_side_raw = str(action.payload.get("positionSide", action.position_side.value))
-        trade_id = await _resolve_trade_id(trades, action.symbol, pos_side_raw)
+        leg_key = (action.symbol, pos_side_raw)
+        if leg_key not in resolved_legs:
+            resolved_legs[leg_key] = await _resolve_trade_id(
+                trades, action.symbol, pos_side_raw, active_trade_cache
+            )
+        trade_id = resolved_legs[leg_key]
         action_trade_ids[index] = trade_id
-        actions_by_leg.setdefault((action.symbol, pos_side_raw), []).append(
-            (index, action, trade_id)
-        )
+        actions_by_leg.setdefault(leg_key, []).append((index, action, trade_id))
 
     issued_revisions: dict[tuple[str, str], int] = {}
     for leg, t in target_by_leg.items():
@@ -212,7 +239,10 @@ async def persist_refs(
             continue
         mpos = master.positions.get(key)
         if mpos is not None:
-            await basis.upsert_ref(account_id, key.symbol, key.pos_side.value, abs(mpos.qty))
+            ref_abs = abs(mpos.qty)
+            row = await basis.get(account_id, key.symbol, key.pos_side.value)
+            if row is None or Decimal(str(row["master_ref_abs"])) != ref_abs:
+                await basis.upsert_ref(account_id, key.symbol, key.pos_side.value, ref_abs)
 
 
 async def post_execution_converge(
@@ -262,17 +292,19 @@ async def post_execution_converge(
     if protection_plan.actions:
         protection_plan = await bind_plan_fn(adjusted, protection_plan, actual)
         results.extend(await executor.submit(protection_plan, client=client))
-
-    verified = await snapshot_fn()
-    await observe_closes_fn(verified)
-    verified_targets = targets_at_actual_qty(targets, verified)
-    verification = build_plan(
-        verified,
-        TargetState(account_id=account_id, targets=verified_targets),
-        filters_provider(),
-        coid_factory(),
-        working_type=working_type,
-    )
+        verified = await snapshot_fn()
+        await observe_closes_fn(verified)
+        verified_targets = targets_at_actual_qty(targets, verified)
+        verification = build_plan(
+            verified,
+            TargetState(account_id=account_id, targets=verified_targets),
+            filters_provider(),
+            coid_factory(),
+            working_type=working_type,
+        )
+    else:
+        verified = actual
+        verification = protection_plan
     unresolved_stop_keys = {
         PositionKey(
             action.symbol,

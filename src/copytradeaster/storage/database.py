@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
@@ -649,11 +650,117 @@ EXTERNAL_CLOSE_INDEX_VERSION = next(
 )
 
 
+class _KeyedTableCache:
+    """Bounded process-local read cache with linearizable token/commit invalidation."""
+
+    __slots__ = ("_bulk_ver", "_group_fn", "_group_ver", "_key_ver", "_max_entries", "_values")
+
+    def __init__(
+        self, max_entries: int = 4096, *, group_fn: Callable[[Any], Any] | None = None
+    ) -> None:
+        self._max_entries = max_entries
+        self._group_fn = group_fn
+        self._bulk_ver = 0
+        self._group_ver: dict[Any, int] = {}
+        self._key_ver: dict[Any, int] = {}
+        self._values: dict[Any, Any] = {}
+
+    def token(self, key: Any) -> tuple[int, int, int]:
+        g_ver = 0 if self._group_fn is None else self._group_ver.get(self._group_fn(key), 0)
+        return (self._bulk_ver, g_ver, self._key_ver.get(key, 0))
+
+    def get(self, key: Any) -> tuple[bool, Any]:
+        if key in self._values:
+            return True, self._values[key]
+        return False, None
+
+    def put_if_fresh(self, key: Any, value: Any, token: tuple[int, int, int]) -> None:
+        if self.token(key) != token:
+            return
+        if len(self._values) >= self._max_entries:
+            self.invalidate_all()
+            return
+        self._values[key] = value
+
+    def invalidate_key(self, key: Any) -> None:
+        if len(self._key_ver) >= self._max_entries:
+            self.invalidate_all()
+            return
+        self._key_ver[key] = self._key_ver.get(key, 0) + 1
+        self._values.pop(key, None)
+
+    def invalidate_group(self, group: Any) -> None:
+        if self._group_fn is None or len(self._group_ver) >= self._max_entries:
+            self.invalidate_all()
+            return
+        self._group_ver[group] = self._group_ver.get(group, 0) + 1
+        for key in [k for k in self._values if self._group_fn(k) == group]:
+            self._values.pop(key, None)
+
+    def set_after_commit(self, key: Any, value: Any) -> None:
+        """Update cached value while holding Database.write_lock right after commit."""
+        if len(self._values) >= self._max_entries:
+            self.invalidate_all()
+        self._key_ver[key] = self._key_ver.get(key, 0) + 1
+        self._values[key] = value
+
+    def invalidate_all(self) -> None:
+        self._bulk_ver += 1
+        self._group_ver.clear()
+        self._key_ver.clear()
+        self._values.clear()
+
+
 class Database:
+    _CMD_META_MAX = 4096
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self.conn: aiosqlite.Connection | None = None
         self.write_lock = asyncio.Lock()
+        self._sync_basis_cache = _KeyedTableCache()
+        self._policy_cache = _KeyedTableCache()
+        self._flag_cache = _KeyedTableCache()
+        self._copy_trade_active_cache = _KeyedTableCache()
+        self._copy_trade_latest_cache = _KeyedTableCache()
+        self._close_leg_cache = _KeyedTableCache(group_fn=lambda k: k[0])
+        self._order_links_trade_cache = _KeyedTableCache()
+        self._cmd_meta: dict[str, tuple[str, str]] = {}
+        self._all_caches = (
+            self._sync_basis_cache,
+            self._policy_cache,
+            self._flag_cache,
+            self._copy_trade_active_cache,
+            self._copy_trade_latest_cache,
+            self._close_leg_cache,
+            self._order_links_trade_cache,
+        )
+
+    def _clear_all_caches(self) -> None:
+        for cache in self._all_caches:
+            cache.invalidate_all()
+        self._cmd_meta.clear()
+
+    def _invalidate_for_sql(self, sql: str) -> None:
+        lower = sql.lower()
+        if "sync_basis" in lower:
+            self._sync_basis_cache.invalidate_all()
+        if "copy_settings" in lower:
+            self._policy_cache.invalidate_all()
+        if "app_state" in lower:
+            self._flag_cache.invalidate_all()
+        if "copy_trades" in lower:
+            self._copy_trade_active_cache.invalidate_all()
+            self._copy_trade_latest_cache.invalidate_all()
+        if "execution_commands" in lower:
+            self._close_leg_cache.invalidate_all()
+        if "order_links" in lower:
+            self._order_links_trade_cache.invalidate_all()
+
+    def _record_cmd_meta(self, command_key: str, account_id: str, kind: str) -> None:
+        if len(self._cmd_meta) >= self._CMD_META_MAX:
+            self._cmd_meta.clear()
+        self._cmd_meta[command_key] = (account_id, kind)
 
     async def __aenter__(self) -> Database:
         if self.conn is None:
@@ -679,10 +786,13 @@ class Database:
         try:
             conn.row_factory = aiosqlite.Row
             await _exec_and_close(conn, "PRAGMA journal_mode=WAL")
+            await _exec_and_close(conn, "PRAGMA synchronous=NORMAL")
+            await _exec_and_close(conn, "PRAGMA temp_store=MEMORY")
             await _exec_and_close(conn, "PRAGMA foreign_keys=ON")
             # concurrent writers: repository writes and nonce allocation share a
             # single connection-level lock.
             await _exec_and_close(conn, f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            self._clear_all_caches()
         except BaseException:
             await self.close()
             raise
@@ -770,6 +880,7 @@ class Database:
         )
 
     async def close(self) -> None:
+        self._clear_all_caches()
         if self.conn is not None:
             await self.conn.close()
             self.conn = None
@@ -777,9 +888,21 @@ class Database:
     async def execute(self, sql: str, params: tuple = ()) -> aiosqlite.Cursor:
         if self.conn is None:
             raise RuntimeError("Database.connect() must be called first")
+        lead = sql.lstrip()[:7].upper()
+        if not (
+            lead.startswith("SELECT") or lead.startswith("PRAGMA") or lead.startswith("EXPLAIN")
+        ):
+            self._clear_all_caches()
         return await self.conn.execute(sql, params)
 
-    async def execute_write(self, sql: str, params: tuple = ()) -> tuple[int, int | None]:
+    async def execute_write(
+        self,
+        sql: str,
+        params: tuple = (),
+        *,
+        _skip_cache_invalidation: bool = False,
+        _on_commit: Callable[[], None] | None = None,
+    ) -> tuple[int, int | None]:
         """Execute one short write and finalize its cursor before commit.
 
         aiosqlite cursors are backed by real SQLite statements. Leaving a
@@ -805,7 +928,12 @@ class Database:
                         raw_conn.commit()
                     return rc, lr
 
-                return await exec_fn(_run_write)
+                result = await exec_fn(_run_write)
+                if _on_commit is not None:
+                    _on_commit()
+                elif not _skip_cache_invalidation:
+                    self._invalidate_for_sql(sql)
+                return result
             cur = await self.execute(sql, params)
             try:
                 rowcount = cur.rowcount
@@ -815,7 +943,57 @@ class Database:
             if self.conn is None:
                 raise RuntimeError("Database.connect() must be called first")
             await self.conn.commit()
+            if _on_commit is not None:
+                _on_commit()
+            elif not _skip_cache_invalidation:
+                self._invalidate_for_sql(sql)
         return rowcount, lastrowid
+
+    async def execute_write_returning(
+        self,
+        sql: str,
+        params: tuple = (),
+        *,
+        _skip_cache_invalidation: bool = False,
+        _on_commit: Callable[[Any], None] | None = None,
+    ) -> Any:
+        """Execute one short write with RETURNING, commit under write_lock, return one row."""
+        async with self.write_lock:
+            if self.conn is None:
+                raise RuntimeError("Database.connect() must be called first")
+            raw_conn = getattr(self.conn, "_conn", None)
+            exec_fn = getattr(self.conn, "_execute", None)
+            if raw_conn is not None and callable(exec_fn):
+
+                def _run_write_returning() -> Any:
+                    cur = raw_conn.execute(sql, params)
+                    try:
+                        row = cur.fetchone()
+                    finally:
+                        cur.close()
+                    if raw_conn.in_transaction:
+                        raw_conn.commit()
+                    return row
+
+                row = await exec_fn(_run_write_returning)
+                if _on_commit is not None:
+                    _on_commit(row)
+                elif not _skip_cache_invalidation:
+                    self._invalidate_for_sql(sql)
+                return row
+            cur = await self.execute(sql, params)
+            try:
+                row = await cur.fetchone()
+            finally:
+                await cur.close()
+            if self.conn is None:
+                raise RuntimeError("Database.connect() must be called first")
+            await self.conn.commit()
+            if _on_commit is not None:
+                _on_commit(row)
+            elif not _skip_cache_invalidation:
+                self._invalidate_for_sql(sql)
+        return row
 
     @asynccontextmanager
     async def transaction(self, *, immediate: bool = True) -> AsyncIterator[aiosqlite.Connection]:
@@ -837,13 +1015,16 @@ class Database:
                 yield conn
             except BaseException:
                 await conn.rollback()
+                self._clear_all_caches()
                 raise
             else:
                 try:
                     await conn.commit()
                 except BaseException:
                     await conn.rollback()
+                    self._clear_all_caches()
                     raise
+                self._clear_all_caches()
 
     async def fetchone(self, sql: str, params: tuple = ()) -> object | None:
         if self.conn is None:
