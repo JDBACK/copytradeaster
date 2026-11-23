@@ -476,8 +476,15 @@ async def _compute_existing_leg_target(
     master_abs = abs(master_qty)
     from_reduce = False
     stop_move_branch = False
-    if prev_abs is not None and master_abs > prev_abs:
-        target_abs = cap if ctx.master_fresh else current_abs
+    grow_requested = prev_abs is not None and master_abs > prev_abs
+    grow_suppressed = False
+    if grow_requested:
+        if ctx.master_fresh:
+            target_abs = cap
+        else:
+            target_abs = current_abs
+            if cap > current_abs:
+                grow_suppressed = True
     elif prev_abs is not None and master_abs < prev_abs:
         from_reduce = True
         target_abs = scaled_reduce(current_abs, prev_abs, master_abs, filters)
@@ -499,6 +506,8 @@ async def _compute_existing_leg_target(
 
     if not ctx.entries_allowed and target_abs > current_abs:
         target_abs = current_abs
+        if grow_requested:
+            grow_suppressed = True
     if target_abs > current_abs and (
         master_margin_type is None or follower_margin_type != master_margin_type
     ):
@@ -511,6 +520,8 @@ async def _compute_existing_leg_target(
             )
         )
         target_abs = current_abs
+        if grow_requested:
+            grow_suppressed = True
     if (
         ctx.leverage is not None
         and target_abs > current_abs
@@ -518,6 +529,8 @@ async def _compute_existing_leg_target(
     ):
         ctx.leverage.request_prepare(ctx.account_id, key.symbol)
         target_abs = current_abs
+        if grow_requested:
+            grow_suppressed = True
 
     pre_cap_dust = target_abs == 0 and current_abs > 0 and from_reduce
     if eff_stop is not None and cap < current_abs and ctx.master_fresh:
@@ -563,6 +576,8 @@ async def _compute_existing_leg_target(
                 * (1 + ctx.fee_buffer)
             ):
                 target_abs = current_abs
+                if grow_requested:
+                    grow_suppressed = True
                 skips.append(await ctx.skip_record(key, SkipReason.INSUFFICIENT_MARGIN))
             else:
                 lev_expected = entry_leverage_for_stop(
@@ -601,6 +616,7 @@ async def _compute_existing_leg_target(
             hold_flat_until_episode_end=dust_flat,
             zero_reason=zero_reason,
             margin_type=master_margin_type,
+            preserve_master_ref=grow_suppressed,
         ),
         skips,
     )

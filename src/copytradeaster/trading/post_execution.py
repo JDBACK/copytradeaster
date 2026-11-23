@@ -241,6 +241,12 @@ async def persist_refs(
         if mpos is not None:
             ref_abs = abs(mpos.qty)
             row = await basis.get(account_id, key.symbol, key.pos_side.value)
+            if (
+                t.preserve_master_ref
+                and row is not None
+                and Decimal(str(row["master_ref_abs"])) > 0
+            ):
+                continue
             if row is None or Decimal(str(row["master_ref_abs"])) != ref_abs:
                 await basis.upsert_ref(account_id, key.symbol, key.pos_side.value, ref_abs)
 

@@ -1402,4 +1402,336 @@ async def test_increase_clamped_while_not_ready_keeps_reductions(managed_env):
     # the risk cap; the leg is NOT skipped and preparation got enqueued.
     assert skips == []
     assert targets and targets[0].qty == D("0.001")
+    assert targets[0].preserve_master_ref is True
     assert ("copyc1", "BTCUSDT") in manager._pending  # noqa: SLF001
+
+
+class _StatefulFakeClient(FakeClient):
+    """FakeClient that confirms MARKET fills and tracks STOP_MARKET placements/cancels."""
+
+    def __init__(self, available="1000"):
+        super().__init__(available)
+        self._stops: dict[str, FakeOrder] = {}
+
+    async def open_orders(self, account_id, symbol=None):
+        orders = list(self._stops.values())
+        if not orders:
+            orders = await super().open_orders(account_id, symbol)
+            for order in orders:
+                self._stops[order.client_order_id] = order
+        return [o for o in orders if symbol is None or o.symbol == symbol]
+
+    async def place_order(self, account_id, req):
+        params = req.to_params()
+        self.placed.append(params)
+        res = FakePlaced(req)
+        key = PositionKey(params["symbol"])
+        if params["type"] == "MARKET":
+            res.status = "FILLED"
+            res.executed_qty = D(params["quantity"])
+            qty = D(params["quantity"])
+            signed = qty if params["side"] == "BUY" else -qty
+            pos = self.positions.setdefault(
+                key, {"qty": D(0), "entry": D("65000"), "leverage": 20, "margin_type": "cross"}
+            )
+            pos["qty"] = pos["qty"] + signed
+        elif params["type"] == "STOP_MARKET":
+            stop_price = D(params["stopPrice"])
+            self._stops[req.new_client_order_id] = FakeOrder(
+                "STOP_MARKET",
+                stop_price,
+                key,
+                coid=req.new_client_order_id,
+                qty=abs(self.positions.get(key, {}).get("qty", D(0))),
+            )
+        return res
+
+    async def cancel_order(self, account_id, symbol, *, orig_client_order_id=None, order_id=None):
+        if orig_client_order_id:
+            self._stops.pop(orig_client_order_id, None)
+        res = FakePlaced(None)
+        res.status = "CANCELED"
+        return res
+
+
+async def test_grow_suppressed_during_close_only_preserves_master_ref_for_entry_pass(env):
+    """Live bug #76 regression: close-only pass must not overwrite sync_basis.master_ref_abs."""
+    coordinator, followers, db, _ = env
+    basis = SyncBasisRepo(db)
+    coordinator._basis = basis
+    fr = followers[0]
+    fr.client = _StatefulFakeClient()
+    key = PositionKey("BTCUSDT")
+    # Reduced leg (0.010 vs risk cap 0.019) aligned to master=0.18.
+    fr.client.positions[key] = {"qty": D("0.010"), "entry": D("65000"), "stop": D("64500")}
+    await basis.upsert_ref("copyc1", "BTCUSDT", "BOTH", D("0.18"))
+
+    # Pass 1 (post-stream-close-only): master already grew 0.18 -> 0.36, entries closed.
+    coordinator._entry_admission = lambda: False
+    master = master_state(qty=D("0.36"), stop=D("64500"))
+    master.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(master))
+
+    assert [p for p in fr.client.placed if p["type"] == "MARKET"] == []
+    row_pass1 = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_pass1 is not None
+    assert D(str(row_pass1["master_ref_abs"])) == D("0.18")
+
+    # Pass 2 (post-stream-entry): entries open -> follower MUST grow and advance ref to 0.36.
+    coordinator._entry_admission = lambda: True
+    master.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(master))
+
+    market_orders = [p for p in fr.client.placed if p["type"] == "MARKET"]
+    assert len(market_orders) == 1
+    assert market_orders[0]["side"] == "BUY"
+    assert market_orders[0]["quantity"] == "0.009"
+    assert fr.client.positions[key]["qty"] == D("0.019")
+    row_pass2 = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_pass2 is not None
+    assert D(str(row_pass2["master_ref_abs"])) == D("0.36")
+
+
+async def test_grow_suppressed_with_stop_move_still_preserves_master_ref(env):
+    """Non-empty close-only plan (stop move) still preserves master_ref_abs when grow is gated."""
+    coordinator, followers, db, _ = env
+    basis = SyncBasisRepo(db)
+    coordinator._basis = basis
+    fr = followers[0]
+    fr.client = _StatefulFakeClient()
+    key = PositionKey("BTCUSDT")
+    fr.client.positions[key] = {"qty": D("0.010"), "entry": D("65000"), "stop": D("64500")}
+    await basis.upsert_ref("copyc1", "BTCUSDT", "BOTH", D("0.18"))
+
+    # Close-only pass: master grew 0.18 -> 0.36 AND tightened stop 64500 -> 64600.
+    coordinator._entry_admission = lambda: False
+    master = master_state(qty=D("0.36"), stop=D("64600"))
+    master.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(master))
+
+    assert [p for p in fr.client.placed if p["type"] == "MARKET"] == []
+    assert any(p["type"] == "STOP_MARKET" for p in fr.client.placed)
+    row_pass1 = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_pass1 is not None
+    assert D(str(row_pass1["master_ref_abs"])) == D("0.18")
+
+    # Entry pass after stop moved: follower grows and advances ref.
+    fr.client.placed.clear()
+    coordinator._entry_admission = lambda: True
+    master.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(master))
+
+    market_orders = [p for p in fr.client.placed if p["type"] == "MARKET"]
+    assert len(market_orders) == 1
+    assert market_orders[0]["side"] == "BUY"
+    assert fr.client.positions[key]["qty"] == D("0.024")
+    row_pass2 = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_pass2 is not None
+    assert D(str(row_pass2["master_ref_abs"])) == D("0.36")
+
+
+async def test_grow_suppressed_by_stale_master_preserves_ref_and_avoids_false_halving(env):
+    """Stale-master grow suppression must neither drop a later grow nor trigger a false reduce."""
+    coordinator, followers, db, _ = env
+    basis = SyncBasisRepo(db)
+    coordinator._basis = basis
+    fr = followers[0]
+    fr.client = _StatefulFakeClient()
+    key = PositionKey("BTCUSDT")
+    fr.client.positions[key] = {"qty": D("0.010"), "entry": D("65000"), "stop": D("64500")}
+    await basis.upsert_ref("copyc1", "BTCUSDT", "BOTH", D("0.18"))
+
+    # Stale master snapshot at 0.36: grow suppressed, ref preserved at 0.18.
+    stale_master = master_state(qty=D("0.36"), stop=D("64500"))
+    stale_master.event_time = int((time.time() - 30) * 1000)
+    await coordinator.recompute_follower(fr, delta_of(stale_master))
+
+    assert [p for p in fr.client.placed if p["type"] == "MARKET"] == []
+    row_stale = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_stale is not None
+    assert D(str(row_stale["master_ref_abs"])) == D("0.18")
+
+    # Master reduces back to 0.18 before any grow ever happened -> follower MUST NOT falsely halve!
+    reduced_master = master_state(qty=D("0.18"), stop=D("64500"))
+    reduced_master.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(reduced_master))
+    assert [p for p in fr.client.placed if p["type"] == "MARKET"] == []
+    assert fr.client.positions[key]["qty"] == D("0.010")
+
+    # Fresh master grow to 0.36 -> follower now grows and updates ref.
+    fresh_grow = master_state(qty=D("0.36"), stop=D("64500"))
+    fresh_grow.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(fresh_grow))
+    market_orders = [p for p in fr.client.placed if p["type"] == "MARKET"]
+    assert len(market_orders) == 1
+    assert market_orders[0]["side"] == "BUY"
+    assert market_orders[0]["quantity"] == "0.009"
+    assert fr.client.positions[key]["qty"] == D("0.019")
+    row_grown = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_grown is not None
+    assert D(str(row_grown["master_ref_abs"])) == D("0.36")
+
+
+async def test_grow_suppressed_by_margin_mismatch_or_leverage_not_ready_preserves_ref(
+    env, managed_env
+):
+    """Transient margin-type mismatch and unready leverage must preserve master_ref_abs."""
+    # Part A: MARGIN_TYPE_MISMATCH on existing leg.
+    coordinator, followers, db, _ = env
+    basis = SyncBasisRepo(db)
+    coordinator._basis = basis
+    fr = followers[0]
+    fr.client = _StatefulFakeClient()
+    key = PositionKey("BTCUSDT")
+    fr.client.positions[key] = {
+        "qty": D("0.010"),
+        "entry": D("65000"),
+        "leverage": 20,
+        "stop": D("64500"),
+        "margin_type": "cross",
+    }
+    await basis.upsert_ref("copyc1", "BTCUSDT", "BOTH", D("0.18"))
+    master_iso = master_state(qty=D("0.36"), stop=D("64500"), leverage=20)
+    master_iso.positions[key].margin_type = "ISOLATED"
+    master_iso.event_time = int(time.time() * 1000)
+    await coordinator.recompute_follower(fr, delta_of(master_iso))
+
+    assert [p for p in fr.client.placed if p["type"] == "MARKET"] == []
+    row_iso = await basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_iso is not None
+    assert D(str(row_iso["master_ref_abs"])) == D("0.18")
+
+    # Part B: LEVERAGE_NOT_READY on existing leg (no catalog refresh -> unready after snapshot).
+    m_coord, _manager, _lev_clients, m_fr, m_db, _notifs = managed_env
+    m_basis = SyncBasisRepo(m_db)
+    m_coord._basis = m_basis
+    m_fr.client = _StatefulFakeClient()
+    m_fr.client.positions[key] = {"qty": D("0.010"), "entry": D("65000"), "stop": D("64500")}
+    await m_basis.upsert_ref("copyc1", "BTCUSDT", "BOTH", D("0.18"))
+    master_lev = master_state(qty=D("0.36"), stop=D("64500"))
+    master_lev.event_time = int(time.time() * 1000)
+    await m_coord.recompute_follower(m_fr, delta_of(master_lev))
+
+    assert [p for p in m_fr.client.placed if p["type"] == "MARKET"] == []
+    row_lev = await m_basis.get("copyc1", "BTCUSDT", "BOTH")
+    assert row_lev is not None
+    assert D(str(row_lev["master_ref_abs"])) == D("0.18")
+
+
+async def test_account_budget_zero_allowed_grow_preserves_ref_and_canonical_target_ignores_flag(
+    tmp_path,
+):
+    """Budget zero-clamp preserves ref; canonical_target ignores hint; 0-sentinel updates."""
+    from copytradeaster.domain.models import TargetPosition
+    from copytradeaster.risk.account_budget import reserve_account_budget
+    from copytradeaster.trading.post_execution import canonical_target, persist_refs
+
+    key = PositionKey("BTCUSDT")
+    t_false = TargetPosition(
+        key=key,
+        qty=D("0.010"),
+        stop_price=D("64500"),
+        tp_price=None,
+        leverage=20,
+        margin_type="CROSSED",
+        preserve_master_ref=False,
+    )
+    t_true = TargetPosition(
+        key=key,
+        qty=D("0.010"),
+        stop_price=D("64500"),
+        tp_price=None,
+        leverage=20,
+        margin_type="CROSSED",
+        preserve_master_ref=True,
+    )
+    assert canonical_target(t_false) == canonical_target(t_true)
+
+    # Zero-allowed clamp in reserve_account_budget sets preserve_master_ref=True on existing leg.
+    actual = AccountState(
+        account_id="copyc1",
+        available_usdt=D("1000"),
+        equity_usdt=D("1000"),
+        positions={
+            key: PositionState(
+                key=key,
+                qty=D("0.010"),
+                entry_price=D("65000"),
+                leverage=20,
+                mark_price=D("65000"),
+                liquidation_price=D("30000"),
+                stop=None,  # transient missing stop -> risk_room=0 -> allowed=0
+            )
+        },
+    )
+    master = master_state(qty=D("0.36"), stop=D("64500"))
+    grow_target = TargetPosition(
+        key=key,
+        qty=D("0.019"),
+        stop_price=D("64500"),
+        tp_price=None,
+        leverage=20,
+        margin_type="CROSSED",
+    )
+    clamped = reserve_account_budget(
+        actual,
+        [grow_target],
+        master.positions,
+        filters_provider(),
+        max_total_risk_pct=D("0.05"),
+        fee_buffer_pct=D("0.001"),
+    )
+    assert len(clamped) == 1
+    assert clamped[0].qty == D("0.010")
+    assert clamped[0].preserve_master_ref is True
+
+    # Partial/full grow (allowed > 0) keeps preserve_master_ref=False.
+    actual_with_stop = AccountState(
+        account_id="copyc1",
+        available_usdt=D("1000"),
+        equity_usdt=D("1000"),
+        positions={
+            key: PositionState(
+                key=key,
+                qty=D("0.010"),
+                entry_price=D("65000"),
+                leverage=20,
+                mark_price=D("65000"),
+                liquidation_price=D("30000"),
+                stop=ProtectiveOrder(
+                    client_order_id="ct-stop",
+                    order_id=1,
+                    type="STOP_MARKET",
+                    side=Side.SELL,
+                    stop_price=D("64500"),
+                    reduce_only=True,
+                    close_position=True,
+                    working_type="MARK_PRICE",
+                ),
+            )
+        },
+    )
+    allowed_grow = reserve_account_budget(
+        actual_with_stop,
+        [grow_target],
+        master.positions,
+        filters_provider(),
+        max_total_risk_pct=D("0.05"),
+        fee_buffer_pct=D("0.001"),
+    )
+    assert allowed_grow[0].qty == D("0.019")
+    assert allowed_grow[0].preserve_master_ref is False
+
+    # Sentinel master_ref_abs == 0 is NOT preserved even if preserve_master_ref=True.
+    db = Database(tmp_path / "sentinel.sqlite3")
+    await db.connect()
+    await db.migrate()
+    try:
+        basis = SyncBasisRepo(db)
+        await basis.upsert_ref("copyc1", "BTCUSDT", "BOTH", D("0"))
+        await persist_refs("copyc1", [t_true], failed=False, master=master, basis=basis)
+        row = await basis.get("copyc1", "BTCUSDT", "BOTH")
+        assert row is not None
+        assert D(str(row["master_ref_abs"])) == D("0.36")
+    finally:
+        await db.close()

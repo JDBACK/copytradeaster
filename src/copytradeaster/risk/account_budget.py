@@ -92,5 +92,10 @@ def reserve_account_budget(
                 risk_room -= allowed * unit_risk
                 margin_room -= allowed * unit_margin
         sign = Decimal(-1) if target.qty < 0 else Decimal(1)
-        result[target.key] = replace(target, qty=sign * (abs(current_qty) + allowed))
+        preserve = target.preserve_master_ref or (current_qty != ZERO and allowed == ZERO)
+        result[target.key] = replace(
+            target,
+            qty=sign * (abs(current_qty) + allowed),
+            preserve_master_ref=preserve,
+        )
     return [result[t.key] for t in targets]

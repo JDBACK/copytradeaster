@@ -242,6 +242,10 @@ class TargetPosition(_DecimalStrict):
     # None is accepted for legacy pure-planner callers; the production
     # coordinator refuses risk-increasing actions without a master REST mode.
     margin_type: str | None = None
+    # Internal persistence hint (excluded from canonical_target): set when a
+    # desired master-grow increase on an existing leg was suppressed by a
+    # transient/admission gate so persist_refs keeps the prior master_ref_abs.
+    preserve_master_ref: bool = False
 
     _DECIMAL_FIELDS: ClassVar[tuple[str, ...]] = ("qty", "stop_price", "tp_price")
 
