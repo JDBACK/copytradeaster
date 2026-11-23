@@ -79,6 +79,8 @@ TP_TYPES = ("TAKE_PROFIT_MARKET", "TAKE_PROFIT")
 
 POSTFILL_RECOMPUTE_DEBOUNCE_S = 2.0
 POSTFILL_STATE_MAX_AGE_S = 10.0
+DELTA_FANOUT_CONCURRENCY = 12
+SCOPED_OPEN_ORDERS_LIMIT = 40
 NOTIFICATION_KEY_CACHE_MAX = 4096
 _SAFE_FRAGMENT = re.compile(r"[^A-Za-z0-9_.:-]+")
 LIQUIDATION_MMR_CUSHION = Decimal("0.01")
@@ -313,22 +315,40 @@ class Coordinator:
             or str(annotation).endswith("NotificationEvent")
         )
 
+    def _delta_snapshot_scope(self, delta: MasterDelta) -> set[str] | None:
+        """Compute scoped openOrders symbols for a WS delta hot path."""
+        symbols: set[str] = set()
+        for item in getattr(delta, "changed_symbols", ()) or ():
+            raw = item.symbol if isinstance(item, PositionKey) else str(item or "")
+            normalized = raw.strip().upper()
+            if normalized == "*":
+                return set(self._snapshot_symbols) if self._snapshot_symbols else None
+            if normalized:
+                symbols.add(normalized)
+        if symbols:
+            return symbols
+        return set(self._snapshot_symbols) if self._snapshot_symbols else None
+
     async def on_master_delta(self, delta: MasterDelta) -> None:
         self._last_master_state = delta.state
         self._last_master_state_at = time.monotonic()
         if not await self._enter_generation():
             return
         followers = self._registry.snapshot()
+        semaphore = asyncio.Semaphore(DELTA_FANOUT_CONCURRENCY)
+        token = self._snapshot_scope.set(self._delta_snapshot_scope(delta))
         try:
             # Capture freshness once for the whole fan-out generation. A slow
             # signed follower must not make later followers reject the same
             # authoritative master delta halfway through the gather.
             master_fresh = self._state_fresh(delta.state)
+
+            async def _bounded_recompute(fr: FollowerRuntime) -> int:
+                async with semaphore:
+                    return await self._recompute_follower(fr, delta, master_fresh=master_fresh)
+
             results = await asyncio.gather(
-                *(
-                    self._recompute_follower(fr, delta, master_fresh=master_fresh)
-                    for fr in followers
-                ),
+                *(_bounded_recompute(fr) for fr in followers),
                 return_exceptions=True,
             )
             for fr, result in zip(followers, results, strict=True):
@@ -368,6 +388,7 @@ class Coordinator:
                 else:
                     self._error_streaks[fr.account_id] = 0
         finally:
+            self._snapshot_scope.reset(token)
             await self._leave_generation()
 
     async def on_command_confirmed(self, account_id: str, action: ExecutionAction) -> None:
@@ -404,11 +425,20 @@ class Coordinator:
         async with self._postfill_admission_lock:
             if not self._postfill_admission_open:
                 return
-            task = asyncio.create_task(self._postfill_recompute(fr, state))
+            task = asyncio.create_task(self._postfill_recompute(fr, state, symbol=action.symbol))
             self._postfill_tasks.add(task)
             task.add_done_callback(self._postfill_tasks.discard)
 
-    async def _postfill_recompute(self, fr: FollowerRuntime, state: MasterState) -> None:
+    async def _postfill_recompute(
+        self, fr: FollowerRuntime, state: MasterState, *, symbol: str | None = None
+    ) -> None:
+        normalized = str(symbol or "").strip().upper()
+        scope = (
+            {normalized}
+            if normalized
+            else (set(self._snapshot_symbols) if self._snapshot_symbols else None)
+        )
+        token = self._snapshot_scope.set(scope)
         try:
             # on_confirmed is called while Executor holds the account mutation
             # lock. Wait for the whole originating plan (including its new
@@ -420,11 +450,13 @@ class Coordinator:
             # wait_until_idle while this task is still queued on fr.lock.
             await self._recompute_follower(
                 fr,
-                MasterDelta(frozenset({"*"}), state),
+                MasterDelta(frozenset({normalized} if normalized else {"*"}), state),
                 use_latest_master=True,
             )
         except Exception as exc:  # noqa: BLE001 - notification path must not raise
             log.warning("post-fill recompute failed for %s: %s", fr.account_id, exc)
+        finally:
+            self._snapshot_scope.reset(token)
 
     async def close_postfill_admission(self) -> None:
         """Stop new post-fill tasks before a bounded shutdown drain."""
@@ -651,9 +683,22 @@ class Coordinator:
             and result.status == "CONFIRMED"
             for action, result in zip(plan.actions, results, strict=True)
         ):
-            safety_results = await self._post_execution_converge(
-                fr, delta.state, targets, plan, results
+            action_symbols = {
+                str(action.symbol).strip().upper()
+                for action in plan.actions
+                if str(action.symbol or "").strip()
+            }
+            current_scope = self._snapshot_scope.get()
+            converge_scope = (
+                (set(current_scope) | action_symbols) if current_scope else (action_symbols or None)
             )
+            token = self._snapshot_scope.set(converge_scope)
+            try:
+                safety_results = await self._post_execution_converge(
+                    fr, delta.state, targets, plan, results
+                )
+            finally:
+                self._snapshot_scope.reset(token)
             results.extend(safety_results)
         await self._notify_command_results(fr.account_id, results)
         # SUBMITTED and BLOCKED are not converged: in particular, a blocked
@@ -966,12 +1011,42 @@ class Coordinator:
                 equity = getattr(b, "balance", available) + getattr(b, "cross_un_pnl", Decimal(0))
                 break
         positions: dict[PositionKey, PositionState] = {}
+        # Fetch positionRisk FIRST (weight=5, all symbols) so scoped openOrders
+        # always covers every currently open follower position in addition to
+        # the requested scope. That preserves 100% stop visibility for
+        # account_budget.py while avoiding weight-40 unscoped openOrders calls.
+        risk_rows = await fr.client.position_risk(fr.account_id)
         scope = self._snapshot_scope.get()
-        if scope:
-            batches = await asyncio.gather(
-                *(fr.client.open_orders(fr.account_id, symbol=symbol) for symbol in sorted(scope))
-            )
-            orders = [order for batch in batches for order in batch]
+        normalized_scope = (
+            {
+                str(symbol).strip().upper()
+                for symbol in scope
+                if str(symbol or "").strip() and str(symbol or "").strip() != "*"
+            }
+            if scope
+            else set()
+        )
+        if normalized_scope:
+            open_pos_symbols = {
+                str(p.symbol).strip().upper() for p in risk_rows if p.position_amt != 0
+            }
+            effective_scope = normalized_scope | open_pos_symbols
+            if len(effective_scope) < SCOPED_OPEN_ORDERS_LIMIT:
+                sorted_scope = sorted(effective_scope)
+                batches = await asyncio.gather(
+                    *(
+                        fr.client.open_orders(fr.account_id, symbol=symbol)
+                        for symbol in sorted_scope
+                    )
+                )
+                orders = [
+                    order
+                    for symbol, batch in zip(sorted_scope, batches, strict=True)
+                    for order in batch
+                    if str(getattr(order, "symbol", symbol)).strip().upper() == symbol
+                ]
+            else:
+                orders = await fr.client.open_orders(fr.account_id)
         else:
             orders = await fr.client.open_orders(fr.account_id)  # all-symbol authoritative fetch
         orders_by_symbol: dict[str, list] = {}
@@ -979,7 +1054,7 @@ class Coordinator:
             orders_by_symbol.setdefault(o.symbol, []).append(o)
         leverages_by_symbol: dict[str, set[int]] = {}
         margins_by_symbol: dict[str, set[str | None]] = {}
-        for p in await fr.client.position_risk(fr.account_id):
+        for p in risk_rows:
             leverage = int(p.leverage)
             margin_type = normalize_margin_type(getattr(p, "margin_type", None))
             margins_by_symbol.setdefault(p.symbol, set()).add(margin_type)

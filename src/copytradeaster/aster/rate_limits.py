@@ -12,13 +12,14 @@ from collections import deque
 
 
 class SlidingWindowLimiter:
-    """Weighted sliding window over `window_s` seconds."""
+    """Weighted sliding window over `window_s` seconds with FIFO reservation."""
 
     def __init__(self, limit: int, window_s: float) -> None:
         self._limit = limit
         self._window_s = window_s
         self._events: deque[tuple[float, int]] = deque()
         self._used = 0
+        self._lock = asyncio.Lock()
 
     def _prune(self, now: float) -> None:
         while self._events and now - self._events[0][0] >= self._window_s:
@@ -26,15 +27,18 @@ class SlidingWindowLimiter:
             self._used -= w
 
     async def acquire(self, weight: int = 1) -> None:
-        while True:
-            now = time.monotonic()
-            self._prune(now)
-            if self._used + weight <= self._limit:
-                self._events.append((now, weight))
-                self._used += weight
-                return
-            wait = self._events[0][0] + self._window_s - now
-            await asyncio.sleep(max(wait, 0.01))
+        if weight > self._limit:
+            raise ValueError(f"requested weight {weight} exceeds limiter limit {self._limit}")
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                self._prune(now)
+                if self._used + weight <= self._limit:
+                    self._events.append((now, weight))
+                    self._used += weight
+                    return
+                wait = self._events[0][0] + self._window_s - now
+                await asyncio.sleep(max(wait, 0.01))
 
 
 class RateLimits:

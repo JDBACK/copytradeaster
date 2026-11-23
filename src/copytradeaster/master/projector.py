@@ -44,6 +44,32 @@ class MasterState:
     """Monotonic process-local generation of the last authoritative REST boundary."""
     generation: int = 0
 
+    def snapshot_copy(self) -> MasterState:
+        """Return an isolated deep copy safe to read after ``_state_lock`` releases."""
+        return MasterState(
+            available_usdt=self.available_usdt,
+            positions={
+                key: PositionState(
+                    key=pos.key,
+                    qty=pos.qty,
+                    entry_price=pos.entry_price,
+                    leverage=pos.leverage,
+                    mark_price=pos.mark_price,
+                    liquidation_price=pos.liquidation_price,
+                    stop=pos.stop,
+                    take_profit=pos.take_profit,
+                    extra_stops=pos.extra_stops,
+                    extra_tps=pos.extra_tps,
+                    unrealized_profit=pos.unrealized_profit,
+                    margin_type=pos.margin_type,
+                    isolated_margin=pos.isolated_margin,
+                )
+                for key, pos in self.positions.items()
+            },
+            event_time=self.event_time,
+            generation=self.generation,
+        )
+
 
 @dataclass(slots=True)
 class MasterDelta:
@@ -121,6 +147,7 @@ class MasterProjector:
         self._authoritative_cutoff_ms = 0
         self._dirty_symbols: set[str] = set()
         self._state_lock = asyncio.Lock()
+        self._last_emitted_state: MasterState | None = None
 
     @property
     def generation(self) -> int:
@@ -150,6 +177,7 @@ class MasterProjector:
         marks the master dirty, and requests another authoritative rebuild.
         """
         critical_reason: str | None = None
+        pending_delta: MasterDelta | None = None
         async with self._state_lock:
             event_type, event_time, dedup_key = _event_identity(raw)
             event_id = await self._events.append(
@@ -219,22 +247,31 @@ class MasterProjector:
                     self._last_event_time = max(event_time, self._last_event_time or 0)
                 self.state.event_time = int(time.time() * 1000)
 
+                emit_symbols: frozenset[str] = frozenset()
                 if event_type == "ORDER_TRADE_UPDATE":
-                    await self._on_order_update(raw["o"], event_id)
+                    emit_symbols = await self._on_order_update(raw["o"], event_id)
                     if _requires_authoritative_rebuild(raw["o"]):
                         critical_reason = f"position-changing-order:{raw['o'].get('x', '')}"
                 elif event_type == "ACCOUNT_UPDATE":
                     await self._on_account_update(raw.get("a", {}), event_id)
                 elif event_type == "ACCOUNT_CONFIG_UPDATE":
-                    await self._on_config_update(raw, event_id)
+                    emit_symbols = await self._on_config_update(raw, event_id)
                     critical_reason = "account-config-update"
                 elif event_type == "MARGIN_CALL":
                     await self._on_margin_call(raw, event_id)
                     critical_reason = "margin_call"
                 else:
                     await self._events.mark_processed(event_id)
+                if emit_symbols:
+                    snapshot = self.state.snapshot_copy()
+                    self._last_emitted_state = snapshot
+                    pending_delta = MasterDelta(changed_symbols=emit_symbols, state=snapshot)
 
-        # Rebuild outside _state_lock: App's callback re-enters rebuild_full().
+        # Emit and rebuild outside _state_lock: App's callback may enqueue to
+        # DeltaDispatcher or re-enter rebuild_full(), and slow followers must
+        # never hold _state_lock while WS frames arrive.
+        if pending_delta is not None:
+            await self._on_delta(pending_delta)
         if critical_reason is not None:
             await self._request_critical_rebuild(critical_reason)
 
@@ -327,7 +364,12 @@ class MasterProjector:
             return self.state
 
     async def refresh_mark_prices(
-        self, client: AsterClient, account_id: str, symbols: frozenset[str] | set[str]
+        self,
+        client: AsterClient,
+        account_id: str,
+        symbols: frozenset[str] | set[str],
+        *,
+        target_state: MasterState | None = None,
     ) -> None:
         """Refresh mark prices and margin mode for symbols entering risk decisions.
 
@@ -337,21 +379,38 @@ class MasterProjector:
         from being judged against an old entry/fill mark.
         """
         requested = {symbol for symbol in symbols if symbol and symbol != "*"}
-        refreshed = False
+        fetched: list = []
         for symbol in requested:
-            for dto in await client.position_risk(account_id, symbol):
+            fetched.extend(await client.position_risk(account_id, symbol))
+
+        def _apply_to(state: MasterState) -> bool:
+            refreshed_any = False
+            for dto in fetched:
                 key = PositionKey(symbol=str(dto.symbol), pos_side=dto.position_side)
-                position = self.state.positions.get(key)
+                position = state.positions.get(key)
                 if position is None:
                     continue
                 if dto.mark_price > 0:
                     position.mark_price = dto.mark_price
-                    refreshed = True
+                    refreshed_any = True
                 position.leverage = int(dto.leverage)
                 position.margin_type = normalize_margin_type(getattr(dto, "margin_type", None))
                 position.isolated_margin = getattr(dto, "isolated_margin", None)
-        if refreshed:
-            self.state.event_time = int(time.time() * 1000)
+            if refreshed_any:
+                state.event_time = int(time.time() * 1000)
+            return refreshed_any
+
+        async with self._state_lock:
+            if target_state is None or self.state.generation == target_state.generation:
+                _apply_to(self.state)
+            if target_state is not None:
+                _apply_to(target_state)
+            elif (
+                self._last_emitted_state is not None
+                and self._last_emitted_state is not self.state
+                and self._last_emitted_state.generation == self.state.generation
+            ):
+                _apply_to(self._last_emitted_state)
 
     async def _sync_episodes_from_snapshot(
         self,
@@ -417,7 +476,7 @@ class MasterProjector:
 
     # --- handlers -----------------------------------------------------------------
 
-    async def _on_order_update(self, o: dict, event_id: int) -> None:
+    async def _on_order_update(self, o: dict, event_id: int) -> frozenset[str]:
         symbol = str(o.get("s", ""))
         execution_type = str(o.get("x", ""))
         order_type = str(o.get("ot", ""))
@@ -436,9 +495,10 @@ class MasterProjector:
         ):
             changed |= await self._update_protective(symbol, pos_side, order_type, status, coid, o)
 
-        if changed or execution_type == "TRADE":
-            await self._refresh_and_emit(client=None, symbols={symbol})
         await self._events.mark_processed(event_id)
+        if (changed or execution_type == "TRADE") and symbol:
+            return frozenset({symbol})
+        return frozenset()
 
     async def _apply_fill(self, symbol: str, pos_side: PosSide, o: dict, event_id: int) -> bool:
         """Update position from a TRADE fill; manage trade episodes."""
@@ -606,8 +666,9 @@ class MasterProjector:
                     self.mark_dirty(symbol)
         await self._events.mark_processed(event_id)
 
-    async def _on_config_update(self, body: dict, event_id: int) -> None:
+    async def _on_config_update(self, body: dict, event_id: int) -> frozenset[str]:
         ac = body.get("ac")
+        emit_symbols: frozenset[str] = frozenset()
         if ac is not None:
             symbol = str(ac.get("s", ""))
             leverage = int(ac.get("l", 0))
@@ -616,12 +677,13 @@ class MasterProjector:
                 if key.symbol == symbol:
                     pos.leverage = leverage
                     changed = True
-            if changed:
-                await self._emit(frozenset({symbol}))
+            if changed and symbol:
+                emit_symbols = frozenset({symbol})
         ai = body.get("ai")
         if ai is not None and bool(ai.get("d")):
             log.warning("position mode switch detected - full rebuild required")
         await self._events.mark_processed(event_id)
+        return emit_symbols
 
     async def _on_margin_call(self, raw: dict, event_id: int) -> None:
         log.critical("MARGIN CALL: %s", json.dumps(raw))
@@ -641,7 +703,9 @@ class MasterProjector:
     async def _emit(self, symbols: frozenset[str]) -> None:
         if not symbols:
             return
-        await self._on_delta(MasterDelta(changed_symbols=symbols, state=self.state))
+        snapshot = self.state.snapshot_copy()
+        self._last_emitted_state = snapshot
+        await self._on_delta(MasterDelta(changed_symbols=symbols, state=snapshot))
 
 
 def _pick_protective(orders: list, order_type: str) -> ProtectiveOrder | None:

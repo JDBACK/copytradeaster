@@ -8,6 +8,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,12 @@ from copytradeaster.aster.user_stream import UserStream
 from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
 from copytradeaster.logging_utils import DEFAULT_LOG_PATH, get_logger, setup_logging
-from copytradeaster.master.projector import MasterProjector, symbols_for_raw
+from copytradeaster.master.projector import (
+    MasterDelta,
+    MasterProjector,
+    MasterState,
+    symbols_for_raw,
+)
 from copytradeaster.metrics import EngineMetrics
 from copytradeaster.notifications.console import ConsoleNotifier
 from copytradeaster.notifications.formatter import format_confirmed_action
@@ -65,6 +71,9 @@ MASTER_BOUNDARY_MAX_PASSES = 3
 MASTER_INGEST_MAX_AGE_S = 5.0
 INGEST_QUEUE_MAX = 1000
 STREAM_READY_TIMEOUT_S = 30.0
+BOOT_CONCURRENCY = 12
+HTTP_MAX_CONNECTIONS = 150
+HTTP_MAX_KEEPALIVE_CONNECTIONS = 64
 TESTNET_REST_URL = "https://fapi.asterdex-testnet.com"
 TESTNET_WS_URL = "wss://fstream.asterdex-testnet.com/ws"
 _SAFE_FRAGMENT = re.compile(r"[^A-Za-z0-9_.:-]+")
@@ -75,6 +84,82 @@ class MasterIngestEnvelope:
     raw: dict
     generation: int
     received_at: float
+
+
+class DeltaDispatcher:
+    """Async generation-fenced coalescing dispatcher for master WS deltas.
+
+    Keeps ``_ingest_loop`` draining WS frames in milliseconds while followers
+    fan out under bounded concurrency, coalescing pending symbols within one
+    generation and dropping stale generations across boundaries/pauses/stop.
+    """
+
+    def __init__(self, handler: Callable[[MasterDelta], Awaitable[None]]) -> None:
+        self._handler = handler
+        self._min_generation = 0
+        self._pending: tuple[int, set[str], MasterState] | None = None
+        self._worker: asyncio.Task[None] | None = None
+        self._closed = False
+
+    def enqueue(self, delta: MasterDelta) -> None:
+        if self._closed:
+            return
+        generation = int(getattr(delta.state, "generation", 0))
+        if generation < self._min_generation:
+            return
+        if self._pending is not None:
+            pending_gen, pending_symbols, _ = self._pending
+            if generation < pending_gen:
+                return
+            if generation == pending_gen:
+                pending_symbols.update(delta.changed_symbols)
+                self._pending = (generation, pending_symbols, delta.state)
+            else:
+                self._pending = (generation, set(delta.changed_symbols), delta.state)
+        else:
+            self._pending = (generation, set(delta.changed_symbols), delta.state)
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._run())
+
+    def fence_generation(self, min_generation: int) -> None:
+        self._min_generation = max(self._min_generation, int(min_generation))
+        if self._pending is not None and self._pending[0] < self._min_generation:
+            self._pending = None
+
+    async def drain_and_fence(
+        self,
+        *,
+        min_generation: int | None = None,
+        timeout_s: float = 10.0,
+        close: bool = False,
+    ) -> None:
+        if close:
+            self._closed = True
+        if min_generation is not None:
+            self._min_generation = max(self._min_generation, int(min_generation))
+        self._pending = None
+        worker = self._worker
+        if worker is None or worker.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(worker), timeout=timeout_s)
+        except TimeoutError:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+
+    async def _run(self) -> None:
+        while self._pending is not None and not self._closed:
+            generation, symbols, state = self._pending
+            self._pending = None
+            if generation < self._min_generation:
+                continue
+            try:
+                await self._handler(MasterDelta(changed_symbols=frozenset(symbols), state=state))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - isolate background dispatch errors
+                log.error("master delta dispatch failed: %s", _error_category(exc))
 
 
 def _safe_fragment(value: object, fallback: str = "unknown") -> str:
@@ -257,7 +342,13 @@ class App:
         # metrics_snapshot(). Constructed before the limiter so every
         # acquire is recorded from boot.
         self.metrics = EngineMetrics()
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+        self.http = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0),
+            limits=httpx.Limits(
+                max_connections=HTTP_MAX_CONNECTIONS,
+                max_keepalive_connections=HTTP_MAX_KEEPALIVE_CONNECTIONS,
+            ),
+        )
         self.limiter = RateLimits(
             cfg.weight_limit_per_min,
             cfg.orders_limit_per_min,
@@ -309,12 +400,13 @@ class App:
             order_observer=self._observe_history_order,
         )
         self.master_client = self._make_client()
+        self._delta_dispatcher = DeltaDispatcher(self._on_delta)
         self.projector = MasterProjector(
             self.events,
             self.trades,
             self.links,
             self.settings,
-            self._on_delta,
+            self._on_projector_delta,
             on_critical=self._on_master_critical,
         )
         # Leverage control-plane is composed BEFORE the coordinator: the
@@ -628,37 +720,46 @@ class App:
                 raise RuntimeError("mainnet master position mode changed after preflight")
             log.warning("position mode mismatch on master - setting %s", cfg.position_mode)
             await self.master_client.set_position_mode("main", want_hedge)
-        for fr in self.followers:
-            if fr.execution_mode == "SHADOW":
-                continue
-            try:
-                client = fr.client
-                is_hedge = await client.get_position_mode(fr.account_id)
-                if is_hedge != want_hedge:
-                    if cfg.network_profile.is_mainnet:
-                        raise RuntimeError("mainnet follower mode changed after preflight")
-                    log.warning("position mode mismatch on %s - fixing", fr.account_id)
-                    await client.set_position_mode(fr.account_id, want_hedge)
-            except Exception as exc:  # noqa: BLE001
-                if cfg.network_profile.is_mainnet:
-                    raise RuntimeError(
-                        f"mainnet follower mode unverified: {fr.account_id}"
-                    ) from exc
-                log.error("bootstrap failed for %s: %s", fr.account_id, exc)
-                category = _error_category(exc)
-                await self._emit_notification(
-                    event_key=(
-                        f"warning:position-mode:{_safe_fragment(fr.account_id)}:"
-                        f"{self._notification_token}:{category}"
-                    ),
-                    kind="engine.position_mode",
-                    severity=NotificationSeverity.WARN,
-                    account_id=fr.account_id,
-                    text=(
-                        "Не удалось проверить режим позиции follower; требуется проверка "
-                        f"(категория: {category})."
-                    ),
-                )
+        real_followers = [fr for fr in self.followers if fr.execution_mode != "SHADOW"]
+        if real_followers:
+            boot_sem = asyncio.Semaphore(min(BOOT_CONCURRENCY, len(real_followers)))
+
+            async def _bootstrap_follower_mode(fr: FollowerRuntime) -> None:
+                async with boot_sem:
+                    try:
+                        client = fr.client
+                        is_hedge = await client.get_position_mode(fr.account_id)
+                        if is_hedge != want_hedge:
+                            if cfg.network_profile.is_mainnet:
+                                raise RuntimeError("mainnet follower mode changed after preflight")
+                            log.warning("position mode mismatch on %s - fixing", fr.account_id)
+                            await client.set_position_mode(fr.account_id, want_hedge)
+                    except Exception as exc:  # noqa: BLE001
+                        if cfg.network_profile.is_mainnet:
+                            raise RuntimeError(
+                                f"mainnet follower mode unverified: {fr.account_id}"
+                            ) from exc
+                        log.error(
+                            "bootstrap failed for %s: %s",
+                            fr.account_id,
+                            _error_category(exc),
+                        )
+                        category = _error_category(exc)
+                        await self._emit_notification(
+                            event_key=(
+                                f"warning:position-mode:{_safe_fragment(fr.account_id)}:"
+                                f"{self._notification_token}:{category}"
+                            ),
+                            kind="engine.position_mode",
+                            severity=NotificationSeverity.WARN,
+                            account_id=fr.account_id,
+                            text=(
+                                "Не удалось проверить режим позиции follower; требуется проверка "
+                                f"(категория: {category})."
+                            ),
+                        )
+
+            await asyncio.gather(*(_bootstrap_follower_mode(fr) for fr in real_followers))
         exchange_info = await self.master_client.exchange_info(force=True)
         self._filters_cache = exchange_info.tradable_filters()
         await self.projector.rebuild_full(self.master_client, "main")
@@ -788,6 +889,12 @@ class App:
             stop_event = getattr(self, "stop_event", None)
             if stop_event is not None:
                 stop_event.set()
+            dispatcher = getattr(self, "_delta_dispatcher", None)
+            if dispatcher is not None:
+                await self._bounded(
+                    "drain-master-deltas",
+                    dispatcher.drain_and_fence(close=True, timeout_s=STOP_STEP_TIMEOUT_S),
+                )
             coordinator = getattr(self, "coordinator", None)
             if coordinator is not None:
                 await self._bounded(
@@ -1073,8 +1180,12 @@ class App:
                     recovery_requested = getattr(self, "_master_recovery_requested", None)
                     if recovery_requested is not None:
                         recovery_requested.clear()
+                    await self.drain_master_deltas()
                     event_seq = getattr(self, "_master_event_seq", 0)
                     await self.projector.rebuild_full(self.master_client, "main")
+                    dispatcher = getattr(self, "_delta_dispatcher", None)
+                    if dispatcher is not None:
+                        dispatcher.fence_generation(self.projector.generation)
                     # REST snapshot carries real marks; WS deltas carry mark 0.
                     self._sync_shadow_marks()
 
@@ -1120,6 +1231,8 @@ class App:
                     # slow close-only follower sweep. This second REST cutover
                     # is the state used for risk-increasing reconciliation.
                     await self.projector.rebuild_full(self.master_client, "main")
+                    if dispatcher is not None:
+                        dispatcher.fence_generation(self.projector.generation)
                     # Entry cutover carries the freshest REST marks.
                     self._sync_shadow_marks()
                     if (
@@ -1201,6 +1314,19 @@ class App:
             finally:
                 self._ingest_queue.task_done()
 
+    async def _on_projector_delta(self, delta: MasterDelta) -> None:
+        dispatcher = getattr(self, "_delta_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.enqueue(delta)
+            return
+        await self._on_delta(delta)
+
+    async def drain_master_deltas(self) -> None:
+        """Drain and fence queued/in-flight master WS delta dispatches (Seam E)."""
+        dispatcher = getattr(self, "_delta_dispatcher", None)
+        if dispatcher is not None:
+            await dispatcher.drain_and_fence()
+
     async def _on_delta(self, delta) -> None:
         # A user-data event is a trigger, not an authoritative market quote.
         # Refresh mark prices for affected symbols before allowing entry,
@@ -1209,7 +1335,10 @@ class App:
         # recoverable from the exchange snapshot.
         try:
             await self.projector.refresh_mark_prices(
-                self.master_client, "main", delta.changed_symbols
+                self.master_client,
+                "main",
+                delta.changed_symbols,
+                target_state=delta.state,
             )
         except Exception as exc:  # noqa: BLE001 - safety gate around REST refresh
             log.error("master mark refresh failed: %s", exc)
@@ -1447,10 +1576,20 @@ class App:
                 pass
             try:
                 sweep_count += 1
+                resnapshot_every = max(
+                    1,
+                    int(
+                        getattr(
+                            getattr(self, "cfg", None),
+                            "master_resnapshot_every_sweeps",
+                            MASTER_RESNAPSHOT_EVERY_SWEEPS,
+                        )
+                    ),
+                )
                 if (
                     not self._stream_connected
                     or self.projector.dirty_symbols
-                    or sweep_count % MASTER_RESNAPSHOT_EVERY_SWEEPS == 0
+                    or sweep_count % resnapshot_every == 0
                 ):
                     # Without a live stream this stays close-only. With a live
                     # stream the two-phase boundary may reopen local increases.
