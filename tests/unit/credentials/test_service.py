@@ -75,8 +75,9 @@ async def test_blob_is_encrypted_json(db):
     )
     assert row["algo"] == "AESGCM-v2"
     raw = bytes(row["encrypted"])
-    with pytest.raises(UnicodeDecodeError):
-        json.loads(raw)  # not plaintext
+    assert SIGNER_KEY.encode() not in raw
+    with pytest.raises((UnicodeDecodeError, json.JSONDecodeError)):
+        json.loads(raw)  # not plaintext (random nonce may start with UTF-16 BOM)
     with pytest.raises(InvalidTag):
         crypto.decrypt(KEY32, raw)  # fails without account-bound AAD
     data = json.loads(crypto.decrypt(KEY32, raw, aad=credentials_aad("copyc1")))

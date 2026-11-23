@@ -102,6 +102,8 @@ class Reconciler:
             if snapshot_scope
             else None
         )
+        state_fresh = getattr(self._coordinator, "_state_fresh", None)
+        master_fresh = state_fresh(master_state) if callable(state_fresh) else None
         semaphore = asyncio.Semaphore(RECOMPUTE_CONCURRENCY)
 
         async def _run(fr) -> tuple[str, int, str | None]:
@@ -109,7 +111,7 @@ class Reconciler:
             try:
                 async with semaphore:
                     count = await self._coordinator.recompute_follower(
-                        fr, delta, snapshot_scope=scoped
+                        fr, delta, snapshot_scope=scoped, master_fresh=master_fresh
                     )
                 if count is None or count < 0:
                     return fr.account_id, -1, "generation-not-evaluated"

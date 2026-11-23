@@ -192,3 +192,111 @@ async def test_non_resume_confirmation_carries_no_context(preview_env):
     _, _, service = preview_env
     confirmation = await service.begin_confirmation(USER_ID, ConfirmationAction.DISCONNECT)
     assert confirmation.resume_context is None
+
+
+async def test_first_resume_succeeds_when_initial_agent_validation_missing_and_blocks_rotation(
+    tmp_path: Path,
+):
+    """P2: initial empty agent_validations row bootstraps cleanly on 1st resume,
+    while real credential rotation still fails closed with StaleOperationError."""
+    from copytradeaster.application.adapters_onboarding import read_account_version
+    from copytradeaster.application.models import StaleOperationError, SystemState
+    from copytradeaster.credentials.service import SqliteCredentials
+
+    db = Database(tmp_path / "resume_version.sqlite3")
+    await db.connect()
+    await db.migrate()
+    try:
+        creds = SqliteCredentials(db, bytes.fromhex("11" * 32))
+        await creds.load()
+        await creds.import_identity(
+            account_id="copyc2",
+            user=USER_ADDRESS,
+            signer_private_key_hex="0x" + "22" * 32,
+            role="follower",
+            label="copyc2",
+        )
+        signer_addr = creds.identity("copyc2").signer
+        await TelegramUserRepo(db).upsert(USER_ID, 700, account_id="copyc2")
+        await SettingsRepo(db).set_flag("ready", "true")
+        await SettingsRepo(db).upsert_policy(
+            RiskPolicy(
+                risk_percent=D("0.01"),
+                max_leverage=5,
+                max_entry_deviation_pct=D("0.05"),
+                enabled=True,
+                allow_new_entries=False,
+            ),
+            "copyc2",
+        )
+
+        rotate_credentials_during_refresh = False
+        resumed: list[str] = []
+
+        class _ResumeRuntime:
+            def __init__(self, database: Database) -> None:
+                self.db = database
+
+            async def system_state(self) -> SystemState:
+                return SystemState.READY
+
+            async def is_account_registered(self, _aid: str) -> bool:
+                return True
+
+            async def account_version(self, aid: str) -> str | None:
+                return await read_account_version(self.db, aid)
+
+            async def cached_snapshot(self, _aid: str):
+                return {"positions": {}, "available_usdt": "1000"}, NOW
+
+            async def refresh_snapshot(self, _aid: str):
+                return {"positions": {}, "available_usdt": "1000"}, NOW
+
+            async def master_has_open_positions(self) -> bool:
+                return False
+
+            async def refresh_agent_permission(self, aid: str) -> AgentValidation:
+                if rotate_credentials_during_refresh:
+                    await self.db.execute_write(
+                        "UPDATE credentials SET updated_at=? WHERE account_id=?",
+                        ("2099-01-01T00:00:00+00:00", aid),
+                    )
+                return _validation(signer_address=signer_addr)
+
+            async def validate_resume_safety(self, _aid: str, _snapshot) -> None:
+                return None
+
+            async def resume_account(self, aid: str) -> None:
+                resumed.append(aid)
+
+            async def reconcile_account(self, _aid: str) -> None:
+                return None
+
+        runtime = _ResumeRuntime(db)
+        service = UserApplicationService(
+            runtime,  # type: ignore[arg-type]
+            admin_ids=[100],
+            clock=lambda: NOW,
+            testnet_check=True,
+        )
+
+        # Case 1: agent_validations is absent -> confirmation version has '-'.
+        # First confirmation-bound resume refreshes validation and succeeds!
+        initial_version = await read_account_version(db, "copyc2")
+        assert initial_version is not None and ":-:1" in initial_version
+        confirmation = await service.begin_confirmation(USER_ID, ConfirmationAction.RESUME)
+        dashboard = await service.resume(USER_ID, confirmation=confirmation)
+        assert dashboard.account_id == "copyc2"
+        policy_after = await SettingsRepo(db).get_policy("copyc2")
+        assert policy_after is not None and policy_after.allow_new_entries is True
+        assert resumed == ["copyc2"]
+
+        # Case 2: real credential rotation during refresh MUST still raise StaleOperationError.
+        await SettingsRepo(db).patch_policy("copyc2", allow_new_entries=False)
+        await db.execute_write("DELETE FROM agent_validations WHERE account_id='copyc2'")
+        rotate_credentials_during_refresh = True
+        confirmation2 = await service.begin_confirmation(USER_ID, ConfirmationAction.RESUME)
+        with pytest.raises(StaleOperationError, match="account credentials changed during resume"):
+            await service.resume(USER_ID, confirmation=confirmation2)
+    finally:
+        await db.close()

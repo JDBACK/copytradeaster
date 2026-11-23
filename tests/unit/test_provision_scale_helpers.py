@@ -268,8 +268,8 @@ def test_provisioner_cli_defaults_and_hybrid_observer_poll_scaling():
 
     assert hybrid._observer_poll_interval(1) == 0.5
     assert hybrid._observer_poll_interval(5) == 0.5
-    assert hybrid._observer_poll_interval(10) == 1.5
-    assert hybrid._observer_poll_interval(30) == 3.0
+    assert hybrid._observer_poll_interval(10) == 2.5
+    assert hybrid._observer_poll_interval(30) == 7.5
 
 
 async def test_hybrid_clone_real_accounts_preserves_builder_and_validations(tmp_path: Path):
@@ -379,3 +379,107 @@ async def test_hybrid_follower_state_short_circuits_on_first_mismatch():
     assert matched is False
     # Short-circuited on f1 instead of burning 30 follower queries.
     assert queried == ["f1"]
+
+
+async def test_wait_follower_state_tracks_unmatched_and_uses_scoped_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    hybrid = _load_script("hybrid_load_test")
+    monkeypatch.setattr(hybrid, "_observer_poll_interval", lambda _n: 0.01)
+
+    position_calls: list[str] = []
+    reconcile_scopes: list[object] = []
+
+    class _Pos:
+        def __init__(self, amt: Decimal) -> None:
+            self.position_amt = amt
+
+    class _Order:
+        type = "STOP_MARKET"
+
+    f2_ready = False
+
+    class _Client:
+        async def position_risk(self, aid: str, _symbol: str):
+            position_calls.append(aid)
+            if aid == "f1" or f2_ready:
+                return [_Pos(Decimal("1"))]
+            return []
+
+        async def open_orders(self, aid: str, _symbol: str):
+            if aid == "f1" or f2_ready:
+                return [_Order()]
+            return []
+
+    class _Executor:
+        async def wait_until_idle(self, _aid: str):
+            return None
+
+    class _Projector:
+        state = SimpleNamespace()
+
+        async def rebuild_full(self, _main, _aid: str):
+            return None
+
+    class _Reconciler:
+        async def reconcile(self, _state, *, reason: str, snapshot_scope=None):
+            nonlocal f2_ready
+            del reason
+            reconcile_scopes.append(snapshot_scope)
+            f2_ready = True
+
+    class _MainClient:
+        async def position_risk(self, _aid: str, _symbol: str):
+            return [_Pos(Decimal("1"))]
+
+    client = _Client()
+    app = SimpleNamespace(
+        followers=[
+            SimpleNamespace(account_id="f1", lock=asyncio.Lock(), client=client),
+            SimpleNamespace(account_id="f2", lock=asyncio.Lock(), client=client),
+        ],
+        executor=_Executor(),
+        projector=_Projector(),
+        reconciler=_Reconciler(),
+        _ingest_queue=asyncio.Queue(),
+    )
+    t = [0.0]
+
+    async def _fast_sleep(_sec: float) -> None:
+        t[0] += 9.0
+
+    monkeypatch.setattr(hybrid, "time", SimpleNamespace(monotonic=lambda: t[0]))
+    monkeypatch.setattr(hybrid.asyncio, "sleep", _fast_sleep)
+    stats = {"authoritative_recoveries": 0}
+    await hybrid._wait_follower_state_with_recovery(
+        app,
+        _MainClient(),
+        want_open=True,
+        want_protection=True,
+        timeout=60.0,
+        description="test-open",
+        retry_stats=stats,
+        symbol="SOLUSDT",
+    )
+    assert stats["authoritative_recoveries"] == 1
+    assert reconcile_scopes == [{"SOLUSDT"}]
+    # f1 matched on poll 1; poll 2 only re-checked f2 (still pending -> triggers recovery);
+    # poll 3 re-checked only f2 (now matched) -> final full confirmation of f1 & f2.
+    assert position_calls == ["f1", "f2", "f2", "f2", "f1", "f2"]
+
+
+async def test_flatten_account_skips_second_open_orders_when_already_flat():
+    hybrid = _load_script("hybrid_load_test")
+    calls: list[str] = []
+
+    class _FlatClient:
+        async def open_orders(self, _aid: str):
+            calls.append("open_orders")
+            return []
+
+        async def position_risk(self, _aid: str):
+            calls.append("position_risk")
+            return []
+
+    await hybrid._flatten_account(_FlatClient(), "f1", "clean")
+    assert calls == ["open_orders", "position_risk"]

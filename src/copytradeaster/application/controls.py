@@ -297,6 +297,7 @@ class ControlsMixin:
             raise ConfirmationExpiredError("confirmation account has changed")
         permission, checked_at = await self._permission(account_id)
         validation_row = await self._validation_row(account_id)
+        had_validation_before = validation_row is not None
         try:
             permission_expiry = int(_row_value(validation_row, "expired_ms", 0))
         except (TypeError, ValueError):
@@ -349,6 +350,26 @@ class ControlsMixin:
                     or permission_expiry <= int(self._now().timestamp() * 1000)
                 ):
                     raise StaleOperationError("permission validation is stale")
+                # First resume after CLI/direct import may start with no agent_validations row:
+                # only the signer slot transitions from '-' to the freshly validated signer while
+                # credential updated_at and account enabled remain unchanged.
+                if not had_validation_before and validation_row is not None:
+                    refreshed_version = await self._account_version(account_id)
+                    before_parts = validated_account_version.rsplit(":", 2)
+                    after_parts = refreshed_version.rsplit(":", 2)
+                    refreshed_signer = str(_row_value(validation_row, "signer_address", "") or "")
+                    if (
+                        len(before_parts) == 3
+                        and len(after_parts) == 3
+                        and before_parts[0] == after_parts[0]
+                        and before_parts[2] == after_parts[2]
+                        and before_parts[1] == "-"
+                        and refreshed_signer
+                        and after_parts[1] == refreshed_signer
+                    ):
+                        if expected_account_version == validated_account_version:
+                            expected_account_version = refreshed_version
+                        validated_account_version = refreshed_version
         override_allowed = False
         if permission.warning == "permission_check_override":
             override_method = self._require_method(self._runtime, "permission_override_allowed")

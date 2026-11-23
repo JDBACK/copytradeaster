@@ -449,10 +449,10 @@ async def _cancel_master_order(
 
 
 def _observer_poll_interval(follower_count: int) -> float:
-    """Scale observer polling so 30-follower checks never starve App's request limiter."""
+    """Scale observer polling so 30-REAL-follower checks never starve App's request limiter."""
     if follower_count <= 5:
         return 0.5
-    return max(1.5, 0.1 * follower_count)
+    return max(2.0, 0.25 * follower_count)
 
 
 async def _wait_until(predicate, timeout: float, description: str, interval: float = 0.15):
@@ -463,6 +463,31 @@ async def _wait_until(predicate, timeout: float, description: str, interval: flo
             return result
         await asyncio.sleep(interval)
     raise TimeoutError(f"timed out waiting for {description}")
+
+
+async def _follower_matches(
+    fr,
+    want_open: bool,
+    want_protection: bool | None,
+    *,
+    symbol: str,
+) -> bool:
+    positions, orders = await asyncio.gather(
+        fr.client.position_risk(fr.account_id, symbol),
+        fr.client.open_orders(fr.account_id, symbol),
+    )
+    held = any(p.position_amt != 0 for p in positions)
+    if held != want_open:
+        return False
+    if want_protection is not None:
+        protections = [
+            o
+            for o in orders
+            if o.type in {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+        ]
+        if bool(protections) != want_protection:
+            return False
+    return True
 
 
 async def _follower_state(
@@ -481,21 +506,8 @@ async def _follower_state(
     if not app._ingest_queue.empty():
         return False
     for fr in app.followers:
-        positions, orders = await asyncio.gather(
-            fr.client.position_risk(fr.account_id, symbol),
-            fr.client.open_orders(fr.account_id, symbol),
-        )
-        held = any(p.position_amt != 0 for p in positions)
-        if held != want_open:
+        if not await _follower_matches(fr, want_open, want_protection, symbol=symbol):
             return False
-        if want_protection is not None:
-            protections = [
-                o
-                for o in orders
-                if o.type in {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
-            ]
-            if bool(protections) != want_protection:
-                return False
     return True
 
 
@@ -536,19 +548,42 @@ async def _wait_follower_state_with_recovery(
     retry_stats: dict[str, int],
     symbol: str = SYMBOL,
 ) -> None:
-    """Wait for fan-out and use the real master snapshot if WS delivery lags."""
+    """Wait for fan-out and use a scoped master snapshot if WS delivery lags."""
     started = time.monotonic()
     recovered = False
-    poll_interval = _observer_poll_interval(len(app.followers))
-    while time.monotonic() - started < timeout:
-        if await _follower_state(app, want_open, want_protection, symbol=symbol):
+    follower_count = len(app.followers)
+    poll_interval = _observer_poll_interval(follower_count)
+    recovery_after_s = max(8.0, 0.5 * follower_count)
+    matched: set[str] = set()
+    polls = 0
+
+    async def _wait_idle(fr) -> None:
+        await app.executor.wait_until_idle(fr.account_id)
+        async with fr.lock:
             return
-        if not recovered and time.monotonic() - started >= 8.0:
+
+    while time.monotonic() - started < timeout:
+        await asyncio.gather(*(_wait_idle(fr) for fr in app.followers))
+        if app._ingest_queue.empty():
+            polls += 1
+            pending = [fr for fr in app.followers if fr.account_id not in matched]
+            for fr in pending:
+                if await _follower_matches(fr, want_open, want_protection, symbol=symbol):
+                    matched.add(fr.account_id)
+            if len(matched) == follower_count:
+                if polls == 1 or await _follower_state(
+                    app, want_open, want_protection, symbol=symbol
+                ):
+                    return
+                matched.clear()
+        if not recovered and time.monotonic() - started >= recovery_after_s:
             master_positions = await _position(main, "main", symbol=symbol)
             if (want_open and master_positions) or (not want_open and not master_positions):
                 await app.projector.rebuild_full(main, "main")
                 await app.reconciler.reconcile(
-                    app.projector.state, reason=f"hybrid-load-authoritative:{description}"
+                    app.projector.state,
+                    reason=f"hybrid-load-authoritative:{description}",
+                    snapshot_scope={symbol},
                 )
                 retry_stats["authoritative_recoveries"] += 1
                 recovered = True
@@ -623,19 +658,23 @@ async def _classify_journal_health(db: Database) -> dict[str, object]:
     }
 
 
-async def _cancel_all(client, account_id: str) -> None:
-    for order in await client.open_orders(account_id):
+async def _cancel_all(client, account_id: str) -> bool:
+    orders = await client.open_orders(account_id)
+    for order in orders:
         with contextlib.suppress(Exception):
             await client.cancel_order(
                 account_id, order.symbol, orig_client_order_id=order.client_order_id
             )
+    return bool(orders)
 
 
 async def _flatten_account(client, account_id: str, coid_prefix: str) -> None:
-    await _cancel_all(client, account_id)
+    had_orders = await _cancel_all(client, account_id)
+    had_positions = False
     for index, position in enumerate(await client.position_risk(account_id)):
         if position.position_amt == 0:
             continue
+        had_positions = True
         side = Side.SELL if position.position_amt > 0 else Side.BUY
         reduce_only = position.position_side == PosSide.BOTH
         await client.place_order(
@@ -651,7 +690,87 @@ async def _flatten_account(client, account_id: str, coid_prefix: str) -> None:
                 new_client_order_id=f"{coid_prefix}-{index}-{int(time.time() * 1000)}"[:36],
             ),
         )
-    await _cancel_all(client, account_id)
+    if had_orders or had_positions:
+        await _cancel_all(client, account_id)
+
+
+async def _cleanup_and_audit_standalone(
+    cfg: Settings,
+    db_path: Path,
+    original_modes: dict[str, bool],
+    *,
+    shadow_errors: list[str] | None = None,
+    shadow_audit: dict[str, object] | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Flatten, restore modes, and audit all REAL accounts AFTER App.stop()."""
+    errors: list[str] = list(shadow_errors or [])
+    audit_rows: dict[str, object] = dict(shadow_audit or {})
+    db = Database(db_path)
+    await db.connect()
+    await db.migrate()
+    creds = SqliteCredentials(db, cfg.encryption_key_bytes(), trading_chain_id=cfg.trading_chain_id)
+    await creds.load()
+    http = httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+    limiter = RateLimits(
+        cfg.weight_limit_per_min,
+        cfg.orders_limit_per_min,
+        cfg.orders_limit_per_10s,
+    )
+    client = AsterClient(
+        http,
+        cfg.rest_base_url,
+        limiter,
+        creds,
+        creds,
+        NonceStore(db),
+    )
+    try:
+        rows = await db.fetchall(
+            "SELECT id, role FROM accounts WHERE COALESCE(execution_mode, 'REAL')='REAL' "
+            "AND enabled=1 AND (role='master' OR role='follower') ORDER BY id"
+        )
+        row_ids = [str(r["id"]) for r in rows]
+        real_ids = (["main"] if "main" in row_ids else []) + [
+            aid for aid in row_ids if aid != "main"
+        ]
+        for account_id in real_ids:
+            try:
+                await _flatten_account(client, account_id, "hl-clean")
+            except Exception as exc:  # noqa: BLE001 - cleanup must continue all accounts
+                errors.append(f"{account_id}: {exc}")
+        for account_id in real_ids:
+            wanted = original_modes.get(account_id)
+            if wanted is None:
+                continue
+            try:
+                current = await client.get_position_mode(account_id)
+                if current != wanted:
+                    await client.set_position_mode(account_id, wanted)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{account_id}: restore mode: {exc}")
+        for account_id in real_ids:
+            try:
+                positions = await client.position_risk(account_id)
+                orders = await client.open_orders(account_id)
+                audit_rows[account_id] = {
+                    "mode": "REAL",
+                    "positions": [
+                        {
+                            "symbol": p.symbol,
+                            "position_side": p.position_side.value,
+                            "qty": str(p.position_amt),
+                        }
+                        for p in positions
+                        if p.position_amt != 0
+                    ],
+                    "open_orders": [o.client_order_id for o in orders],
+                }
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{account_id}: final audit: {exc}")
+    finally:
+        await http.aclose()
+        await db.close()
+    return {"errors": errors}, audit_rows
 
 
 async def _cleanup(app, original_modes: dict[str, bool]) -> dict[str, object]:
@@ -1036,13 +1155,41 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
         raise
     finally:
         if started:
-            cleanup = await _cleanup(app, original_modes)
+            shadow_errors: list[str] = []
+            shadow_audit: dict[str, object] = {}
+            for fr in [f for f in app.followers if f.execution_mode == "SHADOW"]:
+                try:
+                    await _flatten_account(fr.client, fr.account_id, "hs-clean")
+                    positions = await fr.client.position_risk(fr.account_id)
+                    orders = await fr.client.open_orders(fr.account_id)
+                    shadow_audit[fr.account_id] = {
+                        "mode": "SHADOW",
+                        "positions": [
+                            {
+                                "symbol": p.symbol,
+                                "position_side": p.position_side.value,
+                                "qty": str(p.position_amt),
+                            }
+                            for p in positions
+                            if p.position_amt != 0
+                        ],
+                        "open_orders": [o.client_order_id for o in orders],
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    shadow_errors.append(f"{fr.account_id}: {exc}")
             try:
-                result["cleanup"] = cleanup
-                result["audit_after_cleanup"] = await _audit(app)
-            except Exception as exc:  # noqa: BLE001
-                cleanup.setdefault("errors", []).append(f"final audit: {exc}")
-            await app.stop()
+                await app.stop()
+            except Exception as exc:  # noqa: BLE001 - still run standalone cleanup
+                shadow_errors.append(f"app.stop: {exc}")
+            cleanup, audit_after = await _cleanup_and_audit_standalone(
+                run_cfg,
+                run_db,
+                original_modes,
+                shadow_errors=shadow_errors,
+                shadow_audit=shadow_audit,
+            )
+            result["cleanup"] = cleanup
+            result["audit_after_cleanup"] = audit_after
         else:
             result = {
                 "symbol": symbol,

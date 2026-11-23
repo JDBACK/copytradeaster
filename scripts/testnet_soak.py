@@ -25,7 +25,7 @@ from hybrid_load_test import (
     _auto_quantity,
     _cancel_master_order,
     _classify_journal_health,
-    _cleanup,
+    _cleanup_and_audit_standalone,
     _clone_real_accounts,
     _compute_trigger_price,
     _follower_protection_complete,
@@ -92,6 +92,30 @@ async def _follower_qty(app: App, *, symbol: str) -> dict[str, Decimal]:
     return result
 
 
+async def _slot_matches_follower(
+    fr,
+    *,
+    symbol: str,
+    stop_price: Decimal,
+    tp_price: Decimal | None,
+) -> bool:
+    positions, orders = await asyncio.gather(
+        fr.client.position_risk(fr.account_id, symbol),
+        fr.client.open_orders(fr.account_id, symbol),
+    )
+    legs = [position for position in positions if position.position_amt != 0]
+    if len(legs) != 1:
+        return False
+    bot_orders = [order for order in orders if order.client_order_id.startswith("ct")]
+    stops = [order for order in bot_orders if order.type in {"STOP_MARKET", "STOP"}]
+    tps = [order for order in bot_orders if order.type in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}]
+    if len(stops) != 1 or stops[0].stop_price != stop_price:
+        return False
+    if tp_price is None:
+        return not tps
+    return len(tps) == 1 and tps[0].stop_price == tp_price
+
+
 async def _slots_match(
     app: App,
     *,
@@ -100,24 +124,46 @@ async def _slots_match(
     tp_price: Decimal | None,
 ) -> bool:
     for fr in app.followers:
-        positions, orders = await asyncio.gather(
-            fr.client.position_risk(fr.account_id, symbol),
-            fr.client.open_orders(fr.account_id, symbol),
-        )
-        legs = [position for position in positions if position.position_amt != 0]
-        if len(legs) != 1:
-            return False
-        bot_orders = [order for order in orders if order.client_order_id.startswith("ct")]
-        stops = [order for order in bot_orders if order.type in {"STOP_MARKET", "STOP"}]
-        tps = [order for order in bot_orders if order.type in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}]
-        if len(stops) != 1 or stops[0].stop_price != stop_price:
-            return False
-        if tp_price is None:
-            if tps:
-                return False
-        elif len(tps) != 1 or tps[0].stop_price != tp_price:
+        if not await _slot_matches_follower(
+            fr, symbol=symbol, stop_price=stop_price, tp_price=tp_price
+        ):
             return False
     return True
+
+
+async def _wait_slots_match(
+    app: App,
+    *,
+    symbol: str,
+    stop_price: Decimal,
+    tp_price: Decimal | None,
+    timeout: float,
+    description: str,
+    interval: float,
+) -> None:
+    """Poll only unmatched followers until all match, then confirm once authoritatively."""
+    matched: set[str] = set()
+    polls = 0
+
+    async def _check() -> bool:
+        nonlocal polls
+        polls += 1
+        pending = [fr for fr in app.followers if fr.account_id not in matched]
+        for fr in pending:
+            if await _slot_matches_follower(
+                fr, symbol=symbol, stop_price=stop_price, tp_price=tp_price
+            ):
+                matched.add(fr.account_id)
+        if len(matched) < len(app.followers):
+            return False
+        if polls == 1 or await _slots_match(
+            app, symbol=symbol, stop_price=stop_price, tp_price=tp_price
+        ):
+            return True
+        matched.clear()
+        return False
+
+    await _wait_until(_check, timeout, description, interval=interval)
 
 
 def _retry_stats() -> dict[str, int]:
@@ -209,10 +255,13 @@ async def _cycle(
         retry_stats=stats,
         symbol=symbol,
     )
-    await _wait_until(
-        lambda: _slots_match(app, symbol=symbol, stop_price=stop_price, tp_price=None),
-        timeout,
-        f"soak initial stop slots {cycle}",
+    await _wait_slots_match(
+        app,
+        symbol=symbol,
+        stop_price=stop_price,
+        tp_price=None,
+        timeout=timeout,
+        description=f"soak initial stop slots {cycle}",
         interval=poll_interval,
     )
     initial_qty = await _follower_qty(app, symbol=symbol)
@@ -232,19 +281,23 @@ async def _cycle(
         stats,
     )
 
+    reduced_matched: set[str] = set()
+    reduced_qty: dict[str, Decimal] = {}
+
     async def reduced() -> bool:
-        for fr in app.followers:
+        pending = [fr for fr in app.followers if fr.account_id not in reduced_matched]
+        for fr in pending:
             positions = await fr.client.position_risk(fr.account_id, symbol)
             qty = sum(
                 (abs(p.position_amt) for p in positions if p.position_amt != 0),
                 Decimal(0),
             )
-            if not (Decimal(0) < qty < initial_qty[fr.account_id]):
-                return False
-        return True
+            if Decimal(0) < qty < initial_qty[fr.account_id]:
+                reduced_matched.add(fr.account_id)
+                reduced_qty[fr.account_id] = qty
+        return len(reduced_matched) == len(app.followers)
 
     await _wait_until(reduced, timeout, f"soak follower reduce {cycle}", interval=poll_interval)
-    reduced_qty = await _follower_qty(app, symbol=symbol)
     if not await _follower_protection_complete(app, symbol=symbol):
         raise RuntimeError(f"incomplete protection after reduce, soak cycle {cycle}")
 
@@ -262,16 +315,19 @@ async def _cycle(
         stats,
     )
 
+    grown_matched: set[str] = set()
+
     async def grown() -> bool:
-        for fr in app.followers:
+        pending = [fr for fr in app.followers if fr.account_id not in grown_matched]
+        for fr in pending:
             positions = await fr.client.position_risk(fr.account_id, symbol)
             qty = sum(
                 (abs(p.position_amt) for p in positions if p.position_amt != 0),
                 Decimal(0),
             )
-            if not (qty > reduced_qty[fr.account_id]):
-                return False
-        return True
+            if qty > reduced_qty[fr.account_id]:
+                grown_matched.add(fr.account_id)
+        return len(grown_matched) == len(app.followers)
 
     await _wait_until(grown, timeout, f"soak follower grow {cycle}", interval=poll_interval)
     if not await _follower_protection_complete(app, symbol=symbol):
@@ -298,10 +354,13 @@ async def _cycle(
         stats,
     )
     await _cancel_master_order(main, symbol, stop_coid, stats)
-    await _wait_until(
-        lambda: _slots_match(app, symbol=symbol, stop_price=moved_stop, tp_price=None),
-        timeout,
-        f"soak moved stop {cycle}",
+    await _wait_slots_match(
+        app,
+        symbol=symbol,
+        stop_price=moved_stop,
+        tp_price=None,
+        timeout=timeout,
+        description=f"soak moved stop {cycle}",
         interval=poll_interval,
     )
 
@@ -321,10 +380,13 @@ async def _cycle(
         ),
         stats,
     )
-    await _wait_until(
-        lambda: _slots_match(app, symbol=symbol, stop_price=moved_stop, tp_price=tp_price),
-        timeout,
-        f"soak initial TP {cycle}",
+    await _wait_slots_match(
+        app,
+        symbol=symbol,
+        stop_price=moved_stop,
+        tp_price=tp_price,
+        timeout=timeout,
+        description=f"soak initial TP {cycle}",
         interval=poll_interval,
     )
 
@@ -347,10 +409,13 @@ async def _cycle(
         stats,
     )
     await _cancel_master_order(main, symbol, tp_coid, stats)
-    await _wait_until(
-        lambda: _slots_match(app, symbol=symbol, stop_price=moved_stop, tp_price=moved_tp),
-        timeout,
-        f"soak moved TP {cycle}",
+    await _wait_slots_match(
+        app,
+        symbol=symbol,
+        stop_price=moved_stop,
+        tp_price=moved_tp,
+        timeout=timeout,
+        description=f"soak moved TP {cycle}",
         interval=poll_interval,
     )
 
@@ -507,7 +572,7 @@ async def run(args: argparse.Namespace) -> dict:
         reconnect_at = args.duration * 0.27
         restart_at = args.duration * 0.45
         kill_at = args.duration * 0.65
-        next_audit = 0.0
+        next_audit = 300.0
         cycle_index = 0
         reconnect_done = restart_done = kill_done = False
 
@@ -627,21 +692,20 @@ async def run(args: argparse.Namespace) -> dict:
         }
         raise
     finally:
-        if app is None:
-            try:
-                recovery_app = _new_app(run_cfg)
-                await recovery_app.start()
-                app = recovery_app
-            except Exception as exc:  # noqa: BLE001 - preserve original failure
-                app = None
-                result.setdefault("cleanup", {"errors": []})["errors"].append(
-                    f"could not start cleanup App: {exc}"
-                )
+        stop_errors: list[str] = []
         if app is not None:
-            cleanup = await _cleanup(app, original_modes)
-            result["cleanup"] = cleanup
-            result["audit_after_cleanup"] = await _audit(app)
-            await app.stop()
+            try:
+                await app.stop()
+            except Exception as exc:  # noqa: BLE001 - still run standalone cleanup
+                stop_errors.append(f"app.stop: {exc}")
+        cleanup, audit_after = await _cleanup_and_audit_standalone(
+            run_cfg,
+            run_db,
+            original_modes,
+            shadow_errors=stop_errors,
+        )
+        result["cleanup"] = cleanup
+        result["audit_after_cleanup"] = audit_after
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     return result

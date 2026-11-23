@@ -1034,15 +1034,21 @@ class Coordinator:
         return self._executor._commands
 
     async def recompute_follower(
-        self, fr: FollowerRuntime, delta: MasterDelta, *, snapshot_scope: set[str] | None = None
+        self,
+        fr: FollowerRuntime,
+        delta: MasterDelta,
+        *,
+        snapshot_scope: set[str] | None = None,
+        master_fresh: bool | None = None,
     ) -> int:
         if not await self._enter_generation():
             return -1
         self._last_master_state = delta.state
         self._last_master_state_at = time.monotonic()
-        token = self._snapshot_scope.set(snapshot_scope)
+        effective_scope = snapshot_scope if snapshot_scope is not None else self._snapshot_symbols
+        token = self._snapshot_scope.set(effective_scope)
         try:
-            return await self._recompute_follower(fr, delta)
+            return await self._recompute_follower(fr, delta, master_fresh=master_fresh)
         finally:
             self._snapshot_scope.reset(token)
             await self._leave_generation()

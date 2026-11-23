@@ -97,3 +97,91 @@ async def test_entry_drift_then_zero(env):
     fr.client.positions = follower_position()
     report2 = await reconciler.reconcile(master)
     assert report2.per_account["copyc1"] == 0
+
+
+async def test_reconcile_evaluates_master_freshness_once_across_followers(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    """No split-brain STALE_MASTER when follower 2's snapshot finishes past stale_master_ms."""
+    import copytradeaster.trading.coordinator as coordinator_mod
+    import copytradeaster.trading.reconciler as reconciler_mod
+
+    db = Database(tmp_path / "recon-fresh.sqlite3")
+    await db.connect()
+    await db.migrate()
+    try:
+        clock = [1_700_000_000.0]
+        monkeypatch.setattr(coordinator_mod.time, "time", lambda: clock[0])
+        # Serialize followers so f1 runs before f2 deterministically.
+        monkeypatch.setattr(reconciler_mod, "RECOMPUTE_CONCURRENCY", 1)
+
+        class _ClockAdvancingClient(FakeClient):
+            def __init__(self, advance_s: float = 0.0) -> None:
+                super().__init__()
+                self._advance_s = advance_s
+                self._advanced = False
+
+            async def position_risk(self, aid: str, symbol: str | None = None):
+                if self._advance_s and not self._advanced:
+                    self._advanced = True
+                    clock[0] += self._advance_s
+                return await super().position_risk(aid, symbol)
+
+        c1 = _ClockAdvancingClient(advance_s=6.0)
+        c2 = _ClockAdvancingClient(advance_s=0.0)
+        followers = [
+            FollowerRuntime(account_id="f1", client=c1, identity=None),
+            FollowerRuntime(account_id="f2", client=c2, identity=None),
+        ]
+        for aid in ("f1", "f2"):
+            await AccountRepo(db).upsert(aid, "follower", aid, f"0x{aid}")
+            await SettingsRepo(db).upsert_policy(
+                RiskPolicy(
+                    risk_percent=D("0.01"), max_leverage=20, max_entry_deviation_pct=D("0.01")
+                ),
+                aid,
+            )
+        clients_by_id = {"f1": c1, "f2": c2}
+        executor = Executor(
+            lambda aid: clients_by_id[aid],
+            CommandRepo(db),
+            OrderLinkRepo(db),
+            {},
+            settings=SettingsRepo(db),
+        )
+        coordinator = Coordinator(
+            followers,
+            SettingsRepo(db),
+            executor,
+            CopyTradeRepo(db),
+            OrderLinkRepo(db),
+            filters_provider,
+            SettingsRepo(db),
+            ["BTCUSDT"],
+            D("0.001"),
+            "MARK_PRICE",
+            stale_master_ms=5_000,
+        )
+        reconciler = Reconciler(coordinator)
+
+        # Master state is 1s old at sweep start -> fresh for BOTH followers even though f1 took 6s.
+        fresh_master = master_state()
+        fresh_master.event_time = int((clock[0] - 1.0) * 1000)
+        report = await reconciler.reconcile(fresh_master)
+        assert report.per_account["f1"] >= 1
+        assert report.per_account["f2"] >= 1
+        assert any(p["type"] == "MARKET" for p in c1.placed)
+        assert any(p["type"] == "MARKET" for p in c2.placed)
+
+        # Already-stale master state at sweep start blocks BOTH followers fail-closed.
+        c1.placed.clear()
+        c2.placed.clear()
+        stale_master = master_state()
+        stale_master.event_time = int((clock[0] - 10.0) * 1000)
+        stale_report = await reconciler.reconcile(stale_master)
+        assert stale_report.per_account["f1"] == 0
+        assert stale_report.per_account["f2"] == 0
+        assert c1.placed == []
+        assert c2.placed == []
+    finally:
+        await db.close()

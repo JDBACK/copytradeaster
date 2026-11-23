@@ -485,3 +485,86 @@ class TestMidFanoutAdmissionFailClosed:
         # f1 opened before the flip (proving admission was live); queued f2 is blocked fail-closed.
         assert len(exchange.audit("f1")["positions"]) == 1
         assert exchange.audit("f2")["positions"] == []
+
+
+class TestRecomputeFollowerSnapshotScopeDefault:
+    """recompute_follower(..., snapshot_scope=None) preserves CT_FOLLOWER_SNAPSHOT_SYMBOLS."""
+
+    @pytest.mark.parametrize(
+        ("configured_symbols", "call_scope", "expected_open_order_scopes"),
+        [
+            ({"SOLUSDT"}, None, ["SOLUSDT"]),
+            (None, None, [None]),
+            ({"SOLUSDT"}, {"BTCUSDT"}, ["BTCUSDT"]),
+        ],
+    )
+    async def test_recompute_follower_respects_snapshot_symbols_default(
+        self,
+        db: Database,
+        configured_symbols: set[str] | None,
+        call_scope: set[str] | None,
+        expected_open_order_scopes: list[str | None],
+    ):
+        from copytradeaster.domain.models import RiskPolicy
+        from copytradeaster.master.projector import MasterDelta, MasterState
+        from copytradeaster.storage.repositories import AccountRepo, CopyTradeRepo
+        from copytradeaster.trading.coordinator import Coordinator, FollowerRuntime
+
+        await AccountRepo(db).upsert("f1", "follower", "f1", "shadow://f1")
+        await SettingsRepo(db).upsert_policy(RiskPolicy(D("0.01"), 20, D("0.05")), "f1")
+
+        seen_open_orders_symbols: list[str | None] = []
+
+        class _ScopeSpyClient:
+            async def balance(self, _aid: str):
+                return [
+                    BalanceDTO.model_validate(
+                        {
+                            "asset": "USDT",
+                            "balance": "1000",
+                            "crossWalletBalance": "1000",
+                            "crossUnPnl": "0",
+                            "availableBalance": "1000",
+                            "maxWithdrawAmount": "1000",
+                        }
+                    )
+                ]
+
+            async def position_risk(self, _aid: str, symbol: str | None = None):
+                return []
+
+            async def open_orders(self, _aid: str, symbol: str | None = None):
+                seen_open_orders_symbols.append(symbol)
+                return []
+
+        client = _ScopeSpyClient()
+        settings_repo = SettingsRepo(db)
+        executor = Executor(
+            lambda _aid: client,  # type: ignore[arg-type]
+            CommandRepo(db),
+            OrderLinkRepo(db),
+            {},
+            settings=settings_repo,
+        )
+        coordinator = Coordinator(
+            followers=[FollowerRuntime("f1", client, None, execution_mode="SHADOW")],  # type: ignore[arg-type]
+            settings=settings_repo,
+            executor=executor,
+            trades=CopyTradeRepo(db),
+            links=OrderLinkRepo(db),
+            filters_provider=lambda: {},
+            app_flags=settings_repo,
+            symbol_whitelist=["SOLUSDT", "BTCUSDT"],
+            fee_buffer_pct=D("0.001"),
+            working_type="MARK_PRICE",
+            snapshot_symbols=configured_symbols,
+        )
+
+        delta = MasterDelta(frozenset({"*"}), MasterState())
+        count = await coordinator.recompute_follower(
+            coordinator.followers[0], delta, snapshot_scope=call_scope
+        )
+        assert count == 0
+        assert seen_open_orders_symbols == expected_open_order_scopes
+        # ContextVar must be cleanly reset to configured default after the call.
+        assert coordinator._snapshot_scope.get() == configured_symbols
