@@ -1,4 +1,19 @@
-import type { FillFacts, PositionSummaryDTO } from './types'
+import { formatUsdt } from './format'
+import type { FillFacts, MoneyComponent, PositionSummaryDTO } from './types'
+
+export function formatMoneyComponentValue(
+  key: 'commission' | 'funding' | 'builder',
+  component: MoneyComponent,
+): string {
+  if (component.state === 'unavailable') return 'Не проверено'
+  // Under included_in_commission policy, the Builder fee is charged inside the
+  // exchange COMMISSION flow and reported as complete 0. Naming that directly
+  // avoids printing a misleading "0,00 USDT" right under trading commissions.
+  if (key === 'builder' && component.state === 'complete' && Number(component.known_amount) === 0) {
+    return 'Включена в комиссию'
+  }
+  return `${formatUsdt(component.known_amount)}${component.state === 'partial' ? ' · частично' : ''}`
+}
 export function orderedPositions(positions: PositionSummaryDTO[], attention = false, search = '') {
   return positions.filter(p => (!attention || p.protection_state !== 'protected') && p.symbol.toUpperCase().includes(search.trim().toUpperCase())).sort((a, b) => Number(a.protection_state === 'protected') - Number(b.protection_state === 'protected') || a.symbol.localeCompare(b.symbol) || a.side.localeCompare(b.side))
 }

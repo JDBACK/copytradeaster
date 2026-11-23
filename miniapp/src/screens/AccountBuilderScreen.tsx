@@ -1,33 +1,14 @@
-/** Account + Builder screen (nested, Stage 3 part 2 P2.6, эталон 07-account-builder).
- *
- * Read-only attestation slice over the authoritative backend AccountBuilderDTO:
- * masked account/Agent/Builder identities, the actual authorized fee cap, Agent
- * permissions/expiry and the backend-controlled typed state.  The last
- * successfully received DTO stays on screen in local component state only
- * (no store): a failed manual refresh marks the view transport-stale instead
- * of destroying data, and a late request never overwrites a newer one
- * (sequence guard).  Stale never renders as verified.
- *
- * Actions are strictly backend-driven:
- * - «Перепроверить разрешения» runs the signed Agent + Builder re-check;
- * - «Переавторизовать» appears only when backend remediation == 'reauthorize'
- *   and reuses the Part 1 wallet/EIP-712 flow for the current signer
- *   (same-signer re-approval, no rotation, account stays paused);
- * - «Отключить аккаунт» is destructive, local-only (Aster-side Agent/Builder
- *   authorization is NOT revoked), and goes through the existing
- *   begin/confirm confirmation endpoints.
- */
+/** Account + Builder screen (nested, Stage 3 part 2 P2.6, эталон 07-account-builder). */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, type AuthContext } from '../api'
-import { Brand, ErrorBox, Row, Sheet } from '../components/ui'
+import { AccountBrand, ErrorBox, Row, Sheet } from '../components/ui'
 import { describeError } from '../errors'
 import { formatDateFromMs, formatFeeRate, formatTime } from '../format'
 import { hapticImpact, hapticNotify } from '../telegram'
 import {
-  createInjectedAdapter,
-  createWalletConnectAdapter,
-  walletConnectProjectId,
+  resolveWalletAdapter,
+  validateApproveAgentTypedData,
   WalletError,
   type WalletAdapter,
 } from '../wallet'
@@ -42,7 +23,8 @@ import { AGENT_EVIDENCE_EXPIRED_NOTE, TRANSPORT_STALE_WARNING } from '../systemS
 import type { AccountBuilderDTO, BuilderPrepareDTO, ConfirmationDTO } from '../types'
 import { railSpeaks } from '../live'
 import { MiniAppResources } from '../resources'
-import { useLiveSnapshot, useResource, useScreenResources, useTransportStale } from '../useResource'
+import { useLiveSnapshot, useResource, useScreenResources } from '../useResource'
+import { strengthForMutation, useUnknownMutationResolver } from '../useMutation'
 
 type LoadState =
   | { kind: 'loading' }
@@ -59,6 +41,8 @@ type ReauthState =
 export function AccountBuilderScreen({
   auth,
   accountMasked,
+  environment,
+  active = true,
   onNotConnected,
   resources: providedResources,
   foregroundSignal,
@@ -66,6 +50,8 @@ export function AccountBuilderScreen({
 }: {
   auth: AuthContext
   accountMasked?: string | null
+  environment?: string | null
+  active?: boolean
   onNotConnected: () => void
   resources?: MiniAppResources
   foregroundSignal?: number
@@ -81,27 +67,32 @@ export function AccountBuilderScreen({
   const [expiryReached, setExpiryReached] = useState(false)
   const adapterRef = useRef<WalletAdapter | null>(null)
   const resources = useScreenResources(providedResources, auth)
-  const resource = useResource({
+  const liveSnapshot = useLiveSnapshot(resources)
+  const ownerMutationState = resources.mutationState('account-builder')
+  const ownerActing = ownerMutationState !== null
+  const ownerActive = ownerMutationState === 'active'
+  const ownerUnknownReason = resources.mutationUnknownReason('account-builder')
+
+  // P0-FE-LOCK: force strength='strong' when reauthorization outcome is unknown
+  // so uncertainty resolves automatically even on a healthy live WebSocket.
+  const { snapshot, refresh: refreshResource } = useResource({
     resources,
     key: 'accountBuilder',
-    active: true,
-    strength: 'weak',
+    active,
+    strength: strengthForMutation('weak', ownerUnknownReason === 'account-reauthorize'),
     foregroundSignal,
   })
-  const resourceDto = resource.snapshot.data
+  const resourceDto = snapshot.data
   const expired = Boolean(
     resourceDto?.agent_expires_at_ms &&
       (resourceDto.agent_expires_at_ms <= openedAt ||
-        resourceDto.agent_expires_at_ms <= resource.snapshot.receivedAt ||
+        resourceDto.agent_expires_at_ms <= snapshot.receivedAt ||
         expiryReached),
   )
-  const builderTransportUnhealthy = useTransportStale(resources, resource.snapshot.error)
-  // Two different facts, deliberately not merged: a transport failure says the
-  // exchange is unreachable, while the local Agent deadline says our evidence
-  // aged out. Painting the second as "Нет связи" blamed the network for a
-  // verification deadline the app answers by proving the Agent again.
+  const builderTransportUnhealthy =
+    snapshot.error !== null || liveSnapshot.health === 'stale'
   const evidenceExpired = expired && resourceDto !== null
-  const railOwnsOutage = railSpeaks(useLiveSnapshot(resources), resourceDto !== null)
+  const railOwnsOutage = railSpeaks(liveSnapshot, resourceDto !== null)
   const resourceTransportStale =
     resourceDto !== null && builderTransportUnhealthy && !railOwnsOutage && !evidenceExpired
   const load: LoadState = resourceDto
@@ -111,14 +102,16 @@ export function AccountBuilderScreen({
         transportStale: resourceTransportStale,
         evidenceExpired,
       }
-    : resource.snapshot.error
-      ? { kind: 'error', code: resource.snapshot.error }
+    : snapshot.error
+      ? { kind: 'error', code: snapshot.error }
       : { kind: 'loading' }
-  const ownerMutationState = resources.mutationState('account-builder')
-  const ownerActing = ownerMutationState !== null
-  const ownerActive = ownerMutationState === 'active'
-  const ownerUnknownReason = resources.mutationUnknownReason('account-builder')
-  const ownerUnknownSince = resources.mutationUnknownSinceRevision('account-builder')
+
+  useUnknownMutationResolver({
+    resources,
+    mutationKey: 'account-builder',
+    snapshot,
+    onlyReason: 'account-reauthorize',
+  })
 
   const closeDisconnectSheetFromBack = useCallback(() => {
     if (pendingDisconnect === null) return false
@@ -133,8 +126,6 @@ export function AccountBuilderScreen({
 
   useEffect(() => {
     const expiresAt = resourceDto?.agent_expires_at_ms ?? null
-    // A new attestation can extend the deadline; reset the local semantic
-    // deadline watcher to that authoritative value.
     // oxlint-disable-next-line react/set-state-in-effect
     setExpiryReached(false)
     if (!expiresAt) return
@@ -145,9 +136,6 @@ export function AccountBuilderScreen({
         setExpiryReached(true)
         return
       }
-      // Browsers clamp 32-bit timeouts. Re-arm after the maximum safe delay
-      // rather than overflowing a far-future Agent expiry into an immediate
-      // callback. This is a one-shot semantic deadline, never polling.
       timer = window.setTimeout(arm, Math.min(remaining, 2_147_483_647))
     }
     arm()
@@ -156,17 +144,14 @@ export function AccountBuilderScreen({
     }
   }, [resourceDto?.agent_expires_at_ms])
 
-  // Expired evidence is answered by proving it again once, the way System
-  // Status re-proves aged permission evidence: keeping the amber banner and
-  // waiting for the user to press something is the nag L6 removed.
   const reproofedExpiry = useRef<number | null>(null)
   useEffect(() => {
     if (!expired || resourceDto === null) return
     const deadline = resourceDto.agent_expires_at_ms ?? null
     if (reproofedExpiry.current === deadline) return
     reproofedExpiry.current = deadline
-    void resource.refresh('weak').catch(() => {})
-  }, [expired, resource, resourceDto])
+    void refreshResource('weak').catch(() => {})
+  }, [expired, refreshResource, resourceDto])
 
   const refresh = useCallback(async () => {
     if (!resourceDto || refreshing) return
@@ -183,7 +168,7 @@ export function AccountBuilderScreen({
         resources.resolveUnknownMutation('account-builder')
         return
       }
-      await resource.refresh('strong')
+      await refreshResource('strong')
       if (ownerUnknownReason === 'account-reauthorize') {
         resources.resolveUnknownMutation('account-builder')
       }
@@ -195,40 +180,7 @@ export function AccountBuilderScreen({
     } finally {
       setRefreshing(false)
     }
-  }, [auth, onNotConnected, ownerUnknownReason, refreshing, resource, resourceDto, resources])
-
-  useEffect(() => {
-    if (
-      ownerUnknownReason !== 'account-reauthorize' ||
-      ownerUnknownSince === null
-    ) return
-    const snapshot = resource.snapshot
-    if (
-      snapshot.revision > ownerUnknownSince &&
-      snapshot.data !== null &&
-      snapshot.error === null &&
-      !snapshot.stale &&
-      snapshot.strength === 'strong'
-    ) {
-      resources.resolveUnknownMutation('account-builder')
-    }
-  }, [ownerUnknownReason, ownerUnknownSince, resource.snapshot, resources])
-
-  async function resolveAdapter(): Promise<WalletAdapter> {
-    if (adapterRef.current) return adapterRef.current
-    const injected = createInjectedAdapter()
-    if (injected) {
-      adapterRef.current = injected
-      return injected
-    }
-    const wcProjectId = walletConnectProjectId()
-    if (wcProjectId) {
-      const wc = await createWalletConnectAdapter(wcProjectId)
-      adapterRef.current = wc
-      return wc
-    }
-    throw new WalletError('no_wallet')
-  }
+  }, [auth, onNotConnected, ownerUnknownReason, refreshResource, refreshing, resourceDto, resources])
 
   const reportApi = useCallback(
     (event: string, err: ApiError) => {
@@ -236,6 +188,7 @@ export function AccountBuilderScreen({
     },
     [auth],
   )
+
   const startReauthorize = useCallback(async () => {
     if (!resourceDto || resourceDto.remediation !== 'reauthorize') return
     const release = resources.acquireMutation('account-builder')
@@ -247,13 +200,15 @@ export function AccountBuilderScreen({
     hapticImpact('medium')
     setReauth({ kind: 'preparing' })
     try {
-      const wallet = await resolveAdapter()
+      const wallet = await resolveWalletAdapter(adapterRef)
       await wallet.switchToRegistrationChain()
-      await wallet.connect()
+      const connectedAddress = await wallet.connect()
       const prepare = await api.reauthorizePrepare(auth)
       if (!prepare.pending_id || !prepare.eip712) {
-        throw new ApiError(0, 'network_error', 'Некорректный ответ сервера.')
+        throw new ApiError(0, 'invalid_response', 'Некорректный ответ сервера.')
       }
+      // SEC-09: verify connected wallet matches message.User and all WYSIWYS invariants.
+      validateApproveAgentTypedData(prepare.eip712, connectedAddress, prepare, environment)
       setReauth({ kind: 'signing', prepare })
     } catch (err) {
       if (resources.handleInvalidSessionError(err)) return
@@ -263,13 +218,9 @@ export function AccountBuilderScreen({
       if (err instanceof ApiError) reportApi('reauthorize_prepare_failed', err)
       setReauth({ kind: 'failed', code })
     } finally {
-      // Only the prepare request is admitted here. Once the signing prompt is
-      // ready there is no network mutation in flight; submit takes a fresh
-      // owner lock below. Back/unmount during prepare therefore cannot start a
-      // duplicate prepare from a newly mounted screen.
       release()
     }
-  }, [auth, resourceDto, reauth.kind, reportApi, resources])
+  }, [auth, environment, resourceDto, reauth.kind, reportApi, resources])
 
   const signReauthorize = useCallback(async () => {
     if (reauth.kind !== 'signing') return
@@ -283,20 +234,17 @@ export function AccountBuilderScreen({
     hapticImpact('medium')
     setReauth({ kind: 'submitting' })
     try {
-      const wallet = await resolveAdapter()
+      const wallet = await resolveWalletAdapter(adapterRef)
       const address = await wallet.connect()
+      // SEC-09: re-verify wallet address + typedData immediately before eth_signTypedData_v4.
+      validateApproveAgentTypedData(prepare.eip712, address, prepare, environment)
       const signature = await wallet.signTypedData(address, prepare.eip712)
       await api.reauthorizeSubmit(auth, prepare.pending_id, signature)
-      // The proof was rebuilt server-side: a strong owner read is shared with
-      // equivalent post-write checks. Fence any read that began before submit,
-      // then wait for the current invalidation revision (max one follow-up).
       resources.invalidate(['accountBuilder', 'dashboard', 'status'])
       try {
         await resources.refreshCurrent('accountBuilder', 'strong')
       } catch (verifyErr) {
         if (resources.handleInvalidSessionError(verifyErr)) return
-        // The submit returned success, but until a later authoritative
-        // attestation lands the old remediation must not enable another write.
         resources.markMutationUnknown('account-builder', 'account-reauthorize')
         setReauth({ kind: 'failed', code: verifyErr instanceof ApiError ? verifyErr.code : 'network_error' })
         return
@@ -309,10 +257,6 @@ export function AccountBuilderScreen({
         err instanceof ApiError ? err.code : err instanceof WalletError ? err.code : 'network_error'
       if (code === 'network_error' || code === 'timeout_error') {
         try {
-          // The submit may have committed. A strong attestation that began
-          // before submit is causally too old to reconcile that outcome, so
-          // fence it and let refreshCurrent perform at most one post-boundary
-          // follow-up before deciding whether the authorization is verified.
           resources.invalidate(['accountBuilder'])
           const current = await resources.refreshCurrent('accountBuilder', 'strong')
           if (isAccountBuilderVerified(current)) {
@@ -323,8 +267,6 @@ export function AccountBuilderScreen({
           }
         } catch (verifyErr) {
           if (resources.handleInvalidSessionError(verifyErr)) return
-          // Mutation outcome + attestation are both unknown. Retain typed
-          // uncertainty across Back/remount; a later strong attestation may clear it.
           resources.markMutationUnknown('account-builder', 'account-reauthorize')
         }
       }
@@ -334,7 +276,7 @@ export function AccountBuilderScreen({
     } finally {
       release()
     }
-  }, [auth, reauth, reportApi, resources])
+  }, [auth, environment, reauth, reportApi, resources])
 
   const startDisconnect = useCallback(async () => {
     if (acting || pendingDisconnect) return
@@ -352,9 +294,6 @@ export function AccountBuilderScreen({
       setFatalError(err instanceof ApiError ? err.code : 'network_error')
     } finally {
       setActing(false)
-      // beginConfirmation is admission-only; the returned token is local UI
-      // state and confirm acquires a new owner lock. A Back/unmount while this
-      // request is pending cannot issue a second begin from a remount.
       release()
     }
   }, [acting, auth, pendingDisconnect, resources])
@@ -369,7 +308,6 @@ export function AccountBuilderScreen({
       await api.confirmConfirmation(auth, pendingDisconnect)
       hapticNotify('success')
       setPendingDisconnect(null)
-      // Local identity is gone: return to the onboarding/session flow.
       onNotConnected()
     } catch (err) {
       setPendingDisconnect(null)
@@ -385,8 +323,6 @@ export function AccountBuilderScreen({
           }
         } catch (verifyErr) {
           if (resources.handleInvalidSessionError(verifyErr)) return
-          // Disconnect may already have committed and consumed the token. Keep
-          // typed uncertainty until a later authoritative session check.
           resources.markMutationUnknown('account-builder', 'account-disconnect')
         }
       }
@@ -398,17 +334,7 @@ export function AccountBuilderScreen({
     }
   }, [acting, auth, onNotConnected, ownerActing, pendingDisconnect, resources])
 
-  const brand = (
-    <Brand
-      right={
-        accountMasked ? (
-          <span className="wallet-chip num">{accountMasked}</span>
-        ) : (
-          <span className="badge-testnet">Aster testnet</span>
-        )
-      }
-    />
-  )
+  const brand = <AccountBrand accountMasked={accountMasked} environment={environment} />
 
   if (load.kind === 'loading') {
     return (
@@ -432,23 +358,17 @@ export function AccountBuilderScreen({
         <h1 className="h1" style={{ marginTop: 4 }}>
           Подключение Aster
         </h1>
-        {/* No retry button: a failed read heals on the bounded backoff, and the
-            one explicit control on this screen re-proves Agent permissions. */}
         <ErrorBox title={error.title} hint={error.hint} code={load.code} />
       </div>
     )
   }
 
   const { dto, transportStale, evidenceExpired: expiredEvidence } = load
-  // P2.5 pattern: past data stays visible, but a transport failure strips
-  // the green verified visual until a refresh succeeds again.  A
-  // transport-stale snapshot must never render as fresh verified.
   const hero = transportStale
     ? { label: 'Данные устарели', tone: 'warning' as const }
     : expiredEvidence
       ? { label: 'Требуется проверка', tone: 'warning' as const }
       : stateCopy(dto.state)
-  const verified = isAccountBuilderVerified(dto) && !transportStale && !expiredEvidence
   const canReauthorize = dto.remediation === 'reauthorize'
   const reauthBusy =
     reauth.kind === 'preparing' || reauth.kind === 'signing' || reauth.kind === 'submitting'
@@ -517,10 +437,7 @@ export function AccountBuilderScreen({
           value={
             dto.verified_at
               ? formatTime(dto.verified_at)
-              : // A direct connection has nothing to confirm; saying "no
-                // confirmation" next to "Builder не используется" reads like a
-                // problem where the honest answer is that no Builder is needed.
-                dto.state === 'not_applicable'
+              : dto.state === 'not_applicable'
                 ? 'Не требуется'
                 : 'Нет подтверждения'
           }
@@ -567,7 +484,7 @@ export function AccountBuilderScreen({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={reauthBusy && reauth.kind !== 'signing'}
+            disabled={ownerActing}
             onClick={() => void signReauthorize()}
           >
             Подписать в кошельке
@@ -605,7 +522,7 @@ export function AccountBuilderScreen({
       {pendingDisconnect && (
         <Sheet
           title={DISCONNECT_CONFIRM_TITLE}
-          body={verified ? `${DISCONNECT_CONFIRM_BODY}` : DISCONNECT_CONFIRM_BODY}
+          body={DISCONNECT_CONFIRM_BODY}
           onClose={() => {
             if (!acting) setPendingDisconnect(null)
           }}

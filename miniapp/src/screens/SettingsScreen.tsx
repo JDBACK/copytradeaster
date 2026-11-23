@@ -7,7 +7,6 @@
  * and stale/degraded never reads «Всё работает». */
 
 import { useCallback, useEffect, useMemo } from 'react'
-import { HOME_REVALIDATE_MS } from '../revalidate'
 import type { AuthContext } from '../api'
 import { formatPercent } from '../format'
 import type { NestedScreen } from '../navigation'
@@ -18,9 +17,9 @@ import {
 } from '../settingsView'
 import { hapticImpact } from '../telegram'
 import type { DashboardDTO } from '../types'
-import { Brand, ErrorBox } from '../components/ui'
+import { AccountBrand, ErrorBox } from '../components/ui'
 import { describeError } from '../errors'
-import { MiniAppResources } from '../resources'
+import { HOME_REVALIDATE_MS, MiniAppResources } from '../resources'
 import { createSettingsPrefetch, type SettingsPrefetchKey } from '../settingsPrefetch'
 import { useResource, useScreenResources, useTransportStale } from '../useResource'
 
@@ -39,7 +38,6 @@ export function SettingsScreen({
   resources: providedResources,
   foregroundSignal,
   environment,
-  invalidateSignal: _invalidateSignal,
 }: {
   auth: AuthContext
   environment?: string | null
@@ -51,15 +49,12 @@ export function SettingsScreen({
   warm?: boolean
   resources?: MiniAppResources
   foregroundSignal?: number
-  /** @deprecated S2 resources own invalidation; kept for standalone legacy tests. */
-  invalidateSignal?: number
 }) {
-  void _invalidateSignal
   const resources = useScreenResources(providedResources, auth)
   const resource = useResource({
     resources,
     key: 'dashboard',
-    enabled: warm,
+    enabled: warm || active,
     active,
     ttlMs: HOME_REVALIDATE_MS,
     strength: 'weak',
@@ -99,15 +94,7 @@ export function SettingsScreen({
   if (load.kind === 'loading') {
     return (
       <div className="screen">
-        <Brand
-          right={
-            accountMasked ? (
-              <span className="wallet-chip num">{accountMasked}</span>
-            ) : (
-              <span className="badge-testnet">Aster testnet</span>
-            )
-          }
-        />
+        <AccountBrand accountMasked={accountMasked} environment={environment} />
         <h1 className="h1" style={{ marginTop: 4 }}>
           Настройки
         </h1>
@@ -121,15 +108,7 @@ export function SettingsScreen({
     const copy = describeError(load.code)
     return (
       <div className="screen">
-        <Brand
-          right={
-            accountMasked ? (
-              <span className="wallet-chip num">{accountMasked}</span>
-            ) : (
-              <span className="badge-testnet">Aster testnet</span>
-            )
-          }
-        />
+        <AccountBrand accountMasked={accountMasked} environment={environment} />
         <h1 className="h1" style={{ marginTop: 4 }}>
           Настройки
         </h1>
@@ -195,15 +174,7 @@ export function SettingsView({
 
   return (
     <div className="screen">
-      <Brand
-        right={
-          account ? (
-            <span className="wallet-chip num">{account}</span>
-          ) : (
-            <span className="badge-testnet">Aster testnet</span>
-          )
-        }
-      />
+      <AccountBrand accountMasked={account} environment={environment} />
 
       <h1 className="h1" style={{ marginTop: 4 }}>
         Настройки

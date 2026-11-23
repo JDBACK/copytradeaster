@@ -38,6 +38,13 @@ const HEARTBEAT_TIMEOUT_MS = 30_000
  * routinely succeed in milliseconds; flashing "reconnecting" for a blip the
  * user never needed to know about is noise, not information. */
 const CONNECTING_NOTICE_MS = 2_500
+
+/** Locked Seam D WebSocket close codes (SEC-06). */
+export const WS_CLOSE_POLICY_VIOLATION = 1008
+export const WS_CLOSE_UNAUTHORIZED = 4001
+export const WS_CLOSE_REVOKED = 4003
+export const WS_CLOSE_SUPERSEDED = 4009
+
 const FULL_RECONCILE_RESOURCES = [
   'dashboard',
   'positions',
@@ -53,6 +60,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+function isTerminalScopeError(error: ApiError): boolean {
+  return (
+    error.status === 403 ||
+    error.code === 'live_scope_unavailable' ||
+    error.code === 'not_authorized' ||
+    error.code === 'forbidden'
+  )
+}
+
 export class MiniAppLiveSession {
   private readonly auth: AuthContext
   private readonly onUpdate: (event: LiveUpdate) => void
@@ -66,6 +82,7 @@ export class MiniAppLiveSession {
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null
   private lifecycleAttached = false
   private disposed = false
+  private terminated = false
   private generation = 0
   private reconnectAttempt = 0
   private established = false
@@ -98,13 +115,13 @@ export class MiniAppLiveSession {
   }
 
   start(): void {
-    if (this.disposed || this.socket || this.ticketAbort) return
+    if (this.disposed || this.terminated || this.socket || this.ticketAbort) return
     this.attachLifecycle()
     void this.connect()
   }
 
   retryNow(): void {
-    if (this.disposed) return
+    if (this.disposed || this.terminated) return
     this.clearReconnectTimer()
     this.clearStaleTimer()
     this.clearHeartbeatTimer()
@@ -123,6 +140,7 @@ export class MiniAppLiveSession {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.terminated = true
     this.generation += 1
     this.clearReconnectTimer()
     this.clearReconnectNotice()
@@ -136,8 +154,23 @@ export class MiniAppLiveSession {
     this.listeners.clear()
   }
 
+  private terminate(error: ApiError): void {
+    this.terminated = true
+    this.generation += 1
+    this.clearReconnectTimer()
+    this.clearReconnectNotice()
+    this.clearStaleTimer()
+    this.clearHeartbeatTimer()
+    this.detachLifecycle()
+    this.ticketAbort?.abort()
+    this.ticketAbort = null
+    this.socket = null
+    this.publish({ health: 'stale', retrying: false })
+    this.onInvalidSession(error)
+  }
+
   private async connect(): Promise<void> {
-    if (this.disposed || typeof WebSocket === 'undefined') return
+    if (this.disposed || this.terminated || typeof WebSocket === 'undefined') return
     const generation = ++this.generation
     const controller = new AbortController()
     this.ticketAbort = controller
@@ -148,18 +181,36 @@ export class MiniAppLiveSession {
     this.armStaleTimer()
     try {
       const grant = await api.liveTicket(this.auth, { timeoutMs: 8_000, signal: controller.signal })
-      if (this.disposed || generation !== this.generation) return
-      const socket = new WebSocket(this.socketUrl(grant.ticket))
+      if (this.disposed || this.terminated || generation !== this.generation) return
+      // SEC-06 / Seam D: never place the single-use ticket in the URL query string.
+      // Authenticate immediately on socket open via first-frame JSON auth payload.
+      const socket = new WebSocket(this.socketUrl())
       this.socket = socket
       this.armHeartbeatTimer(generation)
+      socket.onopen = () => {
+        if (this.disposed || this.terminated || generation !== this.generation || this.socket !== socket) {
+          return
+        }
+        try {
+          socket.send(JSON.stringify({ type: 'auth', ticket: grant.ticket }))
+        } catch {
+          socket.close()
+        }
+      }
       socket.onmessage = (message) => this.onMessage(generation, message.data)
       socket.onerror = () => socket.close()
-      socket.onclose = () => this.onClose(generation)
+      socket.onclose = (event) => this.onClose(generation, event?.code)
     } catch (error) {
-      if (this.disposed || generation !== this.generation) return
-      if (error instanceof ApiError && (error.status === 401 || error.code === 'invalid_session')) {
-        this.onInvalidSession(error)
-        return
+      if (this.disposed || this.terminated || generation !== this.generation) return
+      if (error instanceof ApiError) {
+        if (error.status === 401 || error.code === 'invalid_session') {
+          this.terminate(error)
+          return
+        }
+        if (isTerminalScopeError(error)) {
+          this.terminate(error)
+          return
+        }
       }
       this.scheduleReconnect()
     } finally {
@@ -168,7 +219,7 @@ export class MiniAppLiveSession {
   }
 
   private onMessage(generation: number, raw: unknown): void {
-    if (this.disposed || generation !== this.generation || typeof raw !== 'string') return
+    if (this.disposed || this.terminated || generation !== this.generation || typeof raw !== 'string') return
     let value: unknown
     try {
       value = JSON.parse(raw)
@@ -191,8 +242,11 @@ export class MiniAppLiveSession {
     }
     // A restarted process re-baselines from its (lower) counter: treat it as a
     // full reconciliation boundary rather than a stale/out-of-order message.
+    // P0-FE-HELLO: gate revisionGap on this.established so an initial hello with
+    // revision >= 2 establishes the baseline instead of triggering a duplicate
+    // cold-start reconciliation wave.
     const previousRevision = epochChanged ? -1 : this.snapshot.revision
-    const revisionGap = epochChanged || revision > previousRevision + 1
+    const revisionGap = epochChanged || (this.established && revision > previousRevision + 1)
     const reconnectGap =
       value.type === 'hello' && this.established && (epochChanged || revision > previousRevision)
     const health = value.health
@@ -227,18 +281,28 @@ export class MiniAppLiveSession {
     }
   }
 
-  private onClose(generation: number): void {
-    if (this.disposed || generation !== this.generation) return
+  private onClose(generation: number, code?: number): void {
+    if (this.disposed || this.terminated || generation !== this.generation) return
     this.socket = null
     this.clearHeartbeatTimer()
-    // Stay on the last healthy verdict while the transport heals itself.
+    if (code === WS_CLOSE_REVOKED) {
+      this.terminate(new ApiError(403, 'not_authorized', 'Доступ отозван или аккаунт отключён.'))
+      return
+    }
+    if (code === WS_CLOSE_SUPERSEDED || code === WS_CLOSE_POLICY_VIOLATION) {
+      // Controlled backoff when evicted by a newer session (4009) or policy
+      // violation (1008) so parallel tabs never ping-pong reconnect storms.
+      this.reconnectAttempt = Math.max(this.reconnectAttempt, 3)
+    }
+    // 4001 (auth failed / expired ticket) and normal closes re-acquire a fresh
+    // ticket under bounded exponential backoff while staying quiet during grace.
     this.armReconnectNotice()
     this.armStaleTimer()
     this.scheduleReconnect()
   }
 
   private scheduleReconnect(): void {
-    if (this.disposed || this.reconnectTimer) return
+    if (this.disposed || this.terminated || this.reconnectTimer) return
     this.armReconnectNotice()
     this.armStaleTimer()
     const delay = Math.min(1_000 * 2 ** this.reconnectAttempt, RECONNECT_MAX_MS)
@@ -251,10 +315,10 @@ export class MiniAppLiveSession {
 
   /** Surface a failed reconnect only after it has actually been failing. */
   private armReconnectNotice(): void {
-    if (this.reconnectNoticeTimer || this.disposed) return
+    if (this.reconnectNoticeTimer || this.disposed || this.terminated) return
     this.reconnectNoticeTimer = setTimeout(() => {
       this.reconnectNoticeTimer = null
-      if (this.disposed || this.snapshot.health === 'live' || this.snapshot.health === 'stale') {
+      if (this.disposed || this.terminated || this.snapshot.health === 'live' || this.snapshot.health === 'stale') {
         return
       }
       this.publish({ health: this.automaticReconnectHealth(), retrying: true })
@@ -267,10 +331,10 @@ export class MiniAppLiveSession {
   }
 
   private armStaleTimer(): void {
-    if (this.staleTimer || this.disposed || this.snapshot.health === 'stale') return
+    if (this.staleTimer || this.disposed || this.terminated || this.snapshot.health === 'stale') return
     this.staleTimer = setTimeout(() => {
       this.staleTimer = null
-      if (!this.disposed && this.snapshot.health !== 'live') {
+      if (!this.disposed && !this.terminated && this.snapshot.health !== 'live') {
         this.publish({ health: 'stale', retrying: true })
       }
     }, STALE_AFTER_MS)
@@ -295,11 +359,12 @@ export class MiniAppLiveSession {
     this.clearHeartbeatTimer()
     if (
       this.disposed ||
+      this.terminated ||
       (typeof document !== 'undefined' && document.visibilityState === 'hidden')
     ) return
     this.heartbeatTimer = setTimeout(() => {
       this.heartbeatTimer = null
-      if (this.disposed || generation !== this.generation) return
+      if (this.disposed || this.terminated || generation !== this.generation) return
       this.publish({ health: 'stale', retrying: true })
       this.socket?.close()
     }, HEARTBEAT_TIMEOUT_MS)
@@ -313,6 +378,7 @@ export class MiniAppLiveSession {
   private readonly handleForeground = (): void => {
     if (
       this.disposed ||
+      this.terminated ||
       typeof document === 'undefined' ||
       document.visibilityState !== 'visible'
     ) return
@@ -353,10 +419,9 @@ export class MiniAppLiveSession {
     document.removeEventListener('visibilitychange', this.handleVisibility)
   }
 
-  private socketUrl(ticket: string): string {
+  private socketUrl(): string {
     const url = new URL('/miniapp/api/live', window.location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-    url.searchParams.set('ticket', ticket)
     return url.toString()
   }
 

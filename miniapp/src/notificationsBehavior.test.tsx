@@ -45,7 +45,7 @@ describe('NotificationsScreen hard session boundary', () => {
     expect(screen.queryByText(/настройка не изменилась/i)).toBeNull()
   })
 
-  it('does not disable the toggle for a routine revalidation, but does during an outage', () => {
+  it('does not disable the toggle for a routine revalidation, but does during an outage', async () => {
     const resources = new MiniAppResources(AUTH, 'notifications-stale-honesty')
     resources.publishConfirmed('notifications', dto())
     resources.invalidate(['notifications'])
@@ -59,14 +59,28 @@ describe('NotificationsScreen hard session boundary', () => {
     expect(screen.getByRole('switch', { name: 'Уведомления о сделках' })).not.toBeDisabled()
     first.unmount()
 
-    // A transport that is genuinely down still marks the cached value and
-    // holds the write.
+    // When the live rail already speaks for an outage, the screen suppresses
+    // its duplicate outage banner (one voice per fact) while still holding the
+    // switch disabled so no write runs against stale state.
     const offline = new MiniAppResources(AUTH, 'notifications-offline-honesty')
     offline.publishConfirmed('notifications', dto())
     vi.spyOn(offline, 'getLiveSnapshot').mockReturnValue({
       health: 'stale', revision: 1, lastUpdatedAt: 0, retrying: true,
     })
-    render(<NotificationsScreen auth={AUTH} resources={offline} />)
+    const staleRender = render(<NotificationsScreen auth={AUTH} resources={offline} />)
+    expect(screen.queryByText(/данные требуют проверки перед изменением/i)).toBeNull()
+    expect(screen.getByRole('switch', { name: 'Уведомления о сделках' })).toBeDisabled()
+    staleRender.unmount()
+
+    // When a read error occurs while the rail is silent, the screen banner speaks.
+    const readFailed = new MiniAppResources(AUTH, 'notifications-read-error-honesty')
+    readFailed.publishConfirmed('notifications', dto())
+    vi.spyOn(readFailed, 'getLiveSnapshot').mockReturnValue({
+      health: 'live', revision: 2, lastUpdatedAt: Date.now(), retrying: false,
+    })
+    vi.spyOn(api, 'notifications').mockRejectedValueOnce(new ApiError(0, 'network_error', 'offline'))
+    await readFailed.refresh('notifications', 'strong').catch(() => {})
+    render(<NotificationsScreen auth={AUTH} resources={readFailed} />)
     expect(screen.getByText(/данные требуют проверки перед изменением/i)).toBeDefined()
     expect(screen.getByRole('switch', { name: 'Уведомления о сделках' })).toBeDisabled()
   })

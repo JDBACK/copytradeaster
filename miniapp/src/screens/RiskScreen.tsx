@@ -1,19 +1,9 @@
-/** Risk on Stop screen (nested, P2.4, snap-strip redesign).
- *
- * Single numeric setting backed by the backend-owned policy: the scroll
- * picker positions are enumerated from the server DTO (min/max/step), so a
- * position is valid by construction and there is no manual input.  The UI
- * works in percents, the API travels in fraction Decimals.  The confirmed
- * value on screen only ever changes on a server response; failures keep
- * the last confirmed state for retry.
- *
- * The ruler control itself lives in components/RiskRuler.tsx (S2.5/S3.4):
- * it owns gesture/animation lifecycle; this screen owns draft/confirmed/save. */
+/** Risk on Stop screen (nested, P2.4, snap-strip redesign). */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, type AuthContext } from '../api'
+import { api, type AuthContext } from '../api'
 import { RiskRuler } from '../components/RiskRuler'
-import { Brand, ErrorBox } from '../components/ui'
+import { AccountBrand, ErrorBox } from '../components/ui'
 import { formatUsdt, formatDateTime } from '../format'
 import { describeError } from '../errors'
 import {
@@ -25,8 +15,14 @@ import {
 } from '../riskView'
 import type { RiskDTO } from '../types'
 import { hapticNotify } from '../telegram'
+import { railSpeaks } from '../live'
 import { MiniAppResources } from '../resources'
-import { useResource, useScreenResources, useTransportStale } from '../useResource'
+import { useLiveSnapshot, useResource, useScreenResources } from '../useResource'
+import {
+  runAmbiguousMutation,
+  strengthForMutation,
+  useUnknownMutationResolver,
+} from '../useMutation'
 
 type LoadState =
   | { kind: 'loading' }
@@ -36,6 +32,8 @@ type LoadState =
 export function RiskScreen({
   auth,
   accountMasked,
+  environment,
+  active: screenActive = true,
   onSaved,
   onDirtyChange,
   resources: providedResources,
@@ -43,46 +41,41 @@ export function RiskScreen({
 }: {
   auth: AuthContext
   accountMasked?: string | null
+  environment?: string | null
+  active?: boolean
   /** Fired after a successful save so the shell can stale dependent tabs. */
   onSaved?: () => void
   onDirtyChange?: (dirty: boolean) => void
   resources?: MiniAppResources
   foregroundSignal?: number
 }) {
-  // Currently selected fraction (a strip position by construction).
   const [selected, setSelected] = useState<string | null>(null)
-  // Synchronous mirror of `selected`: save reads the draft from here, not
-  // from possibly unflushed React state, so the button label and the POSTed
-  // Decimal fraction always match even when a gesture ends in the same tick
-  // as the save tap.
   const selectedRef = useRef<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-  // Success toast text ("Сохранено · 4,0%"); null hides it.
   const [toast, setToast] = useState<string | null>(null)
   const toastTimer = useRef<number | null>(null)
   const resources = useScreenResources(providedResources, auth)
+  const liveSnapshot = useLiveSnapshot(resources)
   const ownerMutationState = resources.mutationState('risk')
-  const ownerUnknownSince = resources.mutationUnknownSinceRevision('risk')
   const resource = useResource({
     resources,
     key: 'risk',
-    active: true,
-    // A retained ambiguous mutation is recovered only by post-boundary
-    // authoritative evidence. Risk has one read endpoint, but marking this
-    // owner read strong keeps the reconciliation contract typed and prevents a
-    // stale pre-mutation weak flight from clearing the lock.
-    strength: ownerMutationState === 'unknown' ? 'strong' : 'weak',
+    active: screenActive,
+    strength: strengthForMutation('weak', ownerMutationState === 'unknown'),
     foregroundSignal,
   })
-  const preview = useResource({ resources, key: 'riskPreview', active: true, foregroundSignal })
-  const previewUnhealthy = useTransportStale(resources, preview.snapshot.error)
+  const preview = useResource({ resources, key: 'riskPreview', active: screenActive, foregroundSignal })
+  const previewUnhealthy =
+    preview.snapshot.error !== null || liveSnapshot.health === 'stale'
   const resourceDto = resource.snapshot.data
   const lastServerValueRef = useRef<string | null>(null)
   const ownerSaving = ownerMutationState !== null
   const busy = saving || ownerSaving
-  const transportUnhealthy = useTransportStale(resources, resource.snapshot.error)
+  const transportUnhealthy =
+    resource.snapshot.error !== null || liveSnapshot.health === 'stale'
   const transportStale = resourceDto !== null && transportUnhealthy
+  const railOwnsOutage = railSpeaks(liveSnapshot, resourceDto !== null)
   const load: LoadState = resourceDto
     ? { kind: 'ready', dto: resourceDto }
     : resource.snapshot.error
@@ -106,30 +99,22 @@ export function RiskScreen({
     if (!draftWasClean) return
     const next = initialRiskSelection(resourceDto)
     selectedRef.current = next
-    // External server updates replace only a clean draft. A dirty draft keeps
-    // the user's choice and is revalidated against the new policy below.
     // oxlint-disable-next-line react/set-state-in-effect
     setSelected(next)
     setSaveError(null)
   }, [resourceDto])
 
-  useEffect(() => {
-    if (ownerMutationState !== 'unknown' || ownerUnknownSince === null) return
-    const snapshot = resource.snapshot
-    if (
-      snapshot.revision > ownerUnknownSince &&
-      snapshot.data !== null &&
-      snapshot.error === null &&
-      !snapshot.stale &&
-      snapshot.strength === 'strong'
-    ) {
-      resources.resolveUnknownMutation('risk')
-      // We no longer know whether the timed-out write committed. Conservatively
-      // stale every dependent projection after authoritative Risk truth arrives.
-      resources.invalidate(['dashboard', 'positions', 'status'])
-      onSaved?.()
-    }
-  }, [onSaved, ownerMutationState, ownerUnknownSince, resource.snapshot, resources])
+  const handleUnknownResolved = useCallback(() => {
+    resources.invalidate(['dashboard', 'positions', 'status'])
+    onSaved?.()
+  }, [onSaved, resources])
+
+  useUnknownMutationResolver({
+    resources,
+    mutationKey: 'risk',
+    snapshot: resource.snapshot,
+    onResolved: handleUnknownResolved,
+  })
 
   useEffect(
     () => () => {
@@ -144,27 +129,13 @@ export function RiskScreen({
     toastTimer.current = window.setTimeout(() => setToast(null), 2200)
   }
 
-  // Stable identity: the ruler's scroll callbacks close over it.
-  // Haptics live inside the ruler (step crossings, taps); this callback
-  // only moves the draft — never the server truth.
-  const pick = useCallback((fraction: string, opts?: { silent?: boolean }) => {
-    void opts
+  const pick = useCallback((fraction: string) => {
     selectedRef.current = fraction
     setSelected(fraction)
     setSaveError(null)
   }, [])
 
-  const brand = (
-    <Brand
-      right={
-        accountMasked ? (
-          <span className="wallet-chip num">{accountMasked}</span>
-        ) : (
-          <span className="badge-testnet">Aster testnet</span>
-        )
-      }
-    />
-  )
+  const brand = <AccountBrand accountMasked={accountMasked} environment={environment} />
 
   if (load.kind === 'loading') {
     return (
@@ -196,68 +167,44 @@ export function RiskScreen({
   const current = dto.risk_percent
   const active = selected ?? initialRiskSelection(dto)
   const steps = enumerateRiskSteps(dto)
-  // Stored value off the current grid (legacy policy): no tick is the truth,
-  // the ruler pre-selects the nearest step, and the banner asks for an
-  // explicit save.  Proven empty on the live DB (all rows on-grid) — this is
-  // pure defence for future policy changes.
   const legacy = steps.length > 0 && !isRiskAllowed(dto, current)
   const dirty = isRiskDirty(current, active)
   const allowed = steps.includes(active) && isRiskAllowed(dto, active)
   const canSave = dirty && allowed && !busy && !transportStale
+  const previewData = preview.snapshot.data
+  const previewStep =
+    previewData?.available_usdt != null
+      ? previewData.steps.find((step) => !isRiskDirty(step.risk_percent, active))
+      : undefined
 
   const save = async () => {
-    // Read the freshest draft synchronously: a gesture may have updated the
-    // ref in the same tick whose state update has not been flushed yet.
     const fraction = selectedRef.current ?? selected
     if (fraction === null || !isRiskAllowed(dto, fraction)) return
-    const release = resources.acquireMutation('risk')
-    if (!release) return
     setSaving(true)
     setSaveError(null)
     try {
-      const next = await api.setRiskPercent(auth, fraction)
-      resources.publishConfirmed('risk', next)
-      resources.invalidate(['dashboard', 'positions', 'status'])
-      setSelected(next.risk_percent)
-      selectedRef.current = next.risk_percent
-      flashToast(`Сохранено · ${formatRiskPercent(next.risk_percent)}`)
-      hapticNotify('success')
-      onSaved?.()
-    } catch (err) {
-      if (resources.handleInvalidSessionError(err)) return
-      const code = err instanceof ApiError ? err.code : 'network_error'
-      let verified = false
-      if (code === 'network_error' || code === 'timeout_error') {
-        // Fence any Risk read admitted before the ambiguous write. The first
-        // await may join that old flight, but refreshCurrent performs at most
-        // one post-boundary follow-up before we classify the outcome.
-        resources.invalidate(['risk'])
-        try {
-          const currentDto = await resources.refreshCurrent('risk', 'strong')
-          if (currentDto.risk_percent === fraction) {
-            resources.publishConfirmed('risk', currentDto)
-            resources.invalidate(['dashboard', 'positions', 'status'])
-            setSelected(currentDto.risk_percent)
-            selectedRef.current = currentDto.risk_percent
-            flashToast(`Сохранено · ${formatRiskPercent(currentDto.risk_percent)}`)
-            hapticNotify('success')
-            onSaved?.()
-            verified = true
-          }
-        } catch {
-          // Both mutation outcome and reconciliation are unknown. Retain the
-          // session owner lock across Back/remount; only a later authoritative
-          // read (manual/reactivation/foreground) may resolve it.
-          resources.markMutationUnknown('risk', 'risk')
-        }
-      }
-      if (!verified) {
-        setSaveError(code)
+      const outcome = await runAmbiguousMutation({
+        resources,
+        mutationKey: 'risk',
+        resourceKey: 'risk',
+        unknownReason: 'risk',
+        mutate: () => api.setRiskPercent(auth, fraction),
+        isVerified: (currentDto) => currentDto.risk_percent === fraction,
+        publishVerified: true,
+        invalidateOnSuccess: ['dashboard', 'positions', 'status'],
+      })
+      if (outcome.status === 'confirmed' || outcome.status === 'verified') {
+        setSelected(outcome.data.risk_percent)
+        selectedRef.current = outcome.data.risk_percent
+        flashToast(`Сохранено · ${formatRiskPercent(outcome.data.risk_percent)}`)
+        hapticNotify('success')
+        onSaved?.()
+      } else if (outcome.status === 'failed') {
+        setSaveError(outcome.code)
         hapticNotify('error')
       }
     } finally {
       setSaving(false)
-      release()
     }
   }
 
@@ -278,7 +225,7 @@ export function RiskScreen({
         />
       )}
 
-      {transportStale && (
+      {transportStale && !railOwnsOutage && (
         <div className="info-box risk-legacy-note" role="status">
           Показано последнее подтверждённое значение. Данные требуют проверки перед сохранением.
         </div>
@@ -326,9 +273,9 @@ export function RiskScreen({
 
       <section className="panel risk-demo">
         <h2 className="h2">Что это значит</h2>
-        {preview.snapshot.data?.available_usdt != null && preview.snapshot.data.steps.some(step => !isRiskDirty(step.risk_percent, active)) ? <>
-          <p className="lede">При доступных {formatUsdt(preview.snapshot.data.available_usdt)} расчётный бюджет на сделку — около {formatUsdt(preview.snapshot.data.steps.find(step => !isRiskDirty(step.risk_percent, active))?.budget_usdt)}.</p>
-          <p className="freshness">{preview.snapshot.data.freshness !== 'fresh' || previewUnhealthy ? 'Пример по последнему снимку' : 'Снимок'}: {formatDateTime(preview.snapshot.data.snapshot_captured_at)}</p>
+        {previewData?.available_usdt != null && previewStep ? <>
+          <p className="lede">При доступных {formatUsdt(previewData.available_usdt)} расчётный бюджет на сделку — около {formatUsdt(previewStep.budget_usdt)}.</p>
+          <p className="freshness">{previewData.freshness !== 'fresh' || previewUnhealthy ? 'Пример по последнему снимку' : 'Снимок'}: {formatDateTime(previewData.snapshot_captured_at)}</p>
         </> : <p className="lede">Денежный пример появится, когда баланс обновится.</p>}
         <p className="footer-note">Это бюджет расчёта объёма, а не гарантированный предел убытка: цена исполнения стопа и доступная сумма могут измениться.</p>
         <p className="footer-note">Новое значение используется в последующих расчётах. При проверке открытой позиции её объём может быть сокращён.</p>

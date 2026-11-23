@@ -12,7 +12,7 @@ import { SessionGate, type GateState } from './screens/SessionGate'
 import { SuccessScreen } from './screens/SuccessScreen'
 import { initData, isTelegram, setupTelegram, launchTradeRef } from './telegram'
 import type { BuilderOnboardedDTO, MiniAppSessionDTO } from './types'
-import { sessionDestination } from './session'
+import { sessionDestination, type SessionDestination } from './session'
 
 type Phase =
   | { kind: 'gate'; state: GateState }
@@ -20,6 +20,16 @@ type Phase =
   | { kind: 'attempt_recovery' }
   | { kind: 'success'; result: BuilderOnboardedDTO }
   | { kind: 'home' }
+
+const DESTINATION_PHASE: Record<SessionDestination, Phase> = {
+  runtime_recovery: { kind: 'gate', state: 'recovery_required' },
+  attempt_recovery: { kind: 'attempt_recovery' },
+  home: { kind: 'home' },
+  wizard: { kind: 'wizard' },
+  pending: { kind: 'gate', state: 'pending' },
+  rejected: { kind: 'gate', state: 'rejected' },
+  invalid: { kind: 'gate', state: 'invalid' },
+}
 
 const DEV_USER_ID = Number(
   (import.meta.env.VITE_DEV_USER_ID as string | undefined)?.trim() || 0,
@@ -38,6 +48,8 @@ export default function App() {
   const scopeGenerationRef = useRef(0)
   const lastSessionIdentityRef = useRef<{ userId: number; environment: string } | null>(null)
   const sessionInFlightRef = useRef<Promise<void> | null>(null)
+  const loadSessionRef = useRef<() => Promise<void>>(async () => {})
+  const disposeOnUnmountRef = useRef(false)
   const auth: AuthContext = useMemo(() => {
     const signed = initData()
     if (signed) return { initData: signed }
@@ -60,24 +72,33 @@ export default function App() {
     setPhase({ kind: 'gate', state: 'invalid' })
   }, [])
 
+  const handleLiveRevoked = useCallback(() => {
+    // WS 4003 (revoked/disconnected) or 403 live_scope_unavailable: tear down
+    // the connected resource owner and re-verify session truth via /session.
+    resourcesRef.current?.dispose()
+    resourcesRef.current = null
+    setResources(null)
+    void loadSessionRef.current()
+  }, [])
+
   const openResourceScope = useCallback(
-    ({ userId, environment }: { userId: number; environment: string }) => {
-      // The server contract currently has no opaque account scope token.
+    ({ userId, environment: env }: { userId: number; environment: string }) => {
       // Never key by account_masked: one owner lives only for this confirmed
       // connected-session generation and is explicitly disposed on exit.
       resourcesRef.current?.dispose()
       const generation = ++scopeGenerationRef.current
       const next = new MiniAppResources(
         auth,
-        `${userId}:${environment}:session-${generation}`,
+        `${userId}:${env}:session-${generation}`,
         handleResourceInvalidSession,
+        handleLiveRevoked,
       )
       next.startLive()
       resourcesRef.current = next
       setResources(next)
       return next
     },
-    [auth, handleResourceInvalidSession],
+    [auth, handleLiveRevoked, handleResourceInvalidSession],
   )
 
   const handleNotConnected = useCallback(() => {
@@ -98,28 +119,7 @@ export default function App() {
     } else {
       disposeResources()
     }
-    switch (destination) {
-      case 'runtime_recovery':
-        setPhase({ kind: 'gate', state: 'recovery_required' })
-        break
-      case 'attempt_recovery':
-        setPhase({ kind: 'attempt_recovery' })
-        break
-      case 'home':
-        setPhase({ kind: 'home' })
-        break
-      case 'wizard':
-        setPhase({ kind: 'wizard' })
-        break
-      case 'pending':
-        setPhase({ kind: 'gate', state: 'pending' })
-        break
-      case 'rejected':
-        setPhase({ kind: 'gate', state: 'rejected' })
-        break
-      default:
-        setPhase({ kind: 'gate', state: 'invalid' })
-    }
+    setPhase(DESTINATION_PHASE[destination] ?? { kind: 'gate', state: 'invalid' })
   }, [disposeResources, openResourceScope])
 
   const loadSession = useCallback(async () => {
@@ -155,6 +155,25 @@ export default function App() {
     }
   }, [auth, routeSession])
 
+  useEffect(() => {
+    loadSessionRef.current = loadSession
+  }, [loadSession])
+
+  const handleConnected = useCallback(
+    (result: BuilderOnboardedDTO) => {
+      if (result.account_masked) {
+        setAccountMasked(result.account_masked)
+      }
+      if (lastSessionIdentityRef.current) openResourceScope(lastSessionIdentityRef.current)
+      setPhase({ kind: 'success', result })
+    },
+    [openResourceScope],
+  )
+
+  const handleAlreadyConnected = useCallback(() => {
+    void loadSession()
+  }, [loadSession])
+
   const handleRecover = useCallback(async () => {
     setIsRecovering(true)
     setGateError(undefined)
@@ -163,6 +182,10 @@ export default function App() {
       routeSession(session)
     } catch (err: unknown) {
       if (err instanceof ApiError) {
+        if (err.status === 401 || err.code === 'invalid_session') {
+          handleResourceInvalidSession()
+          return
+        }
         setGateError(err.message)
       } else {
         setGateError('Не удалось восстановить запуск. Попробуйте снова.')
@@ -170,12 +193,28 @@ export default function App() {
     } finally {
       setIsRecovering(false)
     }
-  }, [auth, routeSession])
+  }, [auth, handleResourceInvalidSession, routeSession])
+
   useEffect(() => {
     setupTelegram()
     // oxlint-disable-next-line react/set-state-in-effect
     void loadSession()
   }, [loadSession])
+
+  // Dispose the resource owner and live WebSocket cleanly on real unmount while
+  // surviving React 19 StrictMode's synchronous cleanup+remount check.
+  useEffect(() => {
+    disposeOnUnmountRef.current = false
+    return () => {
+      disposeOnUnmountRef.current = true
+      queueMicrotask(() => {
+        if (disposeOnUnmountRef.current) {
+          resourcesRef.current?.dispose()
+          resourcesRef.current = null
+        }
+      })
+    }
+  }, [])
 
   const devBanner = devMode ? (
     <div className="dev-banner" role="note">
@@ -189,6 +228,7 @@ export default function App() {
       {phase.kind === 'gate' && (
         <SessionGate
           state={phase.state}
+          environment={environment}
           errorMessage={gateError}
           onRetry={() => void loadSession()}
           onRecover={() => void handleRecover()}
@@ -198,30 +238,24 @@ export default function App() {
       {phase.kind === 'wizard' && (
         <BuilderWizard
           auth={auth}
-          onConnected={(result) => {
-            if (result.account_masked) {
-              setAccountMasked(result.account_masked)
-            }
-            if (lastSessionIdentityRef.current) openResourceScope(lastSessionIdentityRef.current)
-            setPhase({ kind: 'success', result })
-          }}
+          environment={environment}
+          onConnected={handleConnected}
+          onAlreadyConnected={handleAlreadyConnected}
+          onInvalidSession={handleResourceInvalidSession}
         />
       )}
       {phase.kind === 'attempt_recovery' && (
         <BuilderAttemptRecovery
           auth={auth}
-          onConnected={(result) => {
-            if (result.account_masked) {
-              setAccountMasked(result.account_masked)
-            }
-            if (lastSessionIdentityRef.current) openResourceScope(lastSessionIdentityRef.current)
-            setPhase({ kind: 'success', result })
-          }}
+          environment={environment}
+          onConnected={handleConnected}
+          onInvalidSession={handleResourceInvalidSession}
         />
       )}
       {phase.kind === 'success' && (
         <SuccessScreen
           result={phase.result}
+          environment={environment}
           onHome={() => {
             if (resourcesRef.current) setPhase({ kind: 'home' })
             else void loadSession()

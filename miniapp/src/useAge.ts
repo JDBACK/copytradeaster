@@ -13,11 +13,13 @@ export function useAgeSeconds(
   baseSeconds: number | null | undefined,
   receivedAt: number,
 ): number | null {
+  const valid = typeof baseSeconds === 'number' && Number.isFinite(baseSeconds) && baseSeconds >= 0
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    if (!valid) return
     const timer = setInterval(() => setNow(Date.now()), TICK_MS)
     return () => clearInterval(timer)
-  }, [])
+  }, [valid])
   return agedSeconds(baseSeconds, receivedAt, now)
 }
 

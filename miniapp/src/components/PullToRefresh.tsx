@@ -18,6 +18,10 @@ const SETTLE_MS = 320
  *  should not stay pushed down by a 90 px pull for a second. */
 const REFRESH_REST_PX = 44
 
+function isInsideHorizontalControl(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('.risk-ruler-wrap') !== null
+}
+
 export function PullToRefresh({
   scroller,
   onRefresh,
@@ -34,10 +38,6 @@ export function PullToRefresh({
     refresh.current = onRefresh
   }, [onRefresh])
 
-  // The shell carries the pull variables, not the indicator: the content rides
-  // down with the finger and opens a real gap, and the indicator sits inside
-  // that gap. Before this, a full-width band slid over the heading it had
-  // nothing to do with, which read as an alien rectangle on the screen.
   useEffect(() => {
     const shell = scroller.current?.closest<HTMLElement>('.shell')
     if (!shell) return
@@ -54,19 +54,27 @@ export function PullToRefresh({
     if (!element) return
     const tracker = createPullTracker()
     let busy = false
+    let disposed = false
     let lastPhase = 'idle'
     // Telegram owns the vertical drag unless this gesture actually took it.
     let swipesHeld = false
     let settle: ReturnType<typeof setTimeout> | null = null
 
+    const clearSettle = () => {
+      if (settle !== null) {
+        clearTimeout(settle)
+        settle = null
+      }
+    }
+
     const begin = (x: number, y: number) => {
-      if (busy) return
+      if (busy || disposed) return
+      // Cancel any pending fold-away timer so a new pull started within 320 ms
+      // is never wiped back to PULL_IDLE mid-drag.
+      clearSettle()
       lastPhase = 'idle'
       const atTop = element.scrollTop <= 0
       tracker.start(x, y, atTop)
-      // Telegram drags the whole mini app sheet down with the same gesture.
-      // While the user is at the top of the content that gesture is ours; it is
-      // handed straight back on release (Bot API 7.7+; older clients ignore it).
       if (atTop) {
         swipesHeld = true
         setVerticalSwipes(false)
@@ -80,12 +88,10 @@ export function PullToRefresh({
     }
 
     const move = (x: number, y: number, claim: (() => void) | null) => {
+      if (disposed) return
       const gesture = tracker.move(x, y)
       if (!gesture.owned) return
       claim?.()
-      // One light tap the moment the pull becomes enough to refresh, the way a
-      // native list tells the finger it has arrived. It replaces the words the
-      // screen used to print over the content.
       if (gesture.phase === 'ready' && lastPhase !== 'ready') hapticImpact('light')
       lastPhase = gesture.phase
       setState({ phase: gesture.phase, distance: gesture.distance })
@@ -93,7 +99,7 @@ export function PullToRefresh({
 
     const finish = (cancelled: boolean) => {
       releaseSwipes()
-      if (busy) return
+      if (busy || disposed) return
       const { state: next, refresh: trigger } = tracker.release()
       if (cancelled || !trigger) {
         setState(cancelled ? tracker.cancel() : next)
@@ -104,17 +110,26 @@ export function PullToRefresh({
       hapticImpact('medium')
       void Promise.resolve(refresh.current())
         .then(
-          () => hapticNotify('success'),
-          () => hapticNotify('error'),
+          () => {
+            if (!disposed) hapticNotify('success')
+          },
+          () => {
+            if (!disposed) hapticNotify('error')
+          },
         )
         .finally(() => {
           busy = false
-          settle = setTimeout(() => setState(PULL_IDLE), SETTLE_MS)
+          if (disposed) return
+          clearSettle()
+          settle = setTimeout(() => {
+            settle = null
+            if (!disposed) setState(PULL_IDLE)
+          }, SETTLE_MS)
         })
     }
 
     const touchStart = (event: TouchEvent) => {
-      if (event.touches.length !== 1) return
+      if (event.touches.length !== 1 || isInsideHorizontalControl(event.target)) return
       const touch = event.touches[0]
       if (touch) begin(touch.clientX, touch.clientY)
     }
@@ -140,7 +155,7 @@ export function PullToRefresh({
       finish(false)
     }
     const mouseDown = (event: MouseEvent) => {
-      if (event.button !== 0) return
+      if (event.button !== 0 || isInsideHorizontalControl(event.target)) return
       begin(event.clientX, event.clientY)
       window.addEventListener('mousemove', mouseMove)
       window.addEventListener('mouseup', mouseUp)
@@ -152,13 +167,14 @@ export function PullToRefresh({
     element.addEventListener('touchcancel', touchCancel)
     element.addEventListener('mousedown', mouseDown)
     return () => {
+      disposed = true
       element.removeEventListener('touchstart', touchStart)
       element.removeEventListener('touchmove', touchMove)
       element.removeEventListener('touchend', touchEnd)
       element.removeEventListener('touchcancel', touchCancel)
       element.removeEventListener('mousedown', mouseDown)
       detachMouse()
-      if (settle) clearTimeout(settle)
+      clearSettle()
       releaseSwipes()
     }
   }, [scroller])
@@ -166,14 +182,10 @@ export function PullToRefresh({
   return (
     <div className="pull-refresh" data-phase={state.phase}>
       <span className="pull-refresh-spinner" aria-hidden>
-        {/* One 270° arc that turns with the finger: the shape a native list
-            shows, not a clock face standing in for a spinner. */}
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
           <path d="M12 3.4a8.6 8.6 0 1 0 8.6 8.6" />
         </svg>
       </span>
-      {/* Spoken, not printed: the surface stays quiet while the spinner and
-          the haptic tap carry the same news to the eye and the finger. */}
       <span className="visually-hidden" role="status" aria-live="polite">
         {state.phase === 'ready' ? 'Отпустите для обновления' : state.phase === 'refreshing' ? 'Обновляем…' : ''}
       </span>

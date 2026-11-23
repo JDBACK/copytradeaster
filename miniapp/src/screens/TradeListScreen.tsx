@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import type { AuthContext } from '../api'
 import type { MiniAppResources } from '../resources'
 import type { NestedScreen } from '../navigation'
 import type { TradePeriod } from '../types'
@@ -36,12 +35,13 @@ export function ClosedTrades({ resources, onOpen, active = true, preview = false
   </>
 }
 
-export function TradeListScreen({ resources, route, onOpen, active = true, foregroundSignal = 0 }: { auth: AuthContext; resources: MiniAppResources; route: Extract<NestedScreen, { kind: 'trade-list' }>; onOpen: (route: NestedScreen) => void; active?: boolean; foregroundSignal?: number }) {
+export function TradeListScreen({ resources, route, onOpen, active = true, foregroundSignal = 0 }: { resources: MiniAppResources; route: Extract<NestedScreen, { kind: 'trade-list' }>; onOpen: (route: NestedScreen) => void; active?: boolean; foregroundSignal?: number }) {
   const [search, setSearch] = useState('')
   const [attention, setAttention] = useState(route.attention ?? false)
   const positions = useResource({ resources, key: 'positions', active: active && route.state === 'open', enabled: route.state === 'open', foregroundSignal })
   const data = positions.snapshot.data
   const railOwnsOutage = railSpeaks(useLiveSnapshot(resources), data !== null)
+  const filteredPositions = data ? orderedPositions(data.positions, attention, search) : []
   return <div className="screen"><h1 className="h1">{route.state === 'closed' ? 'Закрытые сделки' : 'Открытые позиции'}</h1>
     {route.state === 'closed' ? <ClosedTrades resources={resources} onOpen={onOpen} active={active} initialPeriod={route.period} foregroundSignal={foregroundSignal} /> : <>
       <label className="history-search">Инструмент<input value={search} onChange={event => setSearch(event.target.value)} placeholder="Поиск по инструменту" maxLength={24} /></label>
@@ -49,8 +49,8 @@ export function TradeListScreen({ resources, route, onOpen, active = true, foreg
       {positions.snapshot.error && !railOwnsOutage && <ErrorBox {...describeError(positions.snapshot.error)} />}
       {!data && !positions.snapshot.error && <div className="skeleton" style={{ minHeight: 240 }} />}
       {data?.is_stale === true && !railOwnsOutage && <p className="position-warning" role="status">Снимок позиций не обновляется. Статус защиты может быть неполным.</p>}
-      {data && orderedPositions(data.positions, attention, search).map(position => <PositionSummaryCard key={`${position.symbol}:${position.side}`} position={position} onOpen={() => onOpen(position.trade_ref ? { kind: 'trade-detail', tradeRef: position.trade_ref } : { kind: 'position-detail', symbol: position.symbol, side: position.side })} />)}
-      {data && !orderedPositions(data.positions, attention, search).length && <p className="info-box">{data.snapshot_captured_at ? 'По выбранному фильтру позиций нет' : 'Получаем данные позиций'}</p>}
+      {data && filteredPositions.map(position => <PositionSummaryCard key={`${position.symbol}:${position.side}`} position={position} onOpen={() => onOpen(position.trade_ref ? { kind: 'trade-detail', tradeRef: position.trade_ref } : { kind: 'position-detail', symbol: position.symbol, side: position.side })} />)}
+      {data && !filteredPositions.length && <p className="info-box">{data.snapshot_captured_at ? 'По выбранному фильтру позиций нет' : 'Получаем данные позиций'}</p>}
     </>}
   </div>
 }

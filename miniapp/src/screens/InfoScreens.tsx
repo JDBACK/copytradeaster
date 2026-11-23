@@ -2,24 +2,23 @@
  *
  * Pure explainer content: they describe how the service works and its
  * permission model, and never claim the live per-account state — actual
- * Agent permissions/expiry belong to the Account+Builder attestation screen
- * (a later part), so nothing here pretends to prove them. */
+ * Agent permissions/expiry belong to the Account+Builder attestation screen. */
 
 import type { NestedScreen } from '../navigation'
-import { Brand } from '../components/ui'
+import { AccountBrand } from '../components/ui'
 
-export function HelpScreen({ accountMasked, onOpen }: { accountMasked?: string | null; onOpen?: (route: NestedScreen) => void }) {
+export function HelpScreen({
+  accountMasked,
+  environment,
+  onOpen,
+}: {
+  accountMasked?: string | null
+  environment?: string | null
+  onOpen?: (route: NestedScreen) => void
+}) {
   return (
     <div className="screen">
-      <Brand
-        right={
-          accountMasked ? (
-            <span className="wallet-chip num">{accountMasked}</span>
-          ) : (
-            <span className="badge-testnet">Aster testnet</span>
-          )
-        }
-      />
+      <AccountBrand accountMasked={accountMasked} environment={environment} />
       <h1 className="h1" style={{ marginTop: 4 }}>
         Помощь
       </h1>
@@ -61,18 +60,16 @@ export function HelpScreen({ accountMasked, onOpen }: { accountMasked?: string |
   )
 }
 
-export function SecurityScreen({ accountMasked }: { accountMasked?: string | null }) {
+export function SecurityScreen({
+  accountMasked,
+  environment,
+}: {
+  accountMasked?: string | null
+  environment?: string | null
+}) {
   return (
     <div className="screen">
-      <Brand
-        right={
-          accountMasked ? (
-            <span className="wallet-chip num">{accountMasked}</span>
-          ) : (
-            <span className="badge-testnet">Aster testnet</span>
-          )
-        }
-      />
+      <AccountBrand accountMasked={accountMasked} environment={environment} />
       <h1 className="h1" style={{ marginTop: 4 }}>
         Безопасность
       </h1>

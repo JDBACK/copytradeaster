@@ -2,9 +2,10 @@
  * persistent bottom navigation.  Gate/Wizard/Recovery/Success stay outside
  * the shell; nested screens use the Telegram BackButton. */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { AuthContext } from '../api'
 import { MiniAppResources } from '../resources'
+import { useScreenResources } from '../useResource'
 import {
   ROOT_TABS,
   ROOT_TAB_LABELS,
@@ -49,23 +50,18 @@ export function AppShell({
   onNotConnected: () => void
   accountMasked?: string | null
 }) {
-  const resources = useMemo(
-    () => providedResources ?? new MiniAppResources(auth, `standalone-shell:${auth.devUserId ?? auth.initData}`),
-    [providedResources, auth],
+  const resources = useScreenResources(providedResources, auth)
+  const [route, setRoute] = useState(() =>
+    launchRef
+      ? { tab: 'positions' as const, nested: [{ kind: 'trade-detail' as const, tradeRef: launchRef }] }
+      : initialRoute(),
   )
-  const [route, setRoute] = useState(() => launchRef ? { tab: 'positions' as const, nested: [{ kind: 'trade-detail' as const, tradeRef: launchRef }] } : initialRoute())
   const nested = currentNested(route)
   const [visited, setVisited] = useState<ReadonlySet<RootTab>>(
-    () => new Set<RootTab>([initialRoute().tab]),
+    () => new Set<RootTab>([launchRef ? 'positions' : initialRoute().tab]),
   )
-  // Raised once Home reaches ready. Before live is healthy Home performs the
-  // authoritative dashboard(true) boundary; once live is healthy it consumes
-  // the already-authoritative process cache with dashboard(false). Either path
-  // leaves the shared snapshot ready for the other tabs' cheap reads.
   const [warmReady, setWarmReady] = useState(false)
   const handleHomeReady = useCallback(() => setWarmReady(true), [])
-  // Activity pagination is intentionally still screen-owned in S2/F2; keep a
-  // single invalidation generation for it until its stable-id merge lands.
   const [activityInvalidation, setActivityInvalidation] = useState(0)
   const handleHomeMutated = useCallback(() => {
     resources.history.invalidate()
@@ -74,20 +70,12 @@ export function AppShell({
   const [foregroundSignal, setForegroundSignal] = useState(0)
   const lastForegroundAt = useRef(0)
   const contentRef = useRef<HTMLDivElement | null>(null)
-  // Navigation lifetime is separate from component lifetime.  Root tabs stay
-  // mounted, while each nested stack entry owns its own scroll position and
-  // the element that opened it.  Today the product only links one level deep,
-  // but keeping this keyed by the typed route stack prevents a future
-  // nested→nested Back from inheriting the root slot or restoring the wrong
-  // focus target.
   const nestedScrollTops = useRef(new Map<string, number>())
   const nestedFocusTargets = useRef(
     new Map<string, { element: HTMLElement | null; nestedFocusableIndex: number | null }>(),
   )
   const nestedEntryKeys = useRef<string[]>(launchRef ? ['launch-detail'] : [])
-  // Render keys must be part of the committed React snapshot. The ref is
-  // retained only for synchronous Back/scroll bookkeeping in event handlers.
-  const [renderEntryKeys, setRenderEntryKeys] = useState<string[]>(() => launchRef ? ['launch-detail'] : [])
+  const [renderEntryKeys, setRenderEntryKeys] = useState<string[]>(() => (launchRef ? ['launch-detail'] : []))
   const nextNestedEntryId = useRef(0)
   const [riskDirty, setRiskDirty] = useState(false)
   const [leaveIntent, setLeaveIntent] = useState<
@@ -96,6 +84,10 @@ export function AppShell({
   const nestedBackOverrideRef = useRef<(() => boolean) | null>(null)
   const setNestedBackOverride = useCallback((handler: (() => boolean) | null) => {
     nestedBackOverrideRef.current = handler
+  }, [])
+  const [rootBackOverride, setRootBackOverrideState] = useState<(() => boolean) | null>(null)
+  const setRootBackOverride = useCallback((handler: (() => boolean) | null) => {
+    setRootBackOverrideState(() => handler)
   }, [])
   const scrollTops = useRef<Record<RootTab, number>>({
     home: 0,
@@ -108,7 +100,6 @@ export function AppShell({
     const foreground = () => {
       if (document.visibilityState !== 'visible') return
       const now = Date.now()
-      // Telegram/WebKit commonly deliver focus + visibilitychange together.
       if (now - lastForegroundAt.current < 100) return
       lastForegroundAt.current = now
       setForegroundSignal((value) => value + 1)
@@ -140,9 +131,6 @@ export function AppShell({
         focusTarget.element.focus()
         return
       }
-      // A nested→nested push unmounts the previous NestedRoute. Its opener DOM
-      // node is therefore detached on Back; restore focus by the per-entry
-      // focusable slot inside the freshly remounted nested surface.
       const nestedFocusableIndex = focusTarget?.nestedFocusableIndex ?? null
       if (returnsToNested && nestedFocusableIndex !== null) {
         nestedFocusableElements()[nestedFocusableIndex]?.focus()
@@ -152,30 +140,26 @@ export function AppShell({
 
   const requestBack = useCallback(() => {
     if (leaveIntent) {
-      // Native Back closes the visible discard Sheet first; a second Back can
-      // then leave the Risk screen. This mirrors ordinary modal stack order.
       setLeaveIntent(null)
       return
     }
+    if (!nested && rootBackOverride?.()) return
     if (nestedBackOverrideRef.current?.()) return
     if (nested?.kind === 'risk' && riskDirty && !resources.mutationLocked('risk')) {
       setLeaveIntent({ kind: 'back' })
       return
     }
-    commitBack()
-  }, [commitBack, leaveIntent, nested, resources, riskDirty])
+    if (nested) commitBack()
+  }, [commitBack, leaveIntent, nested, resources, riskDirty, rootBackOverride])
 
   useEffect(() => {
-    if (nested) setBackButton(true, requestBack)
+    if (nested || rootBackOverride) setBackButton(true, requestBack)
     else setBackButton(false)
     return () => setBackButton(false)
-  }, [nested, requestBack])
+  }, [nested, requestBack, rootBackOverride])
 
   const commitTab = useCallback(
     (tab: RootTab) => {
-      // The tab slot is written only when the tab itself is the visible
-      // surface. From under a nested screen the container shows the nested
-      // content — writing its scrollTop into the tab slot would corrupt it.
       if (route.nested.length === 0) {
         const el = contentRef.current
         if (el) scrollTops.current[route.tab] = el.scrollTop
@@ -206,8 +190,6 @@ export function AppShell({
 
   const openNested = useCallback(
     (screen: NestedScreen) => {
-      // Persist the currently visible surface before pushing.  The first
-      // nested entry saves the root slot; deeper entries save their own slot.
       const el = contentRef.current
       const currentKey = nestedEntryKeys.current.at(-1) ?? null
       if (el) {
@@ -220,16 +202,13 @@ export function AppShell({
       setRenderEntryKeys([...nestedEntryKeys.current])
       const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
       const currentNestedFocusables = route.nested.length > 0 ? nestedFocusableElements() : []
-      nestedFocusTargets.current.set(
-        nextKey,
-        {
-          element: activeElement,
-          nestedFocusableIndex:
-            activeElement && route.nested.length > 0
-              ? currentNestedFocusables.indexOf(activeElement)
-              : null,
-        },
-      )
+      nestedFocusTargets.current.set(nextKey, {
+        element: activeElement,
+        nestedFocusableIndex:
+          activeElement && route.nested.length > 0
+            ? currentNestedFocusables.indexOf(activeElement)
+            : null,
+      })
       setRoute(nextRoute)
     },
     [route],
@@ -239,16 +218,12 @@ export function AppShell({
     const el = contentRef.current
     if (!el) return
     const key = nestedEntryKeys.current.at(-1) ?? null
-    // A newly pushed nested screen starts at the top. Returning to an existing
-    // nested stack entry restores that entry's own slot; returning to a tab
-    // root restores the root slot.
     el.scrollTop = key
       ? (nestedScrollTops.current.get(key) ?? 0)
       : (scrollTops.current[route.tab] ?? 0)
   }, [route])
 
   const homeActive = route.tab === 'home' && !nested
-  // The single manual refresh in the app: pull down at the top of the surface.
   const handlePullRefresh = useCallback(() => resources.pullRefresh(), [resources])
   const positionsActive = route.tab === 'positions' && !nested
   const activityActive = route.tab === 'activity' && !nested
@@ -264,6 +239,7 @@ export function AppShell({
           <HomeScreen
             auth={auth}
             resources={resources}
+            environment={environment}
             onNotConnected={onNotConnected}
             active={homeActive}
             onReady={handleHomeReady}
@@ -271,6 +247,7 @@ export function AppShell({
             onOpen={openNested}
             onTab={handleTab}
             foregroundSignal={foregroundSignal}
+            setBackOverride={setRootBackOverride}
           />
         </div>
         <div hidden={!!nested || route.tab !== 'positions'}>
@@ -278,6 +255,7 @@ export function AppShell({
             auth={auth}
             resources={resources}
             accountMasked={accountMasked}
+            environment={environment}
             active={positionsActive}
             warm={warmReady || visited.has('positions')}
             onOpen={openNested}
@@ -290,6 +268,7 @@ export function AppShell({
             resources={resources}
             onOpen={openNested}
             accountMasked={accountMasked}
+            environment={environment}
             active={activityActive}
             warm={warmReady || visited.has('activity')}
             invalidateSignal={activityInvalidation}
@@ -310,11 +289,25 @@ export function AppShell({
           />
         </div>
         {route.nested.map((screen, index) => (
-          <div key={renderEntryKeys[index]} hidden={index !== route.nested.length - 1} data-nested-surface={index === route.nested.length - 1 ? '' : undefined}>
-            <NestedRoute nested={screen} auth={auth} resources={resources} accountMasked={accountMasked}
-              onNotConnected={onNotConnected} onOpen={openNested} active={index === route.nested.length - 1}
-              onActivityInvalidated={() => { resources.history.invalidate(); setActivityInvalidation(value => value + 1) }}
-              foregroundSignal={foregroundSignal} onRiskDirtyChange={setRiskDirty} setBackOverride={setNestedBackOverride} />
+          <div
+            key={renderEntryKeys[index]}
+            hidden={index !== route.nested.length - 1}
+            data-nested-surface={index === route.nested.length - 1 ? '' : undefined}
+          >
+            <NestedRoute
+              nested={screen}
+              auth={auth}
+              resources={resources}
+              accountMasked={accountMasked}
+              environment={environment}
+              onNotConnected={onNotConnected}
+              onOpen={openNested}
+              active={index === route.nested.length - 1}
+              onActivityInvalidated={handleHomeMutated}
+              foregroundSignal={foregroundSignal}
+              onRiskDirtyChange={setRiskDirty}
+              setBackOverride={setNestedBackOverride}
+            />
           </div>
         ))}
         {leaveIntent && (
@@ -370,15 +363,13 @@ function nestedFocusableElements(): HTMLElement[] {
   )
 }
 
-/** Nested screens live on the typed stack; unimplemented kinds render nothing
- * and are only reachable through their own future part. */
 export function NestedRoute({
   nested,
   auth,
   resources,
   accountMasked,
+  environment,
   onNotConnected,
-  onInvalidate,
   onActivityInvalidated,
   foregroundSignal,
   onRiskDirtyChange,
@@ -392,48 +383,67 @@ export function NestedRoute({
   auth: AuthContext
   resources?: MiniAppResources
   accountMasked?: string | null
+  environment?: string | null
   onNotConnected?: () => void
-  /** Mutation-driven invalidation sink; defaults to a no-op for direct renders. */
-  onInvalidate?: (tabs: RootTab[]) => void
   onActivityInvalidated?: () => void
   foregroundSignal?: number
   onRiskDirtyChange?: (dirty: boolean) => void
   setBackOverride?: (handler: (() => boolean) | null) => void
 }) {
   const handleNotConnected = onNotConnected ?? (() => {})
-  const notify = onInvalidate ?? (() => {})
   switch (nested.kind) {
     case 'trade-list':
-      return resources ? <TradeListScreen auth={auth} resources={resources} route={nested} onOpen={onOpen} active={active} foregroundSignal={foregroundSignal} /> : null
+      return resources ? (
+        <TradeListScreen
+          resources={resources}
+          route={nested}
+          onOpen={onOpen}
+          active={active}
+          foregroundSignal={foregroundSignal}
+        />
+      ) : null
     case 'trade-detail':
-      return resources ? <TradeDetailScreen resources={resources} tradeRef={nested.tradeRef} onOpen={onOpen} active={active} foregroundSignal={foregroundSignal} /> : null
+      return resources ? (
+        <TradeDetailScreen
+          resources={resources}
+          tradeRef={nested.tradeRef}
+          onOpen={onOpen}
+          active={active}
+          foregroundSignal={foregroundSignal}
+        />
+      ) : null
     case 'position-detail':
-      return resources ? <PositionDetailScreen resources={resources} symbol={nested.symbol} side={nested.side} active={active} foregroundSignal={foregroundSignal} /> : null
+      return resources ? (
+        <PositionDetailScreen
+          resources={resources}
+          symbol={nested.symbol}
+          side={nested.side}
+          active={active}
+          foregroundSignal={foregroundSignal}
+        />
+      ) : null
     case 'risk':
-      // A saved risk percent is read by Home and Settings from their own
-      // dashboard snapshots — both go stale here, without unmount or skeleton.
       return (
         <RiskScreen
           auth={auth}
           resources={resources}
           accountMasked={accountMasked}
+          environment={environment}
+          active={active}
           foregroundSignal={foregroundSignal}
           onDirtyChange={onRiskDirtyChange}
-          onSaved={() => {
-            onActivityInvalidated?.()
-            notify(['home', 'positions', 'activity', 'settings'])
-          }}
+          onSaved={onActivityInvalidated}
         />
       )
     case 'notifications':
-      // Settings renders the toggle state from its dashboard snapshot.
       return (
         <NotificationsScreen
           auth={auth}
           resources={resources}
           accountMasked={accountMasked}
+          environment={environment}
+          active={active}
           foregroundSignal={foregroundSignal}
-          onSaved={() => notify(['home', 'settings'])}
         />
       )
     case 'system-status':
@@ -442,6 +452,8 @@ export function NestedRoute({
           auth={auth}
           resources={resources}
           accountMasked={accountMasked}
+          environment={environment}
+          active={active}
           foregroundSignal={foregroundSignal}
         />
       )
@@ -451,15 +463,17 @@ export function NestedRoute({
           auth={auth}
           resources={resources}
           accountMasked={accountMasked}
+          environment={environment}
+          active={active}
           onNotConnected={handleNotConnected}
           foregroundSignal={foregroundSignal}
           setBackOverride={setBackOverride}
         />
       )
     case 'security':
-      return <SecurityScreen accountMasked={accountMasked} />
+      return <SecurityScreen accountMasked={accountMasked} environment={environment} />
     case 'help':
-      return <HelpScreen accountMasked={accountMasked} onOpen={onOpen} />
+      return <HelpScreen accountMasked={accountMasked} environment={environment} onOpen={onOpen} />
     default:
       return null
   }

@@ -2,31 +2,37 @@
  *
  * One toggle (role="switch") backed by the shared application use case.
  * The UI flips only on the server-confirmed DTO; a failed save keeps the
- * last confirmed state; double taps cannot start a second mutation.
- * Delivery facts (last delivery, pending, failed counts) come from the
- * same safe DTO — no outbox internals ever reach this screen. */
+ * last confirmed state; double taps cannot start a second mutation. */
 
-import { useCallback, useEffect, useState } from 'react'
-import { api, ApiError, type AuthContext } from '../api'
-import {
-  failedCountTone,
-} from '../notificationsView'
+import { useCallback, useState } from 'react'
+import { api, type AuthContext } from '../api'
+import { failedCountTone } from '../notificationsView'
 import { hapticImpact, hapticNotify } from '../telegram'
-import { Brand, ErrorBox, Row } from '../components/ui'
+import { AccountBrand, ErrorBox, Row } from '../components/ui'
 import { describeError } from '../errors'
 import { formatTime } from '../format'
+import { railSpeaks } from '../live'
 import { MiniAppResources } from '../resources'
-import { useResource, useScreenResources, useTransportStale } from '../useResource'
+import { useLiveSnapshot, useResource, useScreenResources } from '../useResource'
+import {
+  runAmbiguousMutation,
+  strengthForMutation,
+  useUnknownMutationResolver,
+} from '../useMutation'
 
 export function NotificationsScreen({
   auth,
   accountMasked,
+  environment,
+  active = true,
   onSaved,
   resources: providedResources,
   foregroundSignal,
 }: {
   auth: AuthContext
   accountMasked?: string | null
+  environment?: string | null
+  active?: boolean
   /** Fired after a successful save so the shell can stale dependent tabs. */
   onSaved?: () => void
   resources?: MiniAppResources
@@ -35,76 +41,57 @@ export function NotificationsScreen({
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const resources = useScreenResources(providedResources, auth)
+  const liveSnapshot = useLiveSnapshot(resources)
   const ownerMutationState = resources.mutationState('notifications')
-  const ownerUnknownSince = resources.mutationUnknownSinceRevision('notifications')
   const resource = useResource({
     resources,
     key: 'notifications',
-    active: true,
-    strength: ownerMutationState === 'unknown' ? 'strong' : 'weak',
+    active,
+    strength: strengthForMutation('weak', ownerMutationState === 'unknown'),
     foregroundSignal,
   })
   const dto = resource.snapshot.data
   const ownerSaving = ownerMutationState !== null
-  const transportUnhealthy = useTransportStale(resources, resource.snapshot.error)
+  const transportUnhealthy =
+    resource.snapshot.error !== null || liveSnapshot.health === 'stale'
   const transportStale = dto !== null && transportUnhealthy
+  const railOwnsOutage = railSpeaks(liveSnapshot, dto !== null)
 
-  useEffect(() => {
-    if (ownerMutationState !== 'unknown' || ownerUnknownSince === null) return
-    const snapshot = resource.snapshot
-    if (
-      snapshot.revision > ownerUnknownSince &&
-      snapshot.data !== null &&
-      snapshot.error === null &&
-      !snapshot.stale &&
-      snapshot.strength === 'strong'
-    ) {
-      resources.resolveUnknownMutation('notifications')
-      resources.invalidate(['dashboard'])
-    }
-  }, [ownerMutationState, ownerUnknownSince, resource.snapshot, resources])
+  const handleUnknownResolved = useCallback(() => {
+    resources.invalidate(['dashboard'])
+  }, [resources])
+
+  useUnknownMutationResolver({
+    resources,
+    mutationKey: 'notifications',
+    snapshot: resource.snapshot,
+    onResolved: handleUnknownResolved,
+  })
 
   const save = useCallback(
     async (next: boolean) => {
-      const release = resources.acquireMutation('notifications')
-      if (!release) return
       setSaving(true)
       setSaveError(null)
       try {
-        const confirmed = await api.setNotifications(auth, next)
-        resources.publishConfirmed('notifications', confirmed)
-        resources.invalidate(['dashboard'])
-        hapticNotify('success')
-        onSaved?.()
-      } catch (err) {
-        if (resources.handleInvalidSessionError(err)) return
-        const code = err instanceof ApiError ? err.code : 'network_error'
-        let verified = false
-        if (code === 'network_error' || code === 'timeout_error') {
-          resources.invalidate(['notifications'])
-          try {
-            const current = await resources.refreshCurrent('notifications', 'strong')
-            if (current.enabled === next) {
-              resources.publishConfirmed('notifications', current)
-              resources.invalidate(['dashboard'])
-              onSaved?.()
-              hapticNotify('success')
-              verified = true
-            }
-          } catch {
-            // Double-unknown is retained by the session owner across remount;
-            // later authoritative evidence may resolve it, but the write is
-            // never replayed automatically.
-            resources.markMutationUnknown('notifications', 'notifications')
-          }
-        }
-        if (!verified) {
-          setSaveError(code)
+        const outcome = await runAmbiguousMutation({
+          resources,
+          mutationKey: 'notifications',
+          resourceKey: 'notifications',
+          unknownReason: 'notifications',
+          mutate: () => api.setNotifications(auth, next),
+          isVerified: (current) => current.enabled === next,
+          publishVerified: true,
+          invalidateOnSuccess: ['dashboard'],
+        })
+        if (outcome.status === 'confirmed' || outcome.status === 'verified') {
+          hapticNotify('success')
+          onSaved?.()
+        } else if (outcome.status === 'failed') {
+          setSaveError(outcome.code)
           hapticNotify('error')
         }
       } finally {
         setSaving(false)
-        release()
       }
     },
     [auth, onSaved, resources],
@@ -115,17 +102,7 @@ export function NotificationsScreen({
     void save(!dto.enabled)
   }, [dto, ownerSaving, save])
 
-  const brand = (
-    <Brand
-      right={
-        accountMasked ? (
-          <span className="wallet-chip num">{accountMasked}</span>
-        ) : (
-          <span className="badge-testnet">Aster testnet</span>
-        )
-      }
-    />
-  )
+  const brand = <AccountBrand accountMasked={accountMasked} environment={environment} />
 
   if (dto === null) {
     if (resource.snapshot.error) {
@@ -170,7 +147,7 @@ export function NotificationsScreen({
         />
       )}
 
-      {transportStale && (
+      {transportStale && !railOwnsOutage && (
         <div className="info-box notifications-safe-note" role="status">
           Показано последнее подтверждённое состояние. Данные требуют проверки перед изменением.
         </div>

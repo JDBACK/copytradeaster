@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { TradeSummaryCard } from './components/TradeSummaryCard'
+import { formatMoneyComponentValue } from './tradeView'
 import type { MoneyComponent, TradeListItem } from './types'
 
 function money(known: string, state: MoneyComponent['state'] = 'complete'): MoneyComponent {
@@ -82,5 +83,12 @@ describe('trade result presentation', () => {
     const source = readFileSync(new URL('./screens/TradeDetailScreen.tsx', import.meta.url), 'utf8')
     expect(source).toContain("{!net && <div className=\"summary-row\"><span>Итог с начислениями</span>")
     expect(source).toContain("formatPnl(net ? trade.net_pnl_usdt : trade.realized_pnl_gross_usdt)")
+  })
+
+  it('explains a zero complete Builder fee as included in trading commission', () => {
+    expect(formatMoneyComponentValue('builder', money('0', 'complete'))).toBe('Включена в комиссию')
+    expect(formatMoneyComponentValue('builder', money('0.12', 'complete'))).toContain('0,12')
+    expect(formatMoneyComponentValue('builder', money('0', 'unavailable'))).toBe('Не проверено')
+    expect(formatMoneyComponentValue('commission', money('-0.58', 'complete'))).toContain('0,58')
   })
 })

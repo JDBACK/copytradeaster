@@ -81,6 +81,12 @@ export function createPullTracker(): PullTracker {
       if (!armed) return current()
       const delta = y - startY
       if (!owned) {
+        // An upward drag means the user is scrolling down the page: disarm so
+        // reversing direction mid-scroll without lifting cannot seize the pull.
+        if (delta < -PULL_SLOP_PX) {
+          armed = false
+          return current()
+        }
         // A diagonal drag still belongs to the page: only a clearly vertical
         // downward pull takes the gesture away from the scroller.
         if (delta <= PULL_SLOP_PX || Math.abs(x - startX) >= delta) return current()

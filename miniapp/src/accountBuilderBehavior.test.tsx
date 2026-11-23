@@ -37,6 +37,49 @@ afterEach(() => {
 })
 
 const AUTH = { initData: 'test' }
+const TEST_USER = '0x1111000000000000000000000000000000001111'
+const TEST_AGENT = '0x2222000000000000000000000000000000002222'
+const TEST_BUILDER = '0x2576e9E40A9280721CC15c57BA2F2E1C1c536EF8'
+
+function validPrepare(pendingId: string, overrides: Partial<BuilderPrepareDTO> = {}): BuilderPrepareDTO {
+  return {
+    pending_id: pendingId,
+    user_masked: '0x1111…1111',
+    agent_masked: '0x2222…2222',
+    builder_masked: '0x2576…6EF8',
+    builder_name: 'copytradeaster',
+    max_fee_rate: '0.0001',
+    can_perp_trade: true,
+    can_withdraw: false,
+    eip712: {
+      primaryType: 'ApproveAgent',
+      domain: { name: 'AsterSignTransaction', version: '1', chainId: 56 },
+      message: {
+        User: TEST_USER,
+        AgentAddress: TEST_AGENT,
+        Builder: TEST_BUILDER,
+        BuilderName: 'copytradeaster',
+        MaxFeeRate: '0.0001',
+        CanPerpTrade: true,
+        CanSpotTrade: false,
+        CanWithdraw: false,
+        AsterChain: 'Testnet',
+      },
+      types: {},
+    },
+    ...overrides,
+  }
+}
+
+function mockWalletAdapter(address = TEST_USER) {
+  const adapter: wallet.WalletAdapter = {
+    kind: 'injected',
+    connect: async () => address,
+    switchToRegistrationChain: async () => {},
+    signTypedData: async () => '0xsig',
+  }
+  return vi.spyOn(wallet, 'resolveWalletAdapter').mockResolvedValue(adapter)
+}
 
 function dto(overrides: Partial<AccountBuilderDTO> = {}): AccountBuilderDTO {
   return {
@@ -286,10 +329,7 @@ describe('AccountBuilderScreen behavior', () => {
       .mockResolvedValueOnce(
         dto({ state: 'verified', reason: 'none', remediation: null, builder_name: 'proof-new' }),
       )
-    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue({
-      pending_id: 'reauth-1',
-      eip712: { domain: {}, message: {}, types: {} },
-    })
+    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue(validPrepare('reauth-1'))
     vi.spyOn(api, 'reauthorizeSubmit').mockResolvedValue({
       account_id: 'tg-7',
       account_masked: '0x1111…1111',
@@ -299,12 +339,7 @@ describe('AccountBuilderScreen behavior', () => {
       agent_expires_at_ms: 2_000_000_000_000,
       paused: true,
     })
-    vi.spyOn(wallet, 'createInjectedAdapter').mockReturnValue({
-      kind: 'injected',
-      connect: async () => '0xabc',
-      switchToRegistrationChain: async () => {},
-      signTypedData: async () => '0xsig',
-    })
+    mockWalletAdapter()
     renderScreen()
     await screen.findByText('Требуется переавторизация')
 
@@ -354,12 +389,7 @@ describe('AccountBuilderScreen behavior', () => {
     )
     const prepareGate = deferred<BuilderPrepareDTO>()
     const prepare = vi.spyOn(api, 'reauthorizePrepare').mockReturnValue(prepareGate.promise)
-    vi.spyOn(wallet, 'createInjectedAdapter').mockReturnValue({
-      kind: 'injected',
-      connect: async () => '0xabc',
-      switchToRegistrationChain: async () => {},
-      signTypedData: async () => '0xsig',
-    })
+    mockWalletAdapter()
 
     const first = render(
       <AccountBuilderScreen auth={AUTH} resources={resources} onNotConnected={() => {}} />,
@@ -375,7 +405,7 @@ describe('AccountBuilderScreen behavior', () => {
     fireEvent.click(reopened)
     expect(prepare).toHaveBeenCalledTimes(1)
 
-    prepareGate.resolve({ pending_id: 'reauth-pending', eip712: { domain: {}, message: {}, types: {} } })
+    prepareGate.resolve(validPrepare('reauth-pending'))
     await waitFor(() => expect(resources.mutationLocked('account-builder')).toBe(false))
   })
 
@@ -409,21 +439,13 @@ describe('AccountBuilderScreen behavior', () => {
       'accountBuilder',
       dto({ state: 'expiring', reason: 'agent_expiring', remediation: 'reauthorize' }),
     )
-    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue({
-      pending_id: 'reauth-ambiguous',
-      eip712: { domain: {}, message: {}, types: {} },
-    })
+    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue(validPrepare('reauth-ambiguous'))
     const submit = vi
       .spyOn(api, 'reauthorizeSubmit')
       .mockRejectedValue(new ApiError(0, 'timeout_error', 'response lost'))
     const reconcile = deferred<AccountBuilderDTO>()
     const accountBuilder = vi.spyOn(api, 'accountBuilder').mockReturnValue(reconcile.promise)
-    vi.spyOn(wallet, 'createInjectedAdapter').mockReturnValue({
-      kind: 'injected',
-      connect: async () => '0xabc',
-      switchToRegistrationChain: async () => {},
-      signTypedData: async () => '0xsig',
-    })
+    mockWalletAdapter()
 
     const first = render(
       <AccountBuilderScreen auth={AUTH} resources={resources} onNotConnected={() => {}} />,
@@ -462,19 +484,11 @@ describe('AccountBuilderScreen behavior', () => {
       .spyOn(api, 'accountBuilder')
       .mockReturnValueOnce(oldGate.promise)
       .mockReturnValueOnce(currentGate.promise)
-    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue({
-      pending_id: 'reauth-causal-fence',
-      eip712: { domain: {}, message: {}, types: {} },
-    })
+    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue(validPrepare('reauth-causal-fence'))
     const submit = vi
       .spyOn(api, 'reauthorizeSubmit')
       .mockRejectedValue(new ApiError(0, 'timeout_error', 'response lost'))
-    vi.spyOn(wallet, 'createInjectedAdapter').mockReturnValue({
-      kind: 'injected',
-      connect: async () => '0xabc',
-      switchToRegistrationChain: async () => {},
-      signTypedData: async () => '0xsig',
-    })
+    mockWalletAdapter()
 
     // Owner-held explicit verification started before the reauthorization.
     // Its eventual non-verified result cannot reconcile the later submit.
@@ -505,10 +519,7 @@ describe('AccountBuilderScreen behavior', () => {
       'accountBuilder',
       dto({ state: 'expiring', reason: 'agent_expiring', remediation: 'reauthorize' }),
     )
-    const prepare = vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue({
-      pending_id: 'reauth-double-unknown',
-      eip712: { domain: {}, message: {}, types: {} },
-    })
+    const prepare = vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue(validPrepare('reauth-double-unknown'))
     const submit = vi
       .spyOn(api, 'reauthorizeSubmit')
       .mockRejectedValue(new ApiError(0, 'timeout_error', 'response lost'))
@@ -518,12 +529,7 @@ describe('AccountBuilderScreen behavior', () => {
       .mockResolvedValueOnce(
         dto({ state: 'expiring', reason: 'agent_expiring', remediation: 'reauthorize' }),
       )
-    vi.spyOn(wallet, 'createInjectedAdapter').mockReturnValue({
-      kind: 'injected',
-      connect: async () => '0xabc',
-      switchToRegistrationChain: async () => {},
-      signTypedData: async () => '0xsig',
-    })
+    mockWalletAdapter()
 
     const first = render(
       <AccountBuilderScreen auth={AUTH} resources={resources} onNotConnected={() => {}} />,
@@ -751,5 +757,47 @@ describe('AccountBuilderScreen behavior', () => {
     expect(trustSummary(staleDashboard).find((item) => item.key === 'builder')?.done).toBe(false)
     expect(statusTrust(staleStatus).find((item) => item.key === 'builder')?.done).toBe(false)
     expect(isAccountBuilderVerified(dto({ state: 'stale' }))).toBe(false)
+  })
+
+  it('rejects reauthorization when connected wallet address does not match message.User (SEC-09)', async () => {
+    const resources = new MiniAppResources(AUTH, 'reauth-wrong-wallet')
+    resources.publishConfirmed(
+      'accountBuilder',
+      dto({ state: 'expiring', reason: 'agent_expiring', remediation: 'reauthorize' }),
+    )
+    vi.spyOn(api, 'reauthorizePrepare').mockResolvedValue(validPrepare('reauth-wrong'))
+    const submit = vi.spyOn(api, 'reauthorizeSubmit')
+    mockWalletAdapter('0x9999000000000000000000000000000000009999')
+
+    render(<AccountBuilderScreen auth={AUTH} resources={resources} environment="testnet" onNotConnected={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Переавторизовать' }))
+    await screen.findByText(/Переавторизация не выполнена/)
+    expect(screen.getByText(/wallet_account_mismatch/)).toBeDefined()
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('automatically resolves unknown reauthorize lock with strong read on healthy live WS (P0-FE-LOCK)', async () => {
+    const resources = new MiniAppResources(AUTH, 'reauth-lock-strong')
+    resources.publishConfirmed(
+      'accountBuilder',
+      dto({ state: 'expiring', reason: 'agent_expiring', remediation: 'reauthorize' }),
+    )
+    const release = resources.acquireMutation('account-builder')
+    expect(resources.markMutationUnknown('account-builder', 'account-reauthorize')).toBe(true)
+    release?.()
+    vi.spyOn(resources, 'getLiveSnapshot').mockReturnValue({
+      health: 'live',
+      revision: 3,
+      lastUpdatedAt: Date.now(),
+      retrying: false,
+    })
+    const loader = vi
+      .spyOn(api, 'accountBuilder')
+      .mockResolvedValue(dto({ state: 'verified', reason: 'none', remediation: null }))
+
+    resources.invalidate(['accountBuilder'])
+    render(<AccountBuilderScreen auth={AUTH} resources={resources} onNotConnected={() => {}} />)
+    await waitFor(() => expect(loader).toHaveBeenCalledWith(AUTH, true, expect.any(Object)))
+    await waitFor(() => expect(resources.mutationState('account-builder')).toBeNull())
   })
 })

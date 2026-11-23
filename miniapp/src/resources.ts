@@ -8,6 +8,13 @@
 import { HistoryResources } from './historyResources'
 import { api, ApiError, type AuthContext } from './api'
 import { MiniAppLiveSession, type LiveSnapshot, type LiveUpdate } from './live'
+import {
+  MutationLockStore,
+  mutationResourceKey,
+  type MutationKey,
+  type MutationLockState,
+  type MutationUnknownReason,
+} from './mutationLocks'
 import type {
   AccountBuilderDTO,
   DashboardDTO,
@@ -17,6 +24,8 @@ import type {
   RiskPreviewDTO,
   StatusDTO,
 } from './types'
+
+export type { MutationKey, MutationLockState, MutationUnknownReason } from './mutationLocks'
 
 export type ResourceKey =
   | 'dashboard'
@@ -39,6 +48,9 @@ export interface ResourceValues {
 
 export type ReadStrength = 'weak' | 'strong'
 
+export const HOME_REVALIDATE_MS = 30_000
+export const ACTIVITY_REVALIDATE_MS = 60_000
+
 /** Screens a pull-down refresh re-reads. ``accountBuilder`` is deliberately
  * absent: re-verifying Agent permissions is a signed security action with its
  * own explicit control, not a data freshness read. */
@@ -52,23 +64,36 @@ const PULL_REFRESH_KEYS: readonly ResourceKey[] = [
 ]
 
 export const RESOURCE_TTL_MS: Record<ResourceKey, number> = {
-  dashboard: 30_000,
-  positions: 30_000,
-  risk: 60_000,
-  riskPreview: 30_000,
-  notifications: 30_000,
-  status: 30_000,
-  accountBuilder: 30_000,
+  dashboard: HOME_REVALIDATE_MS,
+  positions: HOME_REVALIDATE_MS,
+  risk: ACTIVITY_REVALIDATE_MS,
+  riskPreview: HOME_REVALIDATE_MS,
+  notifications: HOME_REVALIDATE_MS,
+  status: HOME_REVALIDATE_MS,
+  accountBuilder: HOME_REVALIDATE_MS,
 }
 
-export type MutationKey = 'pause-resume' | 'risk' | 'notifications' | 'account-builder'
-export type MutationUnknownReason =
-  | 'pause'
-  | 'resume'
-  | 'risk'
-  | 'notifications'
-  | 'account-reauthorize'
-  | 'account-disconnect'
+const LIVE_ALLOWED_KEYS = new Set<ResourceKey>([
+  'dashboard',
+  'positions',
+  'risk',
+  'riskPreview',
+  'notifications',
+  'status',
+  'accountBuilder',
+])
+
+const RESOURCE_READERS: {
+  [K in ResourceKey]: (auth: AuthContext, strong: boolean, signal: AbortSignal) => Promise<ResourceValues[K]>
+} = {
+  dashboard: (auth, strong, signal) => api.dashboard(auth, strong, { signal }),
+  positions: (auth, strong, signal) => api.positions(auth, strong, { signal }),
+  riskPreview: (auth, _strong, signal) => api.riskPreview(auth, { signal }),
+  risk: (auth, _strong, signal) => api.risk(auth, { signal }),
+  notifications: (auth, _strong, signal) => api.notifications(auth, { signal }),
+  status: (auth, strong, signal) => api.status(auth, strong, { signal }),
+  accountBuilder: (auth, strong, signal) => api.accountBuilder(auth, strong, { signal }),
+}
 
 const IDLE_LIVE_SNAPSHOT: LiveSnapshot = {
   health: 'connecting',
@@ -76,10 +101,6 @@ const IDLE_LIVE_SNAPSHOT: LiveSnapshot = {
   lastUpdatedAt: 0,
   retrying: false,
 }
-
-type MutationLock =
-  | { state: 'active'; token: symbol }
-  | { state: 'unknown'; reason: MutationUnknownReason; sinceRevision: number }
 
 export interface ResourceSnapshot<T> {
   data: T | null
@@ -168,10 +189,12 @@ export class MiniAppResources {
   readonly history: HistoryResources
   private readonly auth: AuthContext
   private readonly onInvalidSession?: () => void
+  private readonly onLiveRevoked?: () => void
   private invalidSessionReported = false
+  private liveRevokedReported = false
   private disposed = false
   private live: MiniAppLiveSession | null = null
-  private readonly locks = new Map<MutationKey, MutationLock>()
+  private readonly locks = new MutationLockStore()
   /** Visible consumers per key: hidden keep-alive tabs stay subscribed but are
    * not live consumers, so their resources are not re-read on every event. */
   private readonly activeConsumers = new Map<ResourceKey, number>()
@@ -185,11 +208,21 @@ export class MiniAppResources {
     accountBuilder: emptyEntry<AccountBuilderDTO>(),
   }
 
-  constructor(auth: AuthContext, scope: string, onInvalidSession?: () => void) {
+  constructor(
+    auth: AuthContext,
+    scope: string,
+    onInvalidSession?: () => void,
+    onLiveRevoked?: () => void,
+  ) {
     this.history = new HistoryResources(auth, this)
     this.auth = auth
     this.scope = scope
     this.onInvalidSession = onInvalidSession
+    this.onLiveRevoked = onLiveRevoked
+  }
+
+  isDisposed(): boolean {
+    return this.disposed
   }
 
   startLive(): void {
@@ -197,7 +230,7 @@ export class MiniAppResources {
     this.live = new MiniAppLiveSession(
       this.auth,
       (event) => this.applyLiveUpdate(event),
-      (error) => this.handleInvalidSessionError(error),
+      (error) => this.handleLiveSessionError(error),
     )
     this.live.start()
   }
@@ -250,7 +283,7 @@ export class MiniAppResources {
       // retain the shared flight. Mutation reconciliation is owner work rather
       // than screen work and intentionally survives Back/remount.
       queueMicrotask(() => {
-        if (this.disposed || entry.listeners.size > 0 || this.resourceMutationProtected(key)) return
+        if (this.disposed || entry.listeners.size > 0 || this.locks.isResourceProtected(key)) return
         this.cancelUnobservedRead(key, 'weak')
         this.cancelUnobservedRead(key, 'strong')
       })
@@ -342,21 +375,12 @@ export class MiniAppResources {
     return data
   }
 
-  /** The one explicit user refresh: pull down at the top of the shell.
-   *
-   * Everything else heals by itself — live invalidations, TTL reads, focus
-   * recovery and bounded retry. This exists for the moment a user wants to
-   * force the truth now: every mounted screen is re-read authoritatively and
-   * the live transport is re-armed if it had stopped retrying. */
+  /** The one explicit user refresh: pull down at the top of the shell. */
   async pullRefresh(): Promise<void> {
     if (this.disposed) return
     const active = PULL_REFRESH_KEYS.filter((key) => this.hasSubscribers(key))
     this.invalidate(active)
     this.retryLive()
-    // The timeline is part of what the user just asked for, and a failed read
-    // must not report success: the spinner and the success haptic used to fire
-    // while history was still loading — or after every read had failed, because
-    // allSettled never surfaces a rejection and history was fire-and-forget.
     const settled = await Promise.allSettled([
       ...active.map((key) => this.refresh(key, 'strong')),
       this.history.revalidateActive(),
@@ -401,62 +425,46 @@ export class MiniAppResources {
 
   /** Session-lifetime mutation lock. The release survives nested unmount/Back. */
   acquireMutation(key: MutationKey): (() => void) | null {
-    if (this.disposed || this.locks.has(key)) return null
-    const token = Symbol(key)
-    this.locks.set(key, { state: 'active', token })
-    this.notifyMutationLock(key)
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      const current = this.locks.get(key)
-      if (current?.state !== 'active' || current.token !== token) return
-      this.locks.delete(key)
-      if (this.disposed) return
-      this.notifyMutationLock(key)
-    }
+    if (this.disposed) return null
+    return this.locks.acquire(key, (resourceKey) => {
+      if (!this.disposed) this.publishSnapshot(this.entry(resourceKey))
+    })
   }
 
   mutationLocked(key: MutationKey): boolean {
-    return this.locks.has(key)
+    return this.locks.isLocked(key)
   }
 
-  mutationState(key: MutationKey): MutationLock['state'] | null {
-    return this.locks.get(key)?.state ?? null
+  mutationState(key: MutationKey): MutationLockState | null {
+    return this.locks.state(key)
   }
 
   mutationUnknownReason(key: MutationKey): MutationUnknownReason | null {
-    const current = this.locks.get(key)
-    return current?.state === 'unknown' ? current.reason : null
+    return this.locks.unknownReason(key)
   }
 
   mutationUnknownSinceRevision(key: MutationKey): number | null {
-    const current = this.locks.get(key)
-    return current?.state === 'unknown' ? current.sinceRevision : null
+    return this.locks.unknownSinceRevision(key)
   }
 
   /** Retain a mutation whose transport outcome and reconciliation are both unknown. */
   markMutationUnknown(key: MutationKey, reason: MutationUnknownReason): boolean {
     if (this.disposed) return false
-    const current = this.locks.get(key)
-    if (current?.state !== 'active') return false
-    const resourceKey = this.mutationResourceKey(key)
+    const resourceKey = mutationResourceKey(key)
     // notifyMutationLock below advances this snapshot once. Record that exact
     // boundary so only evidence published afterwards can resolve the unknown.
     const sinceRevision = this.entry(resourceKey).snapshot.revision + 1
-    this.locks.set(key, { state: 'unknown', reason, sinceRevision })
-    this.notifyMutationLock(key)
-    return true
+    return this.locks.markUnknown(key, reason, sinceRevision, (target) => {
+      if (!this.disposed) this.publishSnapshot(this.entry(target))
+    })
   }
 
   /** Authoritative reconciliation may clear retained uncertainty, never an active flight. */
   resolveUnknownMutation(key: MutationKey): boolean {
     if (this.disposed) return false
-    const current = this.locks.get(key)
-    if (current?.state !== 'unknown') return false
-    this.locks.delete(key)
-    this.notifyMutationLock(key)
-    return true
+    return this.locks.resolveUnknown(key, (target) => {
+      if (!this.disposed) this.publishSnapshot(this.entry(target))
+    })
   }
 
   /**
@@ -472,14 +480,28 @@ export class MiniAppResources {
     ) {
       return false
     }
-    // A late direct read from a scope already disposed for another boundary
-    // must not resurrect routing. It is nevertheless a handled auth error.
     if (this.disposed) return true
     const notify = !this.invalidSessionReported
     this.invalidSessionReported = true
     this.dispose()
     if (notify) this.onInvalidSession?.()
     return true
+  }
+
+  private handleLiveSessionError(error: ApiError): void {
+    if (this.handleInvalidSessionError(error)) return
+    if (this.disposed) return
+    if (
+      error.status === 403 ||
+      error.code === 'live_scope_unavailable' ||
+      error.code === 'not_authorized' ||
+      error.code === 'forbidden'
+    ) {
+      if (!this.liveRevokedReported) {
+        this.liveRevokedReported = true
+        this.onLiveRevoked?.()
+      }
+    }
   }
 
   /** Hard scope boundary: abort all reads and make late publications impossible. */
@@ -515,7 +537,7 @@ export class MiniAppResources {
     const token = ++entry.generation
     const invalidationAtStart = entry.invalidationRevision
     const stateInvalidationAtStart = entry.stateInvalidationRevision
-    const promise = this.read(key, strength, controller.signal)
+    const promise = RESOURCE_READERS[key](this.auth, strength === 'strong', controller.signal)
     const flight: Flight<ResourceValues[K]> = {
       token,
       invalidationAtStart,
@@ -562,12 +584,7 @@ export class MiniAppResources {
     const invalidationBlocksPublication = stateInvalidatedDuringFlight && !liveCovered
 
     if (error !== null) {
-      // Authentication loss is a hard scope boundary, not a per-screen
-      // retryable error. Abort every sibling flight and fence all late DTOs
-      // before routing the application back to the session gate.
       if (this.handleInvalidSessionError(error)) return
-      // A losing/obsolete request cannot poison the error slot after a newer
-      // strong read or confirmed mutation has already published.
       if (!fenced && !superseded && !invalidationBlocksPublication && !(error instanceof ApiError && error.code === 'aborted')) {
         entry.error = error instanceof ApiError ? error.code : 'network_error'
       }
@@ -578,41 +595,31 @@ export class MiniAppResources {
     if (!fenced && !superseded && !invalidationBlocksPublication && data !== null) {
       entry.data = data
       entry.receivedAt = Date.now()
-      entry.dataInvalidationRevision = entry.invalidationRevision
+      // Stamp flight.invalidationAtStart unless a strong read explicitly proved
+      // it covers the latest live boundary: if a quote tick arrived during this
+      // flight, the entry publishes immediately (no starvation) while staying
+      // stale so an active consumer performs one trailing read for the new mark.
+      entry.dataInvalidationRevision = liveCovered
+        ? entry.invalidationRevision
+        : flight.invalidationAtStart
       entry.publishedGeneration = flight.token
       entry.error = null
       entry.strength = flight.strength
     }
     this.publishSnapshot(entry)
 
-    // A real dashboard refresh defines a newer server snapshot. Any positions
-    // read that predated it must be fenced, and active consumers will perform
-    // exactly one follow-up through useResource.
-    if (key === 'dashboard' && flight.strength === 'strong' && !fenced && !superseded && !invalidationBlocksPublication) {
+    // A real dashboard refresh defines a newer server snapshot. Invalidate
+    // positions unless a concurrent strong positions read is already in flight
+    // (e.g. during pullRefresh()), which would otherwise hard-fence itself.
+    if (
+      key === 'dashboard' &&
+      flight.strength === 'strong' &&
+      !fenced &&
+      !superseded &&
+      !invalidationBlocksPublication &&
+      this.entry('positions').strong === null
+    ) {
       this.invalidate(['positions'])
-    }
-  }
-
-  private read<K extends ResourceKey>(
-    key: K,
-    strength: ReadStrength,
-    signal: AbortSignal,
-  ): Promise<ResourceValues[K]> {
-    switch (key) {
-      case 'dashboard':
-        return api.dashboard(this.auth, strength === 'strong', { signal }) as Promise<ResourceValues[K]>
-      case 'positions':
-        return api.positions(this.auth, strength === 'strong', { signal }) as Promise<ResourceValues[K]>
-      case 'riskPreview':
-        return api.riskPreview(this.auth, { signal }) as Promise<ResourceValues[K]>
-      case 'risk':
-        return api.risk(this.auth, { signal }) as Promise<ResourceValues[K]>
-      case 'notifications':
-        return api.notifications(this.auth, { signal }) as Promise<ResourceValues[K]>
-      case 'status':
-        return api.status(this.auth, strength === 'strong', { signal }) as Promise<ResourceValues[K]>
-      case 'accountBuilder':
-        return api.accountBuilder(this.auth, strength === 'strong', { signal }) as Promise<ResourceValues[K]>
     }
   }
 
@@ -634,26 +641,6 @@ export class MiniAppResources {
     for (const listener of entry.listeners) listener()
   }
 
-  private notifyMutationLock(key: MutationKey): void {
-    const resourceKey = this.mutationResourceKey(key)
-    this.publishSnapshot(this.entry(resourceKey))
-  }
-
-  private mutationResourceKey(key: MutationKey): ResourceKey {
-    return key === 'pause-resume'
-      ? 'dashboard'
-      : key === 'account-builder'
-        ? 'accountBuilder'
-        : key
-  }
-
-  private resourceMutationProtected(key: ResourceKey): boolean {
-    for (const mutationKey of this.locks.keys()) {
-      if (this.mutationResourceKey(mutationKey) === key) return true
-    }
-    return false
-  }
-
   private strongReadCoversLiveBoundary<K extends ResourceKey>(
     key: K,
     data: ResourceValues[K],
@@ -671,11 +658,6 @@ export class MiniAppResources {
   }
 
   private invalidateFromLive(keys: readonly ResourceKey[], event: LiveUpdate): void {
-    // A quote tick only moves display marks: it must mark the DTO stale so the
-    // next read carries fresh marks, but it must not fence the read that is
-    // already in flight. Fencing on quotes starved any client whose read takes
-    // longer than the quote cadence — every response was discarded by the next
-    // tick, so marks stayed frozen while the client kept re-reading.
     const stateBoundary = event.source !== 'mark-price'
     for (const key of keys) {
       const entry = this.entry(key)
@@ -695,24 +677,15 @@ export class MiniAppResources {
 
   private applyLiveUpdate(event: LiveUpdate): void {
     if (this.disposed) return
-    const allowed = new Set<ResourceKey>([
-      'dashboard',
-      'positions',
-      'risk',
-      'riskPreview',
-      'notifications',
-      'status',
-      'accountBuilder',
-    ])
     const keys = [...new Set(event.resources)].filter(
-      (key): key is ResourceKey => allowed.has(key as ResourceKey),
+      (key): key is ResourceKey => LIVE_ALLOWED_KEYS.has(key as ResourceKey),
     )
     if (keys.length) this.invalidateFromLive(keys, event)
     if (event.resources.includes('history')) this.history.liveInvalidate()
     queueMicrotask(() => {
       if (this.disposed) return
       for (const key of keys) {
-        if (!this.hasActiveSubscribers(key) || this.resourceMutationProtected(key)) continue
+        if (!this.hasActiveSubscribers(key) || this.locks.isResourceProtected(key)) continue
         void this.ensure(key, { strength: 'weak', force: true, maxAgeMs: 0 }).catch(() => {})
       }
     })

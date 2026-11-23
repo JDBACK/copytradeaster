@@ -1,8 +1,7 @@
 /** Minimal Home (эталон 02-home-active, part-1 scope): состояние, риск,
  * открытые позиции, freshness и одна primary action — pause/resume. */
 
-import { useEffect, useRef, useState } from 'react'
-import { HOME_REVALIDATE_MS } from '../revalidate'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, type AuthContext } from '../api'
 import { describeError } from '../errors'
 import { formatPercent, formatPnl, formatUsdt } from '../format'
@@ -14,23 +13,22 @@ import {
 } from '../home'
 import { hapticImpact, hapticNotify } from '../telegram'
 import type { ConfirmationDTO, DashboardDTO } from '../types'
-import { Brand, ErrorBox, Sheet } from '../components/ui'
+import { AccountBrand, ErrorBox, Sheet } from '../components/ui'
 import type { NestedScreen, RootTab } from '../navigation'
-import { MiniAppResources } from '../resources'
-import { useLiveSnapshot, useResource, useScreenResources, useTransportStale } from '../useResource'
+import { HOME_REVALIDATE_MS, MiniAppResources } from '../resources'
+import { useLiveSnapshot, useResource, useScreenResources } from '../useResource'
 import { railSpeaks } from '../live'
+import {
+  runAmbiguousMutation,
+  strengthForMutation,
+  useUnknownMutationResolver,
+} from '../useMutation'
 
-// Re-exported for existing importers (behavior tests); the value lives in
-// the shared warm-activation primitive and doubles as the 30 s client floor
-// for positions/settings (never below the server snapshot TTL).
-export { HOME_REVALIDATE_MS } from '../revalidate'
+export { HOME_REVALIDATE_MS } from '../resources'
 
 type LoadState =
   | { kind: 'loading' }
-  | {
-      kind: 'ready'
-      dashboard: DashboardDTO
-    }
+  | { kind: 'ready'; dashboard: DashboardDTO }
   | { kind: 'error'; code: string }
 
 export function HomeScreen({
@@ -41,8 +39,10 @@ export function HomeScreen({
   onMutated,
   resources: providedResources,
   foregroundSignal,
+  environment,
   onOpen,
   onTab,
+  setBackOverride,
 }: {
   auth: AuthContext
   onNotConnected: () => void
@@ -53,8 +53,10 @@ export function HomeScreen({
   onMutated?: () => void
   resources?: MiniAppResources
   foregroundSignal?: number
+  environment?: string | null
   onOpen?: (screen: NestedScreen) => void
   onTab?: (tab: RootTab) => void
+  setBackOverride?: (handler: (() => boolean) | null) => void
 }) {
   const [acting, setActing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -62,56 +64,43 @@ export function HomeScreen({
   const actingRef = useRef(false)
   const readyNotifiedRef = useRef(false)
   const resources = useScreenResources(providedResources, auth)
-  // Once the live rail is genuinely healthy, its update is already backed by
-  // the process-local authoritative follower snapshot. Steady reads must then
-  // consume that cache instead of launching another Aster REST refresh. This
-  // also prevents a refresh=true request from fencing itself when its own
-  // FollowerSnapshotStore publication reaches this client before HTTP settles.
-  const liveCacheReady = resources.getLiveSnapshot().health === 'live'
+  const liveSnapshot = useLiveSnapshot(resources)
+  const ownerMutationState = resources.mutationState('pause-resume')
+  const ownerActing = ownerMutationState !== null
+  const liveCacheReady = liveSnapshot.health === 'live'
 
+  // P0-FE-LOCK: while pause/resume outcome is unknown, force strength='strong'
+  // even on a healthy live WebSocket so uncertainty resolves automatically.
   const dashboardResource = useResource({
     resources,
     key: 'dashboard',
     active,
     ttlMs: HOME_REVALIDATE_MS,
-    strength: liveCacheReady ? 'weak' : 'strong',
+    strength: strengthForMutation(liveCacheReady ? 'weak' : 'strong', ownerMutationState === 'unknown'),
     foregroundSignal,
   })
   const resourceDashboard = dashboardResource.snapshot.data
-  const transportUnhealthy = useTransportStale(resources, dashboardResource.snapshot.error)
+  const transportUnhealthy =
+    dashboardResource.snapshot.error !== null || liveSnapshot.health === 'stale'
   const transportStale = resourceDashboard !== null && transportUnhealthy
-  const railOwnsOutage = railSpeaks(useLiveSnapshot(resources), resourceDashboard !== null)
-  const ownerMutationState = resources.mutationState('pause-resume')
-  const ownerActing = ownerMutationState !== null
-  const ownerUnknownSince = resources.mutationUnknownSinceRevision('pause-resume')
+  const railOwnsOutage = railSpeaks(liveSnapshot, resourceDashboard !== null)
   const load: LoadState = resourceDashboard
-    ? {
-        kind: 'ready',
-        dashboard: resourceDashboard,
-      }
+    ? { kind: 'ready', dashboard: resourceDashboard }
     : dashboardResource.snapshot.error
       ? { kind: 'error', code: dashboardResource.snapshot.error }
       : { kind: 'loading' }
 
-  useEffect(() => {
-    if (ownerMutationState !== 'unknown' || ownerUnknownSince === null) return
-    const snapshot = dashboardResource.snapshot
-    if (
-      snapshot.revision > ownerUnknownSince &&
-      snapshot.data !== null &&
-      snapshot.error === null &&
-      !snapshot.stale &&
-      snapshot.strength === 'strong'
-    ) {
-      resources.resolveUnknownMutation('pause-resume')
-      // The authoritative late recovery closes the same mutation boundary as
-      // an immediate pause/resume response. Positions are already invalidated
-      // by accepted strong Dashboard publication; stale the remaining
-      // dependents and notify Activity through the shell-owned generation.
-      resources.invalidate(['status'])
-      onMutated?.()
-    }
-  }, [dashboardResource.snapshot, onMutated, ownerMutationState, ownerUnknownSince, resources])
+  const handleUnknownResolved = useCallback(() => {
+    resources.invalidate(['status'])
+    onMutated?.()
+  }, [onMutated, resources])
+
+  useUnknownMutationResolver({
+    resources,
+    mutationKey: 'pause-resume',
+    snapshot: dashboardResource.snapshot,
+    onResolved: handleUnknownResolved,
+  })
 
   useEffect(() => {
     if (resourceDashboard?.copy_state === 'empty') onNotConnected()
@@ -125,65 +114,61 @@ export function HomeScreen({
   }, [resourceDashboard, onReady])
 
   useEffect(() => {
-    // A keep-alive root may become hidden without unmounting. Confirmation
-    // tokens are interaction state, not cached DTO data: do not leave a hidden
-    // Sheet holding body overflow/focus listeners, and do not resurrect an old
-    // confirmation when the user returns to Home.
     if (!active && pendingConfirmation !== null) {
       // oxlint-disable-next-line react/set-state-in-effect
       setPendingConfirmation(null)
     }
   }, [active, pendingConfirmation])
 
+  // Wire the root Resume confirmation Sheet to Telegram BackButton.
+  const closeResumeSheetFromBack = useCallback(() => {
+    if (pendingConfirmation === null) return false
+    if (!actingRef.current) setPendingConfirmation(null)
+    return true
+  }, [pendingConfirmation])
+
+  useEffect(() => {
+    if (!active) {
+      setBackOverride?.(null)
+      return
+    }
+    setBackOverride?.(pendingConfirmation ? closeResumeSheetFromBack : null)
+    return () => setBackOverride?.(null)
+  }, [active, closeResumeSheetFromBack, pendingConfirmation, setBackOverride])
+
   async function pause() {
     if (actingRef.current) return
-    const release = resources.acquireMutation('pause-resume')
-    if (!release) return
     actingRef.current = true
     setActing(true)
     setError(null)
     try {
-      const next = await api.pause(auth)
-      hapticImpact('medium')
-      resources.publishConfirmed('dashboard', next)
-      resources.invalidate(['positions', 'status'])
-      onMutated?.()
-    } catch (err) {
-      if (resources.handleInvalidSessionError(err)) return
-      const code = err instanceof ApiError ? err.code : 'network_error'
-      if (code === 'network_error' || code === 'timeout_error') {
-        try {
-          // Mutation outcome is ambiguous. Fence every Dashboard read that
-          // began before the write boundary so refreshCurrent cannot accept a
-          // pre-mutation strong flight as authoritative reconciliation.
-          resources.invalidate(['dashboard'])
-          const current = await resources.refreshCurrent('dashboard', 'strong')
-          if (current.copy_state === 'paused') {
-            resources.invalidate(['positions', 'status'])
-            hapticNotify('success')
-            onMutated?.()
-            return
-          }
-        } catch (verifyErr) {
-          if (resources.handleInvalidSessionError(verifyErr)) return
-          // The write may have committed even though neither response reached
-          // us. Retain typed uncertainty across remount until a later strong
-          // Dashboard read proves current server state.
-          resources.markMutationUnknown('pause-resume', 'pause')
-        }
+      const outcome = await runAmbiguousMutation({
+        resources,
+        mutationKey: 'pause-resume',
+        resourceKey: 'dashboard',
+        unknownReason: 'pause',
+        mutate: () => api.pause(auth),
+        isVerified: (current) => current.copy_state === 'paused',
+        invalidateOnSuccess: ['positions', 'status'],
+      })
+      if (outcome.status === 'confirmed') {
+        hapticImpact('medium')
+        onMutated?.()
+      } else if (outcome.status === 'verified') {
+        hapticNotify('success')
+        onMutated?.()
+      } else if (outcome.status === 'failed') {
+        hapticNotify('error')
+        setError(outcome.code)
       }
-      hapticNotify('error')
-      setError(code)
     } finally {
       setActing(false)
       actingRef.current = false
-      release()
     }
   }
 
   async function handleStartResume() {
-    if (load.kind !== 'ready') return
-    if (actingRef.current) return
+    if (load.kind !== 'ready' || actingRef.current) return
     if (load.dashboard.system_state !== 'ready') {
       setError('stale_operation')
       return
@@ -206,54 +191,37 @@ export function HomeScreen({
 
   async function handleConfirmResume(confirmation: ConfirmationDTO) {
     if (actingRef.current) return
-    const release = resources.acquireMutation('pause-resume')
-    if (!release) return
     actingRef.current = true
     setActing(true)
     setError(null)
     try {
-      const next = await api.resume(auth, confirmation)
-      hapticNotify('success')
+      const outcome = await runAmbiguousMutation({
+        resources,
+        mutationKey: 'pause-resume',
+        resourceKey: 'dashboard',
+        unknownReason: 'resume',
+        mutate: () => api.resume(auth, confirmation),
+        isVerified: (current) => current.copy_state === 'active',
+        invalidateOnSuccess: ['positions', 'status'],
+      })
       setPendingConfirmation(null)
-      resources.publishConfirmed('dashboard', next)
-      resources.invalidate(['positions', 'status'])
-      onMutated?.()
-    } catch (err) {
-      setPendingConfirmation(null)
-      if (resources.handleInvalidSessionError(err)) return
-      const code = err instanceof ApiError ? err.code : 'network_error'
-      if (code === 'network_error' || code === 'timeout_error') {
-        try {
-          // A pre-confirmation strong Dashboard flight is not evidence of the
-          // resume outcome. Fence it before performing authoritative recovery.
-          resources.invalidate(['dashboard'])
-          const current = await resources.refreshCurrent('dashboard', 'strong')
-          if (current.copy_state === 'active') {
-            resources.invalidate(['positions', 'status'])
-            hapticNotify('success')
-            onMutated?.()
-            return
-          }
-        } catch (verifyErr) {
-          if (resources.handleInvalidSessionError(verifyErr)) return
-          // Confirmation tokens are single-use. Retain typed uncertainty until
-          // a later strong Dashboard read proves current state; never replay.
-          resources.markMutationUnknown('pause-resume', 'resume')
-        }
+      if (outcome.status === 'confirmed' || outcome.status === 'verified') {
+        hapticNotify('success')
+        onMutated?.()
+      } else if (outcome.status === 'failed') {
+        hapticNotify('error')
+        setError(outcome.code)
       }
-      hapticNotify('error')
-      setError(code)
     } finally {
       setActing(false)
       actingRef.current = false
-      release()
     }
   }
 
   if (load.kind === 'loading') {
     return (
       <div className="screen">
-        <Brand right={<span className="badge-testnet">Aster testnet</span>} />
+        <AccountBrand environment={environment} />
         <div className="skeleton" style={{ minHeight: 200 }} aria-label="Загрузка состояния" />
         <div className="metric-grid">
           <div className="skeleton" style={{ minHeight: 84 }} />
@@ -267,10 +235,8 @@ export function HomeScreen({
     const copy = describeError(load.code)
     return (
       <div className="screen">
-        <Brand right={<span className="badge-testnet">Aster testnet</span>} />
+        <AccountBrand environment={environment} />
         <ErrorBox title={copy.title} hint={copy.hint} />
-        {/* No retry button: the read heals on its own (bounded backoff) and the
-            pull-down at the top of the shell forces it deliberately. */}
       </div>
     )
   }
@@ -283,21 +249,12 @@ export function HomeScreen({
 
   return (
     <div className="screen">
-      <Brand
-        right={
-          dashboard.account_masked ? (
-            <button type="button" className="wallet-chip num" onClick={() => onOpen?.({ kind: 'account-builder' })}>{dashboard.account_masked}</button>
-          ) : (
-            <span className="badge-testnet">Aster testnet</span>
-          )
-        }
+      <AccountBrand
+        accountMasked={dashboard.account_masked}
+        environment={environment}
+        onAccountClick={dashboard.account_masked ? () => onOpen?.({ kind: 'account-builder' }) : undefined}
       />
 
-      {/* Error slot honesty: partial-ready paints over dashboard data without
-          clearing a visible error, and a failed background revalidation only
-          fills this slot — the stale ready UI underneath is never wiped. A read
-          failure while the rail already reports the outage is the same fact
-          twice, so the rail keeps it; a failed action always keeps its box. */}
       {error && <ErrorBox {...describeError(error)} />}
       {!error && dashboardResource.snapshot.error && !railOwnsOutage && (
         <ErrorBox {...describeError(dashboardResource.snapshot.error)} />
@@ -342,9 +299,6 @@ export function HomeScreen({
               </>
             )}
           </button>
-          {/* An unknown pause/resume outcome resolves itself: the resolution
-              effect above waits for the next authoritative publication, and a
-              failed read retries on its own. Nothing to press. */}
           <p className="footer-note">Пауза останавливает только новые входы — защита продолжит работать.</p>
         </div>
       )}

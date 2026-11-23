@@ -4,18 +4,20 @@
 import type { BuilderOnboardedDTO } from '../types'
 import { formatDateFromMs, formatFeeRate, formatUsdt } from '../format'
 import { hapticImpact } from '../telegram'
-import { Brand, Row } from '../components/ui'
+import { AccountBrand, Row } from '../components/ui'
 
 export function SuccessScreen({
   result,
+  environment,
   onHome,
 }: {
   result: BuilderOnboardedDTO
+  environment?: string | null
   onHome: () => void
 }) {
   return (
     <div className="screen">
-      <Brand right={<span className="badge-testnet">Aster testnet</span>} />
+      <AccountBrand environment={environment} />
 
       <section className="panel state-card" style={{ marginTop: 8 }}>
         <div className="state-icon" aria-hidden>

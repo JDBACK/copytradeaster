@@ -254,13 +254,28 @@ describe('RiskScreen behavior (tap → dirty → save)', () => {
     expect(screen.queryByText(/данные требуют проверки перед сохранением/i)).toBeNull()
     first.unmount()
 
-    // A transport that is genuinely down still requires verified data first.
+    // When the live rail already speaks for an outage, the screen suppresses
+    // its duplicate outage banner (one voice per fact) while still holding Save disabled.
     const offline = new MiniAppResources(AUTH, 'risk-offline-honesty')
     offline.publishConfirmed('risk', dto())
     vi.spyOn(offline, 'getLiveSnapshot').mockReturnValue({
       health: 'stale', revision: 1, lastUpdatedAt: 0, retrying: true,
     })
-    render(<RiskScreen auth={AUTH} resources={offline} />)
+    const staleRender = render(<RiskScreen auth={AUTH} resources={offline} />)
+    expect(screen.queryByText(/данные требуют проверки перед сохранением/i)).toBeNull()
+    fireEvent.click(screen.getByRole('radio', { name: '2,0%' }))
+    expect(screen.getByRole('button', { name: /сохранить 2,0%/i })).toBeDisabled()
+    staleRender.unmount()
+
+    // When a read error occurs while the rail is silent, the screen banner speaks.
+    const readFailed = new MiniAppResources(AUTH, 'risk-read-error-honesty')
+    readFailed.publishConfirmed('risk', dto())
+    vi.spyOn(readFailed, 'getLiveSnapshot').mockReturnValue({
+      health: 'live', revision: 2, lastUpdatedAt: Date.now(), retrying: false,
+    })
+    vi.spyOn(api, 'risk').mockRejectedValueOnce(new ApiError(0, 'network_error', 'offline'))
+    await readFailed.refresh('risk', 'strong').catch(() => {})
+    render(<RiskScreen auth={AUTH} resources={readFailed} />)
     expect(screen.getByText(/данные требуют проверки перед сохранением/i)).toBeDefined()
     fireEvent.click(screen.getByRole('radio', { name: '2,0%' }))
     expect(screen.getByRole('button', { name: /сохранить 2,0%/i })).toBeDisabled()

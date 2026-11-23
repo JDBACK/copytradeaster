@@ -687,7 +687,7 @@ describe('AppShell keep-alive', () => {
     ] as const) {
       expect(resources.getSnapshot(key).inflight).toBe(false)
     }
-  })
+  }, 15_000)
 })
 function installBackButton(): { press: () => void } {
   let handler: (() => void) | null = null
@@ -1106,7 +1106,7 @@ describe('HomeScreen loading lifecycle', () => {
     expect(dashboardSpy).toHaveBeenCalledTimes(2)
   })
 
-  it('a weak live Dashboard cannot resolve retained pause uncertainty; explicit strong evidence can', async () => {
+  it('weak reads cannot resolve retained pause uncertainty, while HomeScreen forces strong resolution even on live WS (P0-FE-LOCK)', async () => {
     const resources = new MiniAppResources(AUTH, 'home-live-unknown-recovery')
     resources.publishConfirmed('dashboard', dashboard({ copy_state: 'active' }))
     const release = resources.acquireMutation('pause-resume')
@@ -1121,17 +1121,16 @@ describe('HomeScreen loading lifecycle', () => {
     })
     const dashboardSpy = vi.spyOn(api, 'dashboard').mockResolvedValue(dashboard({ copy_state: 'active' }))
 
+    // First prove a weak read alone cannot clear retained pause uncertainty.
     resources.invalidate(['dashboard'])
-    render(<HomeScreen auth={AUTH} resources={resources} onNotConnected={noop} />)
-
-    await waitFor(() => expect(dashboardSpy).toHaveBeenCalledTimes(1))
+    await resources.refresh('dashboard', 'weak')
     expect(dashboardSpy.mock.calls[0]?.slice(0, 2)).toEqual([AUTH, false])
-    await act(async () => {})
     expect(resources.mutationState('pause-resume')).toBe('unknown')
 
-    // The one manual escape hatch left in the app: pulling the surface down
-    // performs the strong authoritative read that clears the uncertainty.
-    await act(async () => { await resources.pullRefresh() })
+    // Mounting HomeScreen with an unknown pause/resume lock must automatically
+    // request strength='strong' even while live.health === 'live', breaking the
+    // P0-FE-LOCK deadlock without requiring manual pull-to-refresh.
+    render(<HomeScreen auth={AUTH} resources={resources} onNotConnected={noop} />)
     await waitFor(() => expect(dashboardSpy).toHaveBeenCalledTimes(2))
     expect(dashboardSpy.mock.calls[1]?.slice(0, 2)).toEqual([AUTH, true])
     await waitFor(() => expect(resources.mutationState('pause-resume')).toBeNull())

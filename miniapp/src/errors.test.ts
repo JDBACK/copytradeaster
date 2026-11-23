@@ -34,4 +34,35 @@ describe('describeError', () => {
     expect(copy.hint).toMatch(/обновляются сами/i)
     expect(copy.hint).not.toMatch(/заново/i)
   })
+
+  it('maps every runtime Builder, Agent, Config, Transport and Wallet WYSIWYS code to dedicated copy', () => {
+    const fallback = describeError('__nonexistent_code__')
+    const requiredCodes = [
+      'builder_not_confirmed',
+      'builder_mismatch',
+      'builder_fee_mismatch',
+      'identity_changed',
+      'reauthorize_unavailable',
+      'invalid_config',
+      'agent_not_found',
+      'agent_invalid',
+      'agent_signer_mismatch',
+      'agent_read_permission',
+      'agent_perp_permission',
+      'agent_withdraw_permission',
+      'agent_expired',
+      'agent_ip_whitelist',
+      'timeout_error',
+      'invalid_response',
+      'unclassified_error',
+      'wallet_account_mismatch',
+      'invalid_signature_payload',
+      'forbidden',
+    ]
+    for (const code of requiredCodes) {
+      const copy = describeError(code)
+      expect(copy.title).not.toBe(fallback.title)
+      expect(copy.hint.length).toBeGreaterThan(10)
+    }
+  })
 })

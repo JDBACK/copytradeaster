@@ -1,19 +1,8 @@
-/** System Status screen (nested, Stage 3 part 2 P2.5).
- *
- * Read-only control-plane slice over the authoritative backend StatusDTO:
- * overall health, trust rail, and six diagnostic rows (Система,
- * Копирование, Aster, Разрешения, Позиции, Последняя проверка).  The last
- * successfully received DTO stays on screen: a failed read marks the view
- * transport-stale instead of destroying data, and a late request never
- * overwrites a newer one (sequence guard).  There is no manual refresh here —
- * the read heals on its own and the pull-down at the top of the shell forces
- * it.  The only action is ``open_bot``, which returns to the Telegram chat via
- * the existing ``closeMiniApp()``.
- */
+/** System Status screen (nested, Stage 3 part 2 P2.5). */
 
 import { useCallback, useEffect, useRef } from 'react'
 import type { AuthContext } from '../api'
-import { Brand, ErrorBox, Row } from '../components/ui'
+import { AccountBrand, ErrorBox, Row } from '../components/ui'
 import { describeError } from '../errors'
 import {
   asterRowValue,
@@ -36,7 +25,7 @@ import { useAgeSeconds } from '../useAge'
 import type { StatusDTO } from '../types'
 import { railSpeaks } from '../live'
 import { MiniAppResources } from '../resources'
-import { useLiveSnapshot, useResource, useScreenResources, useTransportStale } from '../useResource'
+import { useLiveSnapshot, useResource, useScreenResources } from '../useResource'
 
 type LoadState =
   | { kind: 'loading' }
@@ -46,53 +35,45 @@ type LoadState =
 export function SystemStatusScreen({
   auth,
   accountMasked,
+  environment,
+  active = true,
   resources: providedResources,
   foregroundSignal,
 }: {
   auth: AuthContext
   accountMasked?: string | null
+  environment?: string | null
+  active?: boolean
   resources?: MiniAppResources
   foregroundSignal?: number
 }) {
   const resources = useScreenResources(providedResources, auth)
-  // A healthy live boundary guarantees that the shared follower store was
-  // authoritatively refreshed. Use its cheap cached Status read in steady
-  // state; explicit remediation below remains refresh=true and therefore also
-  // rechecks signed permissions.
-  const liveCacheReady = resources.getLiveSnapshot().health === 'live'
-  const resource = useResource({
+  const liveSnapshot = useLiveSnapshot(resources)
+  const liveCacheReady = liveSnapshot.health === 'live'
+  const { snapshot, refresh } = useResource({
     resources,
     key: 'status',
-    active: true,
+    active,
     strength: liveCacheReady ? 'weak' : 'strong',
     foregroundSignal,
   })
-  const dto = resource.snapshot.data
-  const transportUnhealthy = useTransportStale(resources, resource.snapshot.error)
-  const railOwnsOutage = railSpeaks(useLiveSnapshot(resources), dto !== null)
+  const dto = snapshot.data
+  const transportUnhealthy =
+    snapshot.error !== null || liveSnapshot.health === 'stale'
+  const railOwnsOutage = railSpeaks(liveSnapshot, dto !== null)
   const transportStale = dto !== null && transportUnhealthy
-  // One fact, one voice: the cached DTO keeps its honest stale verdict, but the
-  // outage itself is not repeated here while the rail is already reporting it.
   const outageNote = transportStale && !railOwnsOutage
-  // Verification evidence ages out on its own (the backend TTL is a minute), so
-  // opening this screen re-proves it once instead of telling the user to ask
-  // again. Bounded by the DTO itself: as soon as permissions read valid (or the
-  // attempt failed and is described by the row) the effect stops re-firing.
-  // again. Age counts too: a cached DTO can keep a green verdict with a stamp
-  // from an hour ago, and the row would then read "Проверка: … · 25 мин назад".
   const permissionsUnproven = dto !== null && needsPermissionReproof(dto)
   const permissionsAutoChecked = useRef(false)
   useEffect(() => {
     if (!permissionsUnproven || permissionsAutoChecked.current) return
-    // Once per open: evidence that ages out is re-proven by the app, not by a
-    // button, and a failed attempt must not become a retry loop.
     permissionsAutoChecked.current = true
-    void resource.refresh('strong').catch(() => {})
-  }, [permissionsUnproven, resource])
+    void refresh('strong').catch(() => {})
+  }, [permissionsUnproven, refresh])
   const load: LoadState = dto
     ? { kind: 'ready', dto, transportStale, outageNote }
-    : resource.snapshot.error
-      ? { kind: 'error', code: resource.snapshot.error }
+    : snapshot.error
+      ? { kind: 'error', code: snapshot.error }
       : { kind: 'loading' }
 
   const openBot = useCallback(() => {
@@ -100,17 +81,7 @@ export function SystemStatusScreen({
     closeMiniApp()
   }, [])
 
-  const brand = (
-    <Brand
-      right={
-        accountMasked ? (
-          <span className="wallet-chip num">{accountMasked}</span>
-        ) : (
-          <span className="badge-testnet">Aster testnet</span>
-        )
-      }
-    />
-  )
+  const brand = <AccountBrand accountMasked={accountMasked} environment={environment} />
 
   if (load.kind === 'loading') {
     return (
@@ -145,8 +116,9 @@ export function SystemStatusScreen({
       transportStale={load.transportStale}
       outageNote={load.outageNote}
       accountMasked={accountMasked}
+      environment={environment}
       onOpenBot={openBot}
-      receivedAt={resource.snapshot.receivedAt}
+      receivedAt={snapshot.receivedAt}
     />
   )
 }
@@ -157,22 +129,19 @@ export function SystemStatusView({
   transportStale,
   outageNote = transportStale,
   accountMasked,
+  environment,
   onOpenBot,
   receivedAt = 0,
 }: {
   dto: StatusDTO
   transportStale: boolean
-  /** Whether this screen may repeat the outage in its own banner. */
   outageNote?: boolean
   accountMasked?: string | null
+  environment?: string | null
   onOpenBot: () => void
-  /** When this DTO arrived: the backend age is a snapshot, and the row must stay
-   * truthful while the screen is open. */
   receivedAt?: number
 }) {
   const ageSeconds = useAgeSeconds(dto.age_seconds ?? null, receivedAt)
-  // A transport failure keeps the previous DTO visible but must never let an
-  // old ready verdict keep looking like fresh green health.
   const overall = transportStale ? { label: 'Данные устарели', tone: 'warning' as const } : overallValue(dto.state)
   const system = systemRowValue(dto.system_state)
   const copy = copyRowValue(dto.copy_state)
@@ -193,15 +162,7 @@ export function SystemStatusView({
 
   return (
     <div className="screen">
-      <Brand
-        right={
-          account ? (
-            <span className="wallet-chip num">{account}</span>
-          ) : (
-            <span className="badge-testnet">Aster testnet</span>
-          )
-        }
-      />
+      <AccountBrand accountMasked={account} environment={environment} />
       <h1 className="h1" style={{ marginTop: 4 }}>
         Статус системы
       </h1>

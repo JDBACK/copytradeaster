@@ -27,7 +27,26 @@ interface Entry {
   controller: AbortController | null
   flight: Promise<void> | null
 }
-export const historyKey = (query: HistoryQuery) => JSON.stringify(query)
+export function canonicalHistoryQuery<Q extends HistoryQuery>(query: Q): Q {
+  switch (query.kind) {
+    case 'trades':
+      return {
+        kind: 'trades',
+        period: query.period,
+        ...(query.symbol ? { symbol: query.symbol } : {}),
+        ...(query.limit !== undefined ? { limit: query.limit } : {}),
+      } as Q
+    case 'feed':
+      return { kind: 'feed', filter: query.filter } as Q
+    case 'detail':
+      return { kind: 'detail', tradeRef: query.tradeRef } as Q
+    case 'events':
+      return { kind: 'events', tradeRef: query.tradeRef } as Q
+  }
+}
+
+export const historyKey = (query: HistoryQuery): string =>
+  JSON.stringify(canonicalHistoryQuery(query))
 type LoadMode = 'ensure' | 'refresh' | 'more' | 'fills' | 'events'
 export class HistoryResources {
   private entries = new Map<string, Entry>()
