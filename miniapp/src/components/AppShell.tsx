@@ -2,25 +2,16 @@
  * persistent bottom navigation.  Gate/Wizard/Recovery/Success stay outside
  * the shell; nested screens use the Telegram BackButton. */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useRef, type ReactNode } from 'react'
 import type { AuthContext } from '../api'
 import { MiniAppResources } from '../resources'
 import { useScreenResources } from '../useResource'
-import {
-  ROOT_TABS,
-  ROOT_TAB_LABELS,
-  currentNested,
-  initialRoute,
-  popNested,
-  pushNested,
-  selectTab,
-  type NestedScreen,
-  type RootTab,
-} from '../navigation'
-import { hapticImpact, setBackButton } from '../telegram'
+import { ROOT_TABS, ROOT_TAB_LABELS, type NestedScreen } from '../navigation'
+import { useShellNavigation } from '../useShellNavigation'
 import { TradeListScreen } from '../screens/TradeListScreen'
 import { TradeDetailScreen, PositionDetailScreen } from '../screens/TradeDetailScreen'
 import { Sheet } from './ui'
+import { NavIcon } from './icons'
 import { AccountBuilderScreen } from '../screens/AccountBuilderScreen'
 import { ActivityScreen } from '../screens/ActivityScreen'
 import { HelpScreen, SecurityScreen } from '../screens/InfoScreens'
@@ -51,183 +42,14 @@ export function AppShell({
   accountMasked?: string | null
 }) {
   const resources = useScreenResources(providedResources, auth)
-  const [route, setRoute] = useState(() =>
-    launchRef
-      ? { tab: 'positions' as const, nested: [{ kind: 'trade-detail' as const, tradeRef: launchRef }] }
-      : initialRoute(),
-  )
-  const nested = currentNested(route)
-  const [visited, setVisited] = useState<ReadonlySet<RootTab>>(
-    () => new Set<RootTab>([launchRef ? 'positions' : initialRoute().tab]),
-  )
-  const [warmReady, setWarmReady] = useState(false)
-  const handleHomeReady = useCallback(() => setWarmReady(true), [])
-  const [activityInvalidation, setActivityInvalidation] = useState(0)
-  const handleHomeMutated = useCallback(() => {
-    resources.history.invalidate()
-    setActivityInvalidation((value) => value + 1)
-  }, [resources])
-  const [foregroundSignal, setForegroundSignal] = useState(0)
-  const lastForegroundAt = useRef(0)
   const contentRef = useRef<HTMLDivElement | null>(null)
-  const nestedScrollTops = useRef(new Map<string, number>())
-  const nestedFocusTargets = useRef(
-    new Map<string, { element: HTMLElement | null; nestedFocusableIndex: number | null }>(),
-  )
-  const nestedEntryKeys = useRef<string[]>(launchRef ? ['launch-detail'] : [])
-  const [renderEntryKeys, setRenderEntryKeys] = useState<string[]>(() => (launchRef ? ['launch-detail'] : []))
-  const nextNestedEntryId = useRef(0)
-  const [riskDirty, setRiskDirty] = useState(false)
-  const [leaveIntent, setLeaveIntent] = useState<
-    { kind: 'back' } | { kind: 'tab'; tab: RootTab } | null
-  >(null)
-  const nestedBackOverrideRef = useRef<(() => boolean) | null>(null)
-  const setNestedBackOverride = useCallback((handler: (() => boolean) | null) => {
-    nestedBackOverrideRef.current = handler
-  }, [])
-  const [rootBackOverride, setRootBackOverrideState] = useState<(() => boolean) | null>(null)
-  const setRootBackOverride = useCallback((handler: (() => boolean) | null) => {
-    setRootBackOverrideState(() => handler)
-  }, [])
-  const scrollTops = useRef<Record<RootTab, number>>({
-    home: 0,
-    positions: 0,
-    activity: 0,
-    settings: 0,
-  })
-
-  useEffect(() => {
-    const foreground = () => {
-      if (document.visibilityState !== 'visible') return
-      const now = Date.now()
-      if (now - lastForegroundAt.current < 100) return
-      lastForegroundAt.current = now
-      setForegroundSignal((value) => value + 1)
-    }
-    window.addEventListener('focus', foreground)
-    document.addEventListener('visibilitychange', foreground)
-    return () => {
-      window.removeEventListener('focus', foreground)
-      document.removeEventListener('visibilitychange', foreground)
-    }
-  }, [])
-
-  const commitBack = useCallback(() => {
-    const currentKey = nestedEntryKeys.current.at(-1) ?? null
-    const el = contentRef.current
-    if (currentKey && el) nestedScrollTops.current.set(currentKey, el.scrollTop)
-    const focusTarget = currentKey ? nestedFocusTargets.current.get(currentKey) ?? null : null
-    const returnsToNested = nestedEntryKeys.current.length > 1
-    if (currentKey) {
-      nestedEntryKeys.current.pop()
-      setRenderEntryKeys([...nestedEntryKeys.current])
-      nestedScrollTops.current.delete(currentKey)
-      nestedFocusTargets.current.delete(currentKey)
-    }
-    setRiskDirty(false)
-    setRoute((current) => popNested(current))
-    window.requestAnimationFrame(() => {
-      if (focusTarget?.element?.isConnected) {
-        focusTarget.element.focus()
-        return
-      }
-      const nestedFocusableIndex = focusTarget?.nestedFocusableIndex ?? null
-      if (returnsToNested && nestedFocusableIndex !== null) {
-        nestedFocusableElements()[nestedFocusableIndex]?.focus()
-      }
-    })
-  }, [])
-
-  const requestBack = useCallback(() => {
-    if (leaveIntent) {
-      setLeaveIntent(null)
-      return
-    }
-    if (!nested && rootBackOverride?.()) return
-    if (nestedBackOverrideRef.current?.()) return
-    if (nested?.kind === 'risk' && riskDirty && !resources.mutationLocked('risk')) {
-      setLeaveIntent({ kind: 'back' })
-      return
-    }
-    if (nested) commitBack()
-  }, [commitBack, leaveIntent, nested, resources, riskDirty, rootBackOverride])
-
-  useEffect(() => {
-    if (nested || rootBackOverride) setBackButton(true, requestBack)
-    else setBackButton(false)
-    return () => setBackButton(false)
-  }, [nested, requestBack, rootBackOverride])
-
-  const commitTab = useCallback(
-    (tab: RootTab) => {
-      if (route.nested.length === 0) {
-        const el = contentRef.current
-        if (el) scrollTops.current[route.tab] = el.scrollTop
-      }
-      for (const key of nestedEntryKeys.current) {
-        nestedScrollTops.current.delete(key)
-        nestedFocusTargets.current.delete(key)
-      }
-      nestedEntryKeys.current = []
-      setRenderEntryKeys([])
-      setRoute((current) => selectTab(current, tab))
-      setVisited((prev) => (prev.has(tab) ? prev : new Set([...prev, tab])))
-      hapticImpact('light')
-    },
-    [route.tab, route.nested.length],
-  )
-
-  const handleTab = useCallback(
-    (tab: RootTab) => {
-      if (nested?.kind === 'risk' && riskDirty && !resources.mutationLocked('risk')) {
-        setLeaveIntent({ kind: 'tab', tab })
-        return
-      }
-      commitTab(tab)
-    },
-    [commitTab, nested, resources, riskDirty],
-  )
-
-  const openNested = useCallback(
-    (screen: NestedScreen) => {
-      const el = contentRef.current
-      const currentKey = nestedEntryKeys.current.at(-1) ?? null
-      if (el) {
-        if (currentKey) nestedScrollTops.current.set(currentKey, el.scrollTop)
-        else scrollTops.current[route.tab] = el.scrollTop
-      }
-      const nextRoute = pushNested(route, screen)
-      const nextKey = `${route.tab}:nested-${++nextNestedEntryId.current}`
-      nestedEntryKeys.current.push(nextKey)
-      setRenderEntryKeys([...nestedEntryKeys.current])
-      const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
-      const currentNestedFocusables = route.nested.length > 0 ? nestedFocusableElements() : []
-      nestedFocusTargets.current.set(nextKey, {
-        element: activeElement,
-        nestedFocusableIndex:
-          activeElement && route.nested.length > 0
-            ? currentNestedFocusables.indexOf(activeElement)
-            : null,
-      })
-      setRoute(nextRoute)
-    },
-    [route],
-  )
-
-  useLayoutEffect(() => {
-    const el = contentRef.current
-    if (!el) return
-    const key = nestedEntryKeys.current.at(-1) ?? null
-    el.scrollTop = key
-      ? (nestedScrollTops.current.get(key) ?? 0)
-      : (scrollTops.current[route.tab] ?? 0)
-  }, [route])
-
-  const homeActive = route.tab === 'home' && !nested
+  const nav = useShellNavigation(resources, launchRef, contentRef)
   const handlePullRefresh = useCallback(() => resources.pullRefresh(), [resources])
-  const positionsActive = route.tab === 'positions' && !nested
-  const activityActive = route.tab === 'activity' && !nested
-  const settingsActive = route.tab === 'settings' && !nested
+
+  const homeActive = nav.route.tab === 'home' && !nav.nested
+  const positionsActive = nav.route.tab === 'positions' && !nav.nested
+  const activityActive = nav.route.tab === 'activity' && !nav.nested
+  const settingsActive = nav.route.tab === 'settings' && !nav.nested
 
   return (
     <div className="shell">
@@ -242,57 +64,57 @@ export function AppShell({
             environment={environment}
             onNotConnected={onNotConnected}
             active={homeActive}
-            onReady={handleHomeReady}
-            onMutated={handleHomeMutated}
-            onOpen={openNested}
-            onTab={handleTab}
-            foregroundSignal={foregroundSignal}
-            setBackOverride={setRootBackOverride}
+            onReady={nav.handleHomeReady}
+            onMutated={nav.handleHomeMutated}
+            onOpen={nav.openNested}
+            onTab={nav.handleTab}
+            foregroundSignal={nav.foregroundSignal}
+            setBackOverride={nav.setRootBackOverride}
           />
         </div>
-        <div hidden={!!nested || route.tab !== 'positions'}>
+        <div hidden={!!nav.nested || nav.route.tab !== 'positions'}>
           <PositionsScreen
             auth={auth}
             resources={resources}
             accountMasked={accountMasked}
             environment={environment}
             active={positionsActive}
-            warm={warmReady || visited.has('positions')}
-            onOpen={openNested}
-            foregroundSignal={foregroundSignal}
+            warm={nav.warmReady || nav.visited.has('positions')}
+            onOpen={nav.openNested}
+            foregroundSignal={nav.foregroundSignal}
           />
         </div>
-        <div hidden={!!nested || route.tab !== 'activity'}>
+        <div hidden={!!nav.nested || nav.route.tab !== 'activity'}>
           <ActivityScreen
             auth={auth}
             resources={resources}
-            onOpen={openNested}
+            onOpen={nav.openNested}
             accountMasked={accountMasked}
             environment={environment}
             active={activityActive}
-            warm={warmReady || visited.has('activity')}
-            invalidateSignal={activityInvalidation}
-            foregroundSignal={foregroundSignal}
+            warm={nav.warmReady || nav.visited.has('activity')}
+            invalidateSignal={nav.activityInvalidation}
+            foregroundSignal={nav.foregroundSignal}
           />
         </div>
-        <div hidden={!!nested || route.tab !== 'settings'}>
+        <div hidden={!!nav.nested || nav.route.tab !== 'settings'}>
           <SettingsScreen
             auth={auth}
             resources={resources}
             accountMasked={accountMasked}
-            onOpen={openNested}
+            onOpen={nav.openNested}
             environment={environment}
             onNotConnected={onNotConnected}
             active={settingsActive}
-            warm={warmReady || visited.has('settings')}
-            foregroundSignal={foregroundSignal}
+            warm={nav.warmReady || nav.visited.has('settings')}
+            foregroundSignal={nav.foregroundSignal}
           />
         </div>
-        {route.nested.map((screen, index) => (
+        {nav.route.nested.map((screen, index) => (
           <div
-            key={renderEntryKeys[index]}
-            hidden={index !== route.nested.length - 1}
-            data-nested-surface={index === route.nested.length - 1 ? '' : undefined}
+            key={nav.renderEntryKeys[index]}
+            hidden={index !== nav.route.nested.length - 1}
+            data-nested-surface={index === nav.route.nested.length - 1 ? '' : undefined}
           >
             <NestedRoute
               nested={screen}
@@ -301,35 +123,29 @@ export function AppShell({
               accountMasked={accountMasked}
               environment={environment}
               onNotConnected={onNotConnected}
-              onOpen={openNested}
-              active={index === route.nested.length - 1}
-              onActivityInvalidated={handleHomeMutated}
-              foregroundSignal={foregroundSignal}
-              onRiskDirtyChange={setRiskDirty}
-              setBackOverride={setNestedBackOverride}
+              onOpen={nav.openNested}
+              active={index === nav.route.nested.length - 1}
+              onActivityInvalidated={nav.handleHomeMutated}
+              foregroundSignal={nav.foregroundSignal}
+              onRiskDirtyChange={nav.setRiskDirty}
+              setBackOverride={nav.setNestedBackOverride}
             />
           </div>
         ))}
-        {leaveIntent && (
+        {nav.leaveIntent && (
           <Sheet
             title="Отменить изменения?"
             body="Новое значение риска ещё не сохранено. При выходе выбранное значение будет потеряно."
-            onClose={() => setLeaveIntent(null)}
+            onClose={() => nav.setLeaveIntent(null)}
           >
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => {
-                const intent = leaveIntent
-                setLeaveIntent(null)
-                setRiskDirty(false)
-                if (intent.kind === 'back') commitBack()
-                else commitTab(intent.tab)
-              }}
-            >
+            <button type="button" className="btn btn-danger" onClick={nav.confirmLeave}>
               Выйти без сохранения
             </button>
-            <button type="button" className="btn btn-secondary" onClick={() => setLeaveIntent(null)}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => nav.setLeaveIntent(null)}
+            >
               Остаться
             </button>
           </Sheet>
@@ -340,9 +156,9 @@ export function AppShell({
           <button
             key={tab}
             type="button"
-            className={`nav-item${route.tab === tab ? ' active' : ''}`}
-            aria-current={route.tab === tab ? 'page' : undefined}
-            onClick={() => handleTab(tab)}
+            className={`nav-item${nav.route.tab === tab ? ' active' : ''}`}
+            aria-current={nav.route.tab === tab ? 'page' : undefined}
+            onClick={() => nav.handleTab(tab)}
           >
             <NavIcon tab={tab} />
             <span>{ROOT_TAB_LABELS[tab]}</span>
@@ -350,16 +166,6 @@ export function AppShell({
         ))}
       </nav>
     </div>
-  )
-}
-
-function nestedFocusableElements(): HTMLElement[] {
-  const surface = document.querySelector('[data-nested-surface]')
-  if (!surface) return []
-  return Array.from(
-    surface.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    ),
   )
 }
 
@@ -476,48 +282,5 @@ export function NestedRoute({
       return <HelpScreen accountMasked={accountMasked} environment={environment} onOpen={onOpen} />
     default:
       return null
-  }
-}
-
-function NavIcon({ tab }: { tab: RootTab }) {
-  const common = {
-    width: 22,
-    height: 22,
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    stroke: 'currentColor',
-    strokeWidth: 1.8,
-    strokeLinecap: 'round' as const,
-    strokeLinejoin: 'round' as const,
-    'aria-hidden': true,
-  }
-  switch (tab) {
-    case 'home':
-      return (
-        <svg {...common}>
-          <path d="M4 11.5 12 4l8 7.5" />
-          <path d="M6.5 10v9h11v-9" />
-        </svg>
-      )
-    case 'positions':
-      return (
-        <svg {...common}>
-          <rect x="3.5" y="7.5" width="17" height="12" rx="2.5" />
-          <path d="M9 7.5V6a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1.5M3.5 12.5h17" />
-        </svg>
-      )
-    case 'activity':
-      return (
-        <svg {...common}>
-          <path d="M3 12h4l2.5-6 4 12L16 12h5" />
-        </svg>
-      )
-    case 'settings':
-      return (
-        <svg {...common}>
-          <circle cx="12" cy="12" r="3.2" />
-          <path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8" />
-        </svg>
-      )
   }
 }

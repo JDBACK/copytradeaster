@@ -17,7 +17,6 @@ import { api, ApiError } from './api'
 import { MiniAppResources } from './resources'
 import * as wallet from './wallet'
 import { isAccountBuilderVerified, isBuilderVerified } from './accountBuilder'
-import { trustSummary } from './home'
 import { NestedRoute } from './components/AppShell'
 import { SettingsView } from './screens/SettingsScreen'
 import { AccountBuilderScreen } from './screens/AccountBuilderScreen'
@@ -749,12 +748,11 @@ describe('AccountBuilderScreen behavior', () => {
 
     expect(isAccountBuilderVerified(account)).toBe(true)
     expect(isBuilderVerified(dashboard)).toBe(true)
-    expect(trustSummary(dashboard).find((item) => item.key === 'builder')?.done).toBe(true)
     expect(statusTrust(status).find((item) => item.key === 'builder')?.done).toBe(true)
 
     const staleDashboard = { builder_verified: false } as DashboardDTO
     const staleStatus = { builder_verified: false } as StatusDTO
-    expect(trustSummary(staleDashboard).find((item) => item.key === 'builder')?.done).toBe(false)
+    expect(isBuilderVerified(staleDashboard)).toBe(false)
     expect(statusTrust(staleStatus).find((item) => item.key === 'builder')?.done).toBe(false)
     expect(isAccountBuilderVerified(dto({ state: 'stale' }))).toBe(false)
   })

@@ -5,7 +5,6 @@ import {
   RESUME_CONFIRM_FLAT_BODY,
   resumeConfirmBody,
   snapshotLabel,
-  trustSummary,
 } from './home'
 import type { DashboardDTO, ResumeContextDTO } from './types'
 
@@ -88,42 +87,5 @@ describe('home view model', () => {
     expect(snapshotLabel(undefined)).toBeNull()
     expect(snapshotLabel(null)).toBeNull()
     expect(snapshotLabel('2026-09-10T11:05:00Z')).toMatch(/\d{2}:\d{2}/)
-  })
-})
-
-describe('trust summary', () => {
-  it('marks wallet and agent done, but builder remains pending before P2.6', () => {
-    const items = trustSummary(dashboard({ snapshot_captured_at: '2026-09-01T12:41:00Z' }))
-    expect(items.map((item) => item.label)).toEqual(['Кошелёк', 'Agent', 'Builder', 'Сверка'])
-    expect(items.find((item) => item.key === 'wallet')?.done).toBe(true)
-    expect(items.find((item) => item.key === 'agent')?.done).toBe(true)
-    expect(items.find((item) => item.key === 'builder')?.done).toBe(false)
-    expect(items.find((item) => item.key === 'sync')?.done).toBe(true)
-  })
-
-  it('direct/unverified builder does not receive success', () => {
-    const items = trustSummary(dashboard({ snapshot_captured_at: '2026-09-01T12:41:00Z' }))
-    expect(items.find((item) => item.key === 'builder')?.done).toBe(false)
-  })
-
-  it('stale system with snapshot does not get successful sync', () => {
-    const items = trustSummary(dashboard({ system_state: 'stale', snapshot_captured_at: '2026-09-01T12:41:00Z' }))
-    expect(items.find((item) => item.key === 'sync')?.done).toBe(false)
-  })
-
-  it('ready system without snapshot does not get successful sync', () => {
-    const items = trustSummary(dashboard({ system_state: 'ready', snapshot_captured_at: null }))
-    expect(items.find((item) => item.key === 'sync')?.done).toBe(false)
-  })
-
-  it('ready system with snapshot gets successful sync', () => {
-    const items = trustSummary(dashboard({ system_state: 'ready', snapshot_captured_at: '2026-09-01T12:41:00Z' }))
-    expect(items.find((item) => item.key === 'sync')?.done).toBe(true)
-  })
-
-  it('wallet and agent follow the masked identities, never invented', () => {
-    const items = trustSummary(dashboard({ account_masked: null, signer_masked: null }))
-    expect(items.find((item) => item.key === 'wallet')?.done).toBe(false)
-    expect(items.find((item) => item.key === 'agent')?.done).toBe(false)
   })
 })

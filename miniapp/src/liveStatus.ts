@@ -1,10 +1,10 @@
 import type { LiveSnapshot } from './live'
+import { formatAge } from './statusTones'
 
 function ageLabel(lastUpdatedAt: number, now: number): string {
   if (!lastUpdatedAt) return 'последняя сверка неизвестна'
   const seconds = Math.max(0, Math.floor((now - lastUpdatedAt) / 1000))
-  if (seconds < 60) return `${seconds} сек назад`
-  return `${Math.floor(seconds / 60)} мин назад`
+  return formatAge(seconds, { showJustNow: false, capMinutes: false })
 }
 
 export function liveStatusLabel(snapshot: LiveSnapshot, now: number): string {

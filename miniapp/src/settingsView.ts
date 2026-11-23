@@ -2,34 +2,18 @@
  *
  * Maps authoritative backend states into the row values shown on the
  * Settings root.  Nothing here invents facts: stale/degraded states are
- * never presented as "Всё работает", and the Builder row stays neutral
- * until a persisted attestation exists (P2.6). */
+ * never presented as "Всё работает". */
 
-import type { CopyState, SystemState } from './types'
+import type { LabeledTone, StatusTone } from './statusTones'
+import type { SystemState } from './types'
 
-export type SettingsTone = 'success' | 'warning' | 'danger' | 'muted'
+export type SettingsTone = StatusTone
+export type SettingValue = LabeledTone
 
-export interface SettingValue {
-  label: string
-  tone: SettingsTone
-}
-
-/** Top summary panel: copying state of the connected follower account. */
-export function copySummary(state: CopyState): SettingValue {
-  switch (state) {
-    case 'active':
-      return { label: 'Включено', tone: 'success' }
-    case 'paused':
-      return { label: 'На паузе', tone: 'warning' }
-    case 'degraded':
-      return { label: 'Требует проверки', tone: 'warning' }
-    case 'blocked':
-      return { label: 'Остановлено', tone: 'danger' }
-    case 'empty':
-      return { label: 'Не подключено', tone: 'muted' }
-    default:
-      return { label: 'Неизвестно', tone: 'muted' }
-  }
+const NON_READY_SYSTEM_STATUS: Partial<Record<SystemState, SettingValue>> = {
+  stale: { label: 'Данные устарели', tone: 'warning' },
+  degraded: { label: 'Требует проверки', tone: 'warning' },
+  blocked: { label: 'Требует действия', tone: 'danger' },
 }
 
 /** «Статус Aster» row value: «Всё работает» requires a ready system AND a
@@ -39,20 +23,12 @@ export function systemStatusValue(
   state: SystemState,
   snapshotCapturedAt?: string | null,
 ): SettingValue {
-  switch (state) {
-    case 'ready':
-      return snapshotCapturedAt
-        ? { label: 'Всё работает', tone: 'success' }
-        : { label: 'Ожидание данных', tone: 'muted' }
-    case 'stale':
-      return { label: 'Данные устарели', tone: 'warning' }
-    case 'degraded':
-      return { label: 'Требует проверки', tone: 'warning' }
-    case 'blocked':
-      return { label: 'Требует действия', tone: 'danger' }
-    default:
-      return { label: 'Неизвестно', tone: 'muted' }
+  if (state === 'ready') {
+    return snapshotCapturedAt
+      ? { label: 'Всё работает', tone: 'success' }
+      : { label: 'Ожидание данных', tone: 'muted' }
   }
+  return NON_READY_SYSTEM_STATUS[state] ?? { label: 'Неизвестно', tone: 'muted' }
 }
 
 /** «Уведомления» row value from the authoritative dashboard flag. */

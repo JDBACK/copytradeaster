@@ -1,23 +1,27 @@
 /** Settings root (эталон 06-settings, Stage 3 part 2 P2.3–P2.4).
  *
  * A capability list with sections, not a card grid.  Rows that navigate
- * (Risk, Notifications, Status, Security, Help) get a chevron; Account+Builder
- * and the static Environment stay read-only.
- * Values come from the authoritative DashboardDTO — nothing is hardcoded
- * and stale/degraded never reads «Всё работает». */
+ * (Risk, Notifications, Status, Account+Builder, Security, Help) get a chevron;
+ * the static Environment row stays read-only. */
 
-import { useCallback, useEffect, useMemo } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, type ReactNode } from 'react'
 import type { AuthContext } from '../api'
 import { formatPercent } from '../format'
 import type { NestedScreen } from '../navigation'
-import {
-  notificationsValue,
-  systemStatusValue,
-  type SettingsTone,
-} from '../settingsView'
+import { notificationsValue, systemStatusValue, type SettingsTone } from '../settingsView'
 import { hapticImpact } from '../telegram'
 import type { DashboardDTO } from '../types'
 import { AccountBrand, ErrorBox } from '../components/ui'
+import {
+  BellIcon,
+  Chevron,
+  GlobeIcon,
+  HelpIcon,
+  PulseIcon,
+  RiskIcon,
+  ShieldIcon,
+  UserIcon,
+} from '../components/icons'
 import { describeError } from '../errors'
 import { HOME_REVALIDATE_MS, MiniAppResources } from '../resources'
 import { createSettingsPrefetch, type SettingsPrefetchKey } from '../settingsPrefetch'
@@ -27,6 +31,21 @@ type LoadState =
   | { kind: 'loading' }
   | { kind: 'ready'; dashboard: DashboardDTO }
   | { kind: 'error'; code: string }
+
+const SETTINGS_RESOURCE_KEY: Partial<Record<NestedScreen['kind'], SettingsPrefetchKey>> = {
+  risk: 'risk',
+  notifications: 'notifications',
+  'system-status': 'status',
+  'account-builder': 'accountBuilder',
+}
+
+interface SettingsRowSpec {
+  icon: ReactNode
+  label: string
+  value: string
+  valueTone?: SettingsTone
+  target?: NestedScreen
+}
 
 export function SettingsScreen({
   auth,
@@ -75,8 +94,6 @@ export function SettingsScreen({
   }, [dashboard, onNotConnected])
 
   useEffect(() => {
-    // Hidden warm Settings may consume Dashboard, but nested speculative reads
-    // begin only after the user actually enters the visible Settings root.
     if (active && dashboard) prefetch.start()
     else prefetch.stop()
     return () => prefetch.stop()
@@ -84,7 +101,7 @@ export function SettingsScreen({
 
   const openNested = useCallback(
     (screen: NestedScreen) => {
-      const key = settingsResourceKey(screen)
+      const key = SETTINGS_RESOURCE_KEY[screen.kind]
       if (key) prefetch.prioritize(key)
       onOpen(screen)
     },
@@ -128,21 +145,6 @@ export function SettingsScreen({
   )
 }
 
-function settingsResourceKey(screen: NestedScreen): SettingsPrefetchKey | null {
-  switch (screen.kind) {
-    case 'risk':
-      return 'risk'
-    case 'notifications':
-      return 'notifications'
-    case 'system-status':
-      return 'status'
-    case 'account-builder':
-      return 'accountBuilder'
-    default:
-      return null
-  }
-}
-
 /** Presentational settings list over an authoritative dashboard snapshot. */
 export function SettingsView({
   dashboard,
@@ -172,76 +174,95 @@ export function SettingsView({
     [onOpen],
   )
 
+  const sections: { label: string; rows: SettingsRowSpec[] }[] = [
+    {
+      label: 'Настройки копирования',
+      rows: [
+        {
+          icon: <RiskIcon />,
+          label: 'Риск на сделку',
+          value: `${formatPercent(dashboard.risk_percent)} · по стопу`,
+          target: { kind: 'risk' },
+        },
+        {
+          icon: <BellIcon />,
+          label: 'Уведомления в Telegram',
+          value: notif.label,
+          valueTone: notif.tone,
+          target: { kind: 'notifications' },
+        },
+        {
+          icon: <PulseIcon />,
+          label: 'Статус подключения',
+          value: status.label,
+          valueTone: status.tone,
+          target: { kind: 'system-status' },
+        },
+      ],
+    },
+    {
+      label: 'Подключение и безопасность',
+      rows: [
+        {
+          icon: <UserIcon />,
+          label: 'Подключение Aster',
+          value: account ?? 'Подключено',
+          valueTone: 'muted',
+          target: { kind: 'account-builder' },
+        },
+        {
+          icon: <ShieldIcon />,
+          label: 'Безопасность',
+          value: 'Как защищён аккаунт',
+          target: { kind: 'security' },
+        },
+      ],
+    },
+    {
+      label: 'Поддержка',
+      rows: [
+        {
+          icon: <HelpIcon />,
+          label: 'Помощь',
+          value: 'Как работает копирование',
+          target: { kind: 'help' },
+        },
+        {
+          icon: <GlobeIcon />,
+          label: 'Среда',
+          value: environment ? `Aster ${environment}` : 'Не определена',
+          valueTone: 'muted',
+        },
+      ],
+    },
+  ]
+
   return (
     <div className="screen">
       <AccountBrand accountMasked={account} environment={environment} />
-
       <h1 className="h1" style={{ marginTop: 4 }}>
         Настройки
       </h1>
-
-      <SettingsSection label="Настройки копирования" />
-      <div className="settings-list">
-        <SettingsRow
-          icon={<RiskIcon />}
-          label="Риск на сделку"
-          value={`${formatPercent(dashboard.risk_percent)} · по стопу`}
-          onClick={() => open({ kind: 'risk' })}
-        />
-        <SettingsRow
-          icon={<BellIcon />}
-          label="Уведомления в Telegram"
-          value={notif.label}
-          valueTone={notif.tone}
-          onClick={() => open({ kind: 'notifications' })}
-        />
-        <SettingsRow
-          icon={<PulseIcon />}
-          label="Статус подключения"
-          value={status.label}
-          valueTone={status.tone}
-          onClick={() => open({ kind: 'system-status' })}
-        />
-      </div>
-
-      <SettingsSection label="Подключение и безопасность" />
-      <div className="settings-list">
-        <SettingsRow
-          icon={<UserIcon />}
-          label="Подключение Aster"
-          value={account ?? 'Подключено'}
-          valueTone="muted"
-          onClick={() => open({ kind: 'account-builder' })}
-        />
-        <SettingsRow
-          icon={<ShieldIcon />}
-          label="Безопасность"
-          value="Как защищён аккаунт"
-          onClick={() => open({ kind: 'security' })}
-        />
-      </div>
-
-      <SettingsSection label="Поддержка" />
-      <div className="settings-list">
-        <SettingsRow
-          icon={<HelpIcon />}
-          label="Помощь"
-          value="Как работает копирование"
-          onClick={() => open({ kind: 'help' })}
-        />
-        <SettingsRow icon={<GlobeIcon />} label="Среда" value={environment ? `Aster ${environment}` : 'Не определена'} valueTone="muted" />
-      </div>
-
-
-    </div>
-  )
-}
-
-function SettingsSection({ label }: { label: string }) {
-  return (
-    <div className="settings-section-label">
-      <span>{label}</span>
-      <span className="settings-section-rule" aria-hidden />
+      {sections.map((section) => (
+        <Fragment key={section.label}>
+          <div className="settings-section-label">
+            <span>{section.label}</span>
+            <span className="settings-section-rule" aria-hidden />
+          </div>
+          <div className="settings-list">
+            {section.rows.map((row) => (
+              <SettingsRow
+                key={row.label}
+                icon={row.icon}
+                label={row.label}
+                value={row.value}
+                valueTone={row.valueTone}
+                onClick={row.target ? () => open(row.target!) : undefined}
+              />
+            ))}
+          </div>
+        </Fragment>
+      ))}
     </div>
   )
 }
@@ -253,7 +274,7 @@ function SettingsRow({
   valueTone,
   onClick,
 }: {
-  icon: React.ReactNode
+  icon: ReactNode
   label: string
   value: string
   valueTone?: SettingsTone
@@ -271,105 +292,10 @@ function SettingsRow({
       {onClick && <Chevron />}
     </>
   )
-  if (!onClick) {
-    return <div className="settings-row">{body}</div>
-  }
+  if (!onClick) return <div className="settings-row">{body}</div>
   return (
     <button type="button" className="settings-row" onClick={onClick}>
       {body}
     </button>
-  )
-}
-
-function Chevron() {
-  return (
-    <svg
-      className="settings-chevron"
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden
-    >
-      <path
-        d="m9.5 6.5 5.5 5.5-5.5 5.5"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-const ICON_STROKE = {
-  stroke: 'var(--champagne)',
-  strokeWidth: 1.6,
-  strokeLinecap: 'round' as const,
-  strokeLinejoin: 'round' as const,
-  fill: 'none',
-}
-
-function RiskIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <path d="M12 3.5 19 6v5.2c0 4.6-2.9 7.6-7 9.3-4.1-1.7-7-4.7-7-9.3V6l7-2.5Z" {...ICON_STROKE} />
-      <path d="M12 8.2v5.2M9.6 10.8h4.8" {...ICON_STROKE} />
-    </svg>
-  )
-}
-
-function BellIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <path d="M6.2 10a5.8 5.8 0 0 1 11.6 0c0 3.1.7 4.9 1.7 6H4.5c1-1.1 1.7-2.9 1.7-6Z" {...ICON_STROKE} />
-      <path d="M10 19.5a2.2 2.2 0 0 0 4 0" {...ICON_STROKE} />
-    </svg>
-  )
-}
-
-function PulseIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <circle cx="12" cy="12" r="8.6" {...ICON_STROKE} />
-      <path d="M7.4 12h2.2l1.5-3.2 1.8 6 1.5-2.8h2.2" {...ICON_STROKE} />
-    </svg>
-  )
-}
-
-function UserIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <circle cx="12" cy="8.4" r="3.4" {...ICON_STROKE} />
-      <path d="M5 19c1.4-3.2 4-4.8 7-4.8s5.6 1.6 7 4.8" {...ICON_STROKE} />
-    </svg>
-  )
-}
-
-function ShieldIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <path d="M12 3.5 19 6v5.2c0 4.6-2.9 7.6-7 9.3-4.1-1.7-7-4.7-7-9.3V6l7-2.5Z" {...ICON_STROKE} />
-      <path d="m9.2 12 2 2 3.6-4" {...ICON_STROKE} />
-    </svg>
-  )
-}
-
-function HelpIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <circle cx="12" cy="12" r="8.6" {...ICON_STROKE} />
-      <path d="M9.8 9.4A2.3 2.3 0 0 1 12 7.8c1.3 0 2.3.9 2.3 2 0 1.5-2.3 1.7-2.3 3.3" {...ICON_STROKE} />
-      <path d="M12 16.4h.01" {...ICON_STROKE} />
-    </svg>
-  )
-}
-
-function GlobeIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden>
-      <circle cx="12" cy="12" r="8.6" {...ICON_STROKE} />
-      <path d="M3.5 12h17M12 3.5c2.3 2.3 3.4 5.2 3.4 8.5s-1.1 6.2-3.4 8.5c-2.3-2.3-3.4-5.2-3.4-8.5S9.7 5.8 12 3.5Z" {...ICON_STROKE} />
-    </svg>
   )
 }

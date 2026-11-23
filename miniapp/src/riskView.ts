@@ -9,9 +9,6 @@
 
 import type { RiskDTO } from './types'
 
-/** Demo balance for the explicitly labelled demo calculation (USDT). */
-export const RISK_DEMO_BALANCE_USDT = 1240
-
 /** Safety cap so a corrupt policy can never build a giant strip. */
 const MAX_STRIP_STEPS = 200
 
@@ -111,13 +108,4 @@ export function isRiskDirty(confirmed: string, selected: string): boolean {
   const b = fractionToScaled(selected)
   if (a === null || b === null) return confirmed !== selected
   return a !== b
-}
-
-/** Demo loss for the labelled demo block: balance × fraction (display only,
- *  never presented as a forecast of a real trade). */
-export function demoLossUsdt(balanceUsdt: number, fraction: string): string {
-  const scaled = fractionToScaled(fraction)
-  if (scaled === null) return '—'
-  const loss = (balanceUsdt * scaled) / 100000
-  return `${loss.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`
 }

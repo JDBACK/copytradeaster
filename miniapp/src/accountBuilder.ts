@@ -1,12 +1,13 @@
 /** Shared Account + Builder attestation view-model (P2.6, эталон 07-account-builder).
  *
  * One authoritative Builder verdict for the Account screen, Home and System
- * Status: ``done === true`` only for a backend ``verified`` state, read from
- * the server-derived ``builder_verified`` flag.  Snapshot presence,
- * ``builder_name`` or ``max_fee_rate`` never imply verification — the
- * frontend performs no Builder policy of its own. */
+ * Status: `done === true` only for a backend `verified` state, read from
+ * the server-derived `builder_verified` flag. */
 
+import type { LabeledTone, StatusTone } from './statusTones'
 import type { AccountBuilderDTO, AccountBuilderReason, AccountBuilderState } from './types'
+
+export type AccountBuilderTone = StatusTone
 
 /** The single shared Builder verdict: true only for authoritative verified. */
 export function isBuilderVerified(dto: { builder_verified?: boolean }): boolean {
@@ -18,55 +19,36 @@ export function isAccountBuilderVerified(dto: AccountBuilderDTO): boolean {
   return dto.state === 'verified'
 }
 
-export type AccountBuilderTone = 'success' | 'warning' | 'danger' | 'muted'
+const STATE_COPY_MAP: Record<AccountBuilderState, LabeledTone> = {
+  verified: { label: 'Builder подтверждён', tone: 'success' },
+  expiring: { label: 'Требуется переавторизация', tone: 'warning' },
+  stale: { label: 'Данные устарели', tone: 'warning' },
+  blocked: { label: 'Требуется переавторизация', tone: 'danger' },
+  unavailable: { label: 'Проверка недоступна', tone: 'muted' },
+  not_applicable: { label: 'Прямое подключение', tone: 'muted' },
+}
 
-export function stateCopy(state: AccountBuilderState): { label: string; tone: AccountBuilderTone } {
-  switch (state) {
-    case 'verified':
-      return { label: 'Builder подтверждён', tone: 'success' }
-    case 'expiring':
-      return { label: 'Требуется переавторизация', tone: 'warning' }
-    case 'stale':
-      return { label: 'Данные устарели', tone: 'warning' }
-    case 'blocked':
-      return { label: 'Требуется переавторизация', tone: 'danger' }
-    case 'unavailable':
-      return { label: 'Проверка недоступна', tone: 'muted' }
-    case 'not_applicable':
-      return { label: 'Прямое подключение', tone: 'muted' }
-    default:
-      return { label: 'Неизвестно', tone: 'muted' }
-  }
+const REASON_COPY_MAP: Record<AccountBuilderReason, string> = {
+  none: 'Agent и Builder подтверждены подписями Aster.',
+  direct_account: 'Аккаунт подключён напрямую, без Builder. Это нормальное состояние.',
+  account_disconnected: 'Локальные данные отключены. Подключите аккаунт заново.',
+  agent_invalid: 'Agent отклонён проверкой Aster. Требуется переавторизация.',
+  agent_expiring: 'Срок Agent подходит к концу. Обновите авторизацию заранее.',
+  builder_not_confirmed: 'Aster не подтвердил Builder для этого аккаунта.',
+  builder_mismatch: 'На Aster зарегистрирован другой Builder. Локальное подтверждение сброшено.',
+  fee_mismatch: 'Комиссия на Aster отличается от ожидаемой. Локальное подтверждение сброшено.',
+  transient_unavailable: 'Aster временно недоступен. Показаны последние подтверждённые данные.',
+  snapshot_missing: 'Подтверждённых данных пока нет. Запустите перепроверку.',
+  identity_changed: 'Аккаунт изменился во время проверки. Повторите действие.',
+}
+
+export function stateCopy(state: AccountBuilderState): LabeledTone {
+  return STATE_COPY_MAP[state] ?? { label: 'Неизвестно', tone: 'muted' }
 }
 
 /** Backend-controlled reason rendered as a safe one-line explanation. */
 export function reasonCopy(reason: AccountBuilderReason): string {
-  switch (reason) {
-    case 'none':
-      return 'Agent и Builder подтверждены подписями Aster.'
-    case 'direct_account':
-      return 'Аккаунт подключён напрямую, без Builder. Это нормальное состояние.'
-    case 'account_disconnected':
-      return 'Локальные данные отключены. Подключите аккаунт заново.'
-    case 'agent_invalid':
-      return 'Agent отклонён проверкой Aster. Требуется переавторизация.'
-    case 'agent_expiring':
-      return 'Срок Agent подходит к концу. Обновите авторизацию заранее.'
-    case 'builder_not_confirmed':
-      return 'Aster не подтвердил Builder для этого аккаунта.'
-    case 'builder_mismatch':
-      return 'На Aster зарегистрирован другой Builder. Локальное подтверждение сброшено.'
-    case 'fee_mismatch':
-      return 'Комиссия на Aster отличается от ожидаемой. Локальное подтверждение сброшено.'
-    case 'transient_unavailable':
-      return 'Aster временно недоступен. Показаны последние подтверждённые данные.'
-    case 'snapshot_missing':
-      return 'Подтверждённых данных пока нет. Запустите перепроверку.'
-    case 'identity_changed':
-      return 'Аккаунт изменился во время проверки. Повторите действие.'
-    default:
-      return 'Состояние неизвестно. Запустите перепроверку.'
-  }
+  return REASON_COPY_MAP[reason] ?? 'Состояние неизвестно. Запустите перепроверку.'
 }
 
 /** Local disconnect confirmation copy: explicit that Aster-side
