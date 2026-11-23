@@ -3,7 +3,7 @@ from decimal import Decimal as D
 import pytest
 
 from copytradeaster.aster.shadow import ShadowExchange
-from copytradeaster.aster.trading_api import PlaceOrderRequest
+from copytradeaster.aster.trading_api import AsterError, PlaceOrderRequest
 from copytradeaster.domain.models import PosSide, Side
 
 
@@ -178,3 +178,35 @@ async def test_shadow_deterministic_mode_does_not_auto_trigger():
     assert [o.client_order_id for o in await exchange.open_orders("shadow-deterministic")] == [
         "det-stop"
     ]
+
+
+async def test_shadow_set_margin_type_and_flat_verification(shadow):
+    await shadow.set_margin_type("shadow-001", "BTCUSDT", "ISOLATED")
+    flat_rows = await shadow.position_risk("shadow-001", "BTCUSDT")
+    assert len(flat_rows) == 2
+    assert {r.position_side for r in flat_rows} == {PosSide.LONG, PosSide.SHORT}
+    assert all(r.position_amt == D(0) and r.margin_type == "isolated" for r in flat_rows)
+
+    await shadow.place_order(
+        "shadow-001",
+        PlaceOrderRequest(
+            symbol="BTCUSDT",
+            side=Side.BUY,
+            type="MARKET",
+            quantity=D("0.002"),
+            position_side=PosSide.LONG,
+            new_client_order_id="iso-open",
+        ),
+    )
+    open_rows = await shadow.position_risk("shadow-001", "BTCUSDT")
+    assert len(open_rows) == 1
+    assert open_rows[0].margin_type == "isolated"
+    assert open_rows[0].isolated_margin > 0
+
+    with pytest.raises(AsterError) as exc_info:
+        await shadow.set_margin_type("shadow-001", "BTCUSDT", "CROSSED")
+    assert exc_info.value.code == -4048
+
+    with pytest.raises(AsterError) as bad_exc:
+        await shadow.set_margin_type("shadow-001", "BTCUSDT", "PORTFOLIO")
+    assert bad_exc.value.code == -1102

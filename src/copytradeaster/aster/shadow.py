@@ -20,7 +20,7 @@ from decimal import Decimal
 
 from copytradeaster.aster.models import BalanceDTO, ExchangeInfo, OrderDTO, PositionDTO
 from copytradeaster.aster.trading_api import AsterError, PlaceOrderRequest
-from copytradeaster.domain.models import PosSide, Side
+from copytradeaster.domain.models import PosSide, Side, normalize_margin_type
 
 CONDITIONAL_TYPES = {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
 
@@ -99,10 +99,14 @@ class ShadowExchange:
         self.auto_trigger_conditionals = auto_trigger_conditionals
         self.balances: dict[str, Decimal] = {}
         self._positions: dict[tuple[str, str, PosSide], _ShadowPosition] = {}
+        self._positions_by_account: dict[str, dict[tuple[str, PosSide], _ShadowPosition]] = {}
         self._orders: dict[tuple[str, str], _ShadowOrder] = {}
+        self._open_orders_by_account: dict[str, dict[str, _ShadowOrder]] = {}
         self._order_seq = 0
         self._update_seq = 0
         self._leverage: dict[tuple[str, str], int] = {}
+        self._margin_types: dict[tuple[str, str], str] = {}
+        self._margin_types_by_account: dict[str, dict[str, str]] = {}
         self.metrics: Counter[str] = Counter()
         self.signed_requests = 0
         self.partial_market_fill_ratio: Decimal | None = None
@@ -174,11 +178,21 @@ class ShadowExchange:
         self._ensure_account(account_id)
         self.metrics["position_risk"] += 1
         out: list[PositionDTO] = []
-        for position in self._positions.values():
-            if position.account_id != account_id or position.qty == 0:
+        present_symbols: set[str] = set()
+        acct_margins = self._margin_types_by_account.get(account_id, {})
+        for position in self._positions_by_account.get(account_id, {}).values():
+            if position.qty == 0:
                 continue
             if symbol is not None and position.symbol != symbol:
                 continue
+            present_symbols.add(position.symbol)
+            mode = acct_margins.get(position.symbol, "CROSSED")
+            wire_mode = "isolated" if mode == "ISOLATED" else "cross"
+            isolated_margin = (
+                abs(position.qty) * position.entry_price / Decimal(max(1, position.leverage))
+                if mode == "ISOLATED"
+                else Decimal(0)
+            )
             out.append(
                 PositionDTO(
                     symbol=position.symbol,
@@ -187,11 +201,37 @@ class ShadowExchange:
                     markPrice=self.market_price,
                     leverage=position.leverage,
                     liquidationPrice=Decimal(0),
-                    marginType="cross",
+                    marginType=wire_mode,
+                    isolatedMargin=isolated_margin,
                     positionSide=position.position_side,
                     unRealizedProfit=Decimal(0),
                 )
             )
+        # Emit flat positionRisk rows for symbols whose margin mode was explicitly configured
+        # (matching real Aster V3 flat rows needed by SET_MARGIN_TYPE verification).
+        flat_sides = (PosSide.LONG, PosSide.SHORT) if self.hedge else (PosSide.BOTH,)
+        for sym, mode in acct_margins.items():
+            if sym in present_symbols:
+                continue
+            if symbol is not None and sym != symbol:
+                continue
+            wire_mode = "isolated" if mode == "ISOLATED" else "cross"
+            lev = self._leverage.get((account_id, sym), 20)
+            for ps in flat_sides:
+                out.append(
+                    PositionDTO(
+                        symbol=sym,
+                        positionAmt=Decimal(0),
+                        entryPrice=Decimal(0),
+                        markPrice=self.market_price,
+                        leverage=lev,
+                        liquidationPrice=Decimal(0),
+                        marginType=wire_mode,
+                        isolatedMargin=Decimal(0),
+                        positionSide=ps,
+                        unRealizedProfit=Decimal(0),
+                    )
+                )
         return sorted(out, key=lambda p: (p.symbol, p.position_side.value))
 
     async def open_orders(self, account_id: str, symbol: str | None = None) -> list[OrderDTO]:
@@ -199,10 +239,8 @@ class ShadowExchange:
         self.metrics["open_orders"] += 1
         orders = [
             order
-            for order in self._orders.values()
-            if order.account_id == account_id
-            and order.status == "NEW"
-            and (symbol is None or order.symbol == symbol)
+            for order in self._open_orders_by_account.get(account_id, {}).values()
+            if order.status == "NEW" and (symbol is None or order.symbol == symbol)
         ]
         return [o.dto() for o in sorted(orders, key=lambda o: o.update_time)]
 
@@ -325,6 +363,8 @@ class ShadowExchange:
                 order.orig_qty *= ratio
             self._fill_market(order, self.market_price)
         self._orders[(account_id, order.client_order_id)] = order
+        if order.status == "NEW":
+            self._open_orders_by_account.setdefault(account_id, {})[order.client_order_id] = order
         return order.dto()
 
     async def cancel_order(
@@ -344,15 +384,15 @@ class ShadowExchange:
             order = next(
                 (
                     candidate
-                    for candidate in self._orders.values()
-                    if candidate.account_id == account_id and candidate.order_id == order_id
+                    for candidate in self._open_orders_by_account.get(account_id, {}).values()
+                    if candidate.order_id == order_id
                 ),
                 None,
             )
         if order is None or order.symbol != symbol or order.status != "NEW":
             raise AsterError(-2011, "Unknown order sent.")
         self._update_seq += 1
-        order.status = "CANCELED"
+        self._mark_order_terminal(order, "CANCELED")
         order.update_time = self._update_seq
         return order.dto()
 
@@ -360,9 +400,23 @@ class ShadowExchange:
         self._ensure_account(account_id)
         self.metrics["set_leverage"] += 1
         self._leverage[(account_id, symbol)] = leverage
-        for position in self._positions.values():
-            if position.account_id == account_id and position.symbol == symbol:
+        for position in self._positions_by_account.get(account_id, {}).values():
+            if position.symbol == symbol:
                 position.leverage = leverage
+
+    async def set_margin_type(self, account_id: str, symbol: str, margin_type: str) -> None:
+        self._ensure_account(account_id)
+        normalized = normalize_margin_type(margin_type)
+        if normalized is None:
+            raise AsterError(-1102, f"Invalid marginType: {margin_type!r}")
+        if any(
+            p.symbol == symbol and p.qty != 0
+            for p in self._positions_by_account.get(account_id, {}).values()
+        ):
+            raise AsterError(-4048, "Margin type cannot be changed if there exists position.")
+        self.metrics["set_margin_type"] += 1
+        self._margin_types[(account_id, symbol)] = normalized
+        self._margin_types_by_account.setdefault(account_id, {})[symbol] = normalized
 
     async def get_position_mode(self, account_id: str) -> bool:
         self._ensure_account(account_id)
@@ -371,7 +425,7 @@ class ShadowExchange:
 
     async def set_position_mode(self, account_id: str, dual: bool) -> None:
         self._ensure_account(account_id)
-        if any(p.account_id == account_id and p.qty != 0 for p in self._positions.values()):
+        if any(p.qty != 0 for p in self._positions_by_account.get(account_id, {}).values()):
             raise AsterError(-4067, "Position mode cannot be changed while positions are open")
         self.metrics["set_position_mode"] += 1
         self.hedge = dual
@@ -385,15 +439,21 @@ class ShadowExchange:
                 "position_side": p.position_side.value,
                 "qty": str(p.qty),
             }
-            for p in self._positions.values()
-            if p.account_id == account_id and p.qty != 0
+            for p in self._positions_by_account.get(account_id, {}).values()
+            if p.qty != 0
         ]
         orders = [
             o.client_order_id
-            for o in self._orders.values()
-            if o.account_id == account_id and o.status == "NEW"
+            for o in self._open_orders_by_account.get(account_id, {}).values()
+            if o.status == "NEW"
         ]
         return {"positions": positions, "open_orders": sorted(orders)}
+
+    def _mark_order_terminal(self, order: _ShadowOrder, status: str) -> None:
+        order.status = status
+        acct_open = self._open_orders_by_account.get(order.account_id)
+        if acct_open is not None:
+            acct_open.pop(order.client_order_id, None)
 
     def _ensure_account(self, account_id: str) -> None:
         if account_id not in self.balances:
@@ -410,12 +470,15 @@ class ShadowExchange:
                 leverage=self._leverage.get((order.account_id, order.symbol), 20),
             )
             self._positions[key] = position
+            self._positions_by_account.setdefault(order.account_id, {})[
+                (order.symbol, order.position_side)
+            ] = position
         old_qty = position.qty
         fill_qty = abs(old_qty) if order.close_position else order.orig_qty
         signed_delta = fill_qty if order.side == Side.BUY else -fill_qty
         closes = old_qty != 0 and old_qty * signed_delta < 0
         if order.type in CONDITIONAL_TYPES and not closes:
-            order.status = "EXPIRED"
+            self._mark_order_terminal(order, "EXPIRED")
             return
         if (
             closes
@@ -423,7 +486,7 @@ class ShadowExchange:
             and (order.position_side != PosSide.BOTH or order.reduce_only or order.close_position)
         ):
             if order.position_side != PosSide.BOTH and not order.close_position:
-                order.status = "EXPIRED"
+                self._mark_order_terminal(order, "EXPIRED")
                 return
             signed_delta = -old_qty
             fill_qty = abs(old_qty)
@@ -437,30 +500,34 @@ class ShadowExchange:
                     abs(old_qty) * position.entry_price + abs(signed_delta) * price
                 ) / total
         position.qty = new_qty
-        order.status = "FILLED"
+        self._mark_order_terminal(order, "FILLED")
         order.executed_qty = fill_qty
         order.avg_price = price
         self._update_seq += 1
         order.update_time = self._update_seq
         if new_qty == 0:
-            for candidate in self._orders.values():
+            for candidate in list(self._open_orders_by_account.get(order.account_id, {}).values()):
                 if (
-                    candidate.account_id == order.account_id
-                    and candidate.symbol == order.symbol
+                    candidate.symbol == order.symbol
                     and candidate.position_side == order.position_side
                     and candidate.status == "NEW"
                     and candidate.type in CONDITIONAL_TYPES
                 ):
-                    candidate.status = "EXPIRED"
+                    self._mark_order_terminal(candidate, "EXPIRED")
                     candidate.update_time = self._update_seq
 
     def _trigger_conditionals(self) -> None:
-        for order in list(self._orders.values()):
+        open_orders = [
+            order
+            for acct_orders in self._open_orders_by_account.values()
+            for order in list(acct_orders.values())
+        ]
+        for order in open_orders:
             if order.status != "NEW" or order.type not in CONDITIONAL_TYPES:
                 continue
             position = self._positions.get((order.account_id, order.symbol, order.position_side))
             if position is None or position.qty == 0:
-                order.status = "EXPIRED"
+                self._mark_order_terminal(order, "EXPIRED")
                 continue
             is_long = position.qty > 0
             is_stop = order.type in {"STOP_MARKET", "STOP"}

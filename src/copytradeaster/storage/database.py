@@ -788,6 +788,24 @@ class Database:
         the statement lifetime is explicit and bounded.
         """
         async with self.write_lock:
+            if self.conn is None:
+                raise RuntimeError("Database.connect() must be called first")
+            raw_conn = getattr(self.conn, "_conn", None)
+            exec_fn = getattr(self.conn, "_execute", None)
+            if raw_conn is not None and callable(exec_fn):
+
+                def _run_write() -> tuple[int, int | None]:
+                    cur = raw_conn.execute(sql, params)
+                    try:
+                        rc = cur.rowcount
+                        lr = cur.lastrowid
+                    finally:
+                        cur.close()
+                    if raw_conn.in_transaction:
+                        raw_conn.commit()
+                    return rc, lr
+
+                return await exec_fn(_run_write)
             cur = await self.execute(sql, params)
             try:
                 rowcount = cur.rowcount
@@ -828,6 +846,20 @@ class Database:
                     raise
 
     async def fetchone(self, sql: str, params: tuple = ()) -> object | None:
+        if self.conn is None:
+            raise RuntimeError("Database.connect() must be called first")
+        raw_conn = getattr(self.conn, "_conn", None)
+        exec_fn = getattr(self.conn, "_execute", None)
+        if raw_conn is not None and callable(exec_fn):
+
+            def _run_one() -> object | None:
+                cur = raw_conn.execute(sql, params)
+                try:
+                    return cur.fetchone()
+                finally:
+                    cur.close()
+
+            return await exec_fn(_run_one)
         cur = await self.execute(sql, params)
         try:
             return await cur.fetchone()
@@ -835,6 +867,20 @@ class Database:
             await cur.close()
 
     async def fetchall(self, sql: str, params: tuple = ()) -> list:
+        if self.conn is None:
+            raise RuntimeError("Database.connect() must be called first")
+        raw_conn = getattr(self.conn, "_conn", None)
+        exec_fn = getattr(self.conn, "_execute", None)
+        if raw_conn is not None and callable(exec_fn):
+
+            def _run_all() -> list:
+                cur = raw_conn.execute(sql, params)
+                try:
+                    return list(cur.fetchall())
+                finally:
+                    cur.close()
+
+            return await exec_fn(_run_all)
         cur = await self.execute(sql, params)
         try:
             return list(await cur.fetchall())

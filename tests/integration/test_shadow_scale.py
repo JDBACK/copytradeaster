@@ -14,9 +14,10 @@ from pathlib import Path
 
 import pytest
 
+from copytradeaster.aster.models import PositionDTO
 from copytradeaster.aster.shadow import ShadowExchange
-from copytradeaster.domain.models import RiskPolicy
-from copytradeaster.master.projector import MasterProjector
+from copytradeaster.domain.models import PosSide, RiskPolicy
+from copytradeaster.master.projector import MasterDelta, MasterProjector
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
@@ -87,12 +88,43 @@ async def test_shadow_protection_resize_profiles(
             working_type="MARK_PRICE",
             basis=SyncBasisRepo(db),
         )
+
+        class _MasterSnapshotClient:
+            async def position_risk(
+                self, _account_id: str, symbol: str | None = None
+            ) -> list[PositionDTO]:
+                sym = symbol or "BTCUSDT"
+                return [
+                    PositionDTO(
+                        symbol=sym,
+                        positionAmt=D("1"),
+                        entryPrice=D("65000"),
+                        markPrice=D("65000"),
+                        leverage=20,
+                        liquidationPrice=D("61750"),
+                        marginType="cross",
+                        positionSide=PosSide.BOTH,
+                        unRealizedProfit=D("0"),
+                    )
+                ]
+
+        master_client = _MasterSnapshotClient()
+
+        async def on_delta(delta: MasterDelta) -> None:
+            await projector.refresh_mark_prices(
+                master_client,  # type: ignore[arg-type]
+                "main",
+                delta.changed_symbols,
+                target_state=delta.state,
+            )
+            await coordinator.on_master_delta(delta)
+
         projector = MasterProjector(
             MasterEventRepo(db),
             CopyTradeRepo(db),
             OrderLinkRepo(db),
             SettingsRepo(db),
-            coordinator.on_master_delta,
+            on_delta,
         )
         started = time.monotonic()
         for cycle in range(1, cycle_count + 1):
@@ -209,4 +241,7 @@ async def test_shadow_protection_resize_profiles(
         assert exchange.signed_requests == 0
         assert elapsed < 60, f"shadow load took {elapsed:.2f}s"
     finally:
+        if "coordinator" in locals():
+            await coordinator.close_postfill_admission()
+            await coordinator.drain_postfill_tasks(timeout_s=5.0)
         await db.close()
