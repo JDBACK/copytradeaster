@@ -257,12 +257,21 @@ async def test_reauthorize_prepare_requires_auth(client, fake_app):
     assert fake_app.prepare_calls == []
 
 
-async def test_reauthorize_prepare_ignores_client_fields(client, fake_app):
-    # The body is never read: account/user/signer/builder come from the
-    # Telegram identity, so there is no force flag to forge.
-    resp = await client.post(
+async def test_reauthorize_prepare_rejects_client_fields_and_accepts_empty_body(client, fake_app):
+    # SEC-16: forged client fields are rejected strictly with 400; empty {}
+    # uses only the server-derived Telegram identity.
+    bad = await client.post(
         "/miniapp/api/builder/reauthorize-prepare",
         json={"force": True, "builder": "0xevil", "max_fee_rate": "0.9999"},
+        headers=_auth(),
+    )
+    assert bad.status == 400
+    assert (await bad.json())["error"] == "invalid_input"
+    assert fake_app.prepare_calls == []
+
+    resp = await client.post(
+        "/miniapp/api/builder/reauthorize-prepare",
+        json={},
         headers=_auth(),
     )
     assert resp.status == 200
