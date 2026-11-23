@@ -60,21 +60,45 @@ elif [ -n "${1:-}" ]; then
   echo "Usage: scripts/dev-up.sh [--rotate] | stop" >&2
   exit 2
 fi
-[ -x .venv/bin/python ] || { echo "ERROR: .venv not found — run: python3.12 -m venv .venv && .venv/bin/pip install -e '.[dev]'" >&2; exit 1; }
-command -v cloudflared >/dev/null || { echo "ERROR: cloudflared is not installed (brew install cloudflared)" >&2; exit 1; }
+[ -x .venv/bin/python ] || { echo "ERROR: .venv not found — run: uv sync" >&2; exit 1; }
+
+detect_cloudflared() {
+  if [ -n "${CLOUDFLARED_BIN:-}" ] && [ -x "${CLOUDFLARED_BIN}" ]; then
+    printf '%s\n' "${CLOUDFLARED_BIN}"
+    return 0
+  fi
+  if command -v cloudflared >/dev/null 2>&1; then
+    command -v cloudflared
+    return 0
+  fi
+  local candidate
+  for candidate in "${HOME}/.t3/tools/cloudflared"/*/linux-x64/cloudflared; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+CLOUDFLARED_BIN="$(detect_cloudflared || true)"
+[ -n "$CLOUDFLARED_BIN" ] || {
+  echo "ERROR: cloudflared is not installed (set CLOUDFLARED_BIN, add to PATH, or install under ~/.t3/tools/cloudflared/*/linux-x64/cloudflared)" >&2
+  exit 1
+}
 
 edge_check() {
   # True when the public URL serves the Mini App bundle through the edge.
-  # Plain curl first; sandbox DNS cannot resolve external names, so fall back
-  # to DoH resolution plus --resolve (SNI intact, edge IP pinned).
+  # Plain curl first (with full TLS verification); sandbox DNS may not resolve
+  # external names, so fall back to DoH resolution plus --resolve (SNI + TLS intact).
   local url="$1" body host edge_ip
-  if body="$(curl -sk --max-time 10 "$url" 2>/dev/null)" && printf '%s' "$body" | grep -q 'id="root"'; then
+  if body="$(curl -sS --max-time 10 "$url" 2>/dev/null)" && printf '%s' "$body" | grep -q 'id="root"'; then
     return 0
   fi
   host="$(printf '%s' "$url" | sed -E 's|^https?://([^/:]+).*|\1|')"
-  edge_ip="$(curl -sk --max-time 10 "https://1.1.1.1/dns-query?name=${host}&type=A" -H 'accept: application/dns-json' 2>/dev/null | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -1 || true)"
+  edge_ip="$(curl -sS --max-time 10 "https://1.1.1.1/dns-query?name=${host}&type=A" -H 'accept: application/dns-json' 2>/dev/null | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -1 || true)"
   [ -n "$edge_ip" ] || return 1
-  body="$(curl -sk --max-time 10 --resolve "${host}:443:${edge_ip}" "$url" 2>/dev/null || true)"
+  body="$(curl -sS --max-time 10 --resolve "${host}:443:${edge_ip}" "$url" 2>/dev/null || true)"
   printf '%s' "$body" | grep -q 'id="root"'
 }
 current_public_url() {
@@ -88,9 +112,43 @@ host_of() {
 doh_a_record() {
   # Publication probe only: asks the public DoH resolver, never this machine's
   # resolver, so a not-yet-published name cannot poison the local cache.
-  curl -sk --max-time 10 "https://1.1.1.1/dns-query?name=$1&type=A" \
+  curl -sS --max-time 10 "https://1.1.1.1/dns-query?name=$1&type=A" \
     -H 'accept: application/dns-json' 2>/dev/null \
     | grep -oE '"data":"[0-9]{1,3}(\.[0-9]{1,3}){3}"' | head -1 | cut -d'"' -f4 || true
+}
+
+update_env_public_url() {
+  # Portable, atomic, 0600-preserving .env update (SEC-10; no macOS-only sed -i '').
+  local url="$1" tmp
+  [ -f .env ] || { echo "ERROR: .env not found in ${ROOT}" >&2; return 1; }
+  tmp="$(umask 077 && mktemp "${ROOT}/.env.tmp.XXXXXX")"
+  chmod 600 "$tmp"
+  if ! .venv/bin/python - "$url" ".env" "$tmp" <<'PY'; then
+import pathlib
+import sys
+
+url, src_path, dst_path = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+lines = src_path.read_text(encoding="utf-8").splitlines(keepends=True)
+replaced = False
+out: list[str] = []
+for line in lines:
+    if line.startswith("CT_MINIAPP_PUBLIC_URL="):
+        out.append(f"CT_MINIAPP_PUBLIC_URL={url}\n")
+        replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    out.append(f"CT_MINIAPP_PUBLIC_URL={url}\n")
+dst_path.write_text("".join(out), encoding="utf-8")
+PY
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" .env
+  chmod 600 .env
 }
 
 system_resolves() {
@@ -253,7 +311,7 @@ else
   .venv/bin/python scripts/detach_process.py \
     --pid-file "$TUNNEL_PID_FILE" \
     --log-file "$TUNNEL_LOG" \
-    -- cloudflared tunnel --url "http://127.0.0.1:${PORT}"
+    -- "$CLOUDFLARED_BIN" tunnel --url "http://127.0.0.1:${PORT}"
   TUNNEL_URL=""
   for _ in $(seq 1 30); do
     TUNNEL_URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | tail -1 || true)"
@@ -270,7 +328,7 @@ else
   wait_tunnel_dns "$(host_of "$TUNNEL_URL")" || exit 1
 
   echo "==> Writing CT_MINIAPP_PUBLIC_URL to .env"
-  sed -i '' "s|^CT_MINIAPP_PUBLIC_URL=.*|CT_MINIAPP_PUBLIC_URL=${TUNNEL_URL}|" .env
+  update_env_public_url "${TUNNEL_URL}" || { echo "ERROR: failed to update .env" >&2; exit 1; }
   grep -q "^CT_MINIAPP_PUBLIC_URL=${TUNNEL_URL}$" .env || { echo "ERROR: failed to update .env" >&2; exit 1; }
 fi
 

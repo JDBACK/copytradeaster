@@ -38,11 +38,13 @@ describe('pull-to-refresh model', () => {
     expect(tracker.release()).toEqual({ state: { phase: 'idle', distance: 0 }, refresh: false })
   })
 
-  it('ignores jitter and upward drags at the top', () => {
+  it('ignores jitter and disarms on upward drags so reversing mid-scroll never seizes pull', () => {
     const tracker = createPullTracker()
     tracker.start(10, 200, true)
     expect(tracker.move(10, 200 + PULL_SLOP_PX).owned).toBe(false)
     expect(tracker.move(10, 120).owned).toBe(false)
+    // Reversing downward without lifting after an upward drag stays disarmed.
+    expect(tracker.move(10, 320).owned).toBe(false)
   })
 
   it('lets a diagonal drag scroll instead of refreshing', () => {

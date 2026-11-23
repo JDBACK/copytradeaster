@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, type AuthContext } from '../api'
-import { Brand, ErrorBox, TrustRail } from '../components/ui'
+import { AccountBrand, ErrorBox, TrustRail } from '../components/ui'
 import { describeError } from '../errors'
 import { hapticNotify } from '../telegram'
 import type { BuilderOnboardedDTO } from '../types'
@@ -9,29 +9,49 @@ type RecoveryState = { kind: 'loading' } | { kind: 'error'; code: string }
 
 export function BuilderAttemptRecovery({
   auth,
+  environment,
   onConnected,
+  onInvalidSession,
 }: {
   auth: AuthContext
+  environment?: string | null
   onConnected: (result: BuilderOnboardedDTO) => void
+  onInvalidSession?: () => void
 }) {
   const [state, setState] = useState<RecoveryState>({ kind: 'loading' })
+  const retryControllerRef = useRef<AbortController | null>(null)
+  const onConnectedRef = useRef(onConnected)
+  const onInvalidSessionRef = useRef(onInvalidSession)
+
+  useEffect(() => {
+    onConnectedRef.current = onConnected
+  }, [onConnected])
+
+  useEffect(() => {
+    onInvalidSessionRef.current = onInvalidSession
+  }, [onInvalidSession])
 
   const recover = useCallback(
     async (signal?: AbortSignal) => {
       setState({ kind: 'loading' })
       try {
         const result = await api.builderResumeAttempt(auth, { timeoutMs: 45_000, signal })
+        if (signal?.aborted) return
         hapticNotify('success')
-        onConnected(result)
+        onConnectedRef.current(result)
       } catch (err) {
-        if (err instanceof ApiError && err.code === 'aborted') return
+        if (signal?.aborted || (err instanceof ApiError && err.code === 'aborted')) return
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'invalid_session')) {
+          onInvalidSessionRef.current?.()
+          return
+        }
         const code = err instanceof ApiError ? err.code : 'network_error'
         hapticNotify('error')
         void api.clientLog(auth, { level: 'error', event: 'attempt_recovery_failed', code })
         setState({ kind: 'error', code })
       }
     },
-    [auth, onConnected],
+    [auth],
   )
 
   useEffect(() => {
@@ -39,14 +59,25 @@ export function BuilderAttemptRecovery({
     // Synchronize the screen with the durable server-side attempt.
     // oxlint-disable-next-line react/set-state-in-effect
     void recover(controller.signal)
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      retryControllerRef.current?.abort()
+      retryControllerRef.current = null
+    }
+  }, [recover])
+
+  const handleManualRetry = useCallback(() => {
+    retryControllerRef.current?.abort()
+    const controller = new AbortController()
+    retryControllerRef.current = controller
+    void recover(controller.signal)
   }, [recover])
 
   const errorCopy = state.kind === 'error' ? describeError(state.code) : null
 
   return (
     <div className="screen">
-      <Brand right={<span className="badge-testnet">Aster testnet</span>} />
+      <AccountBrand environment={environment} />
       <TrustRail active={2} doneCount={2} />
 
       <section className="panel state-card" aria-live="polite" aria-busy={state.kind === 'loading'}>
@@ -78,7 +109,7 @@ export function BuilderAttemptRecovery({
       {errorCopy && (
         <>
           <ErrorBox title={errorCopy.title} hint={errorCopy.hint} code={state.kind === 'error' ? state.code : undefined} />
-          <button type="button" className="btn btn-primary" onClick={() => void recover()}>
+          <button type="button" className="btn btn-primary" onClick={handleManualRetry}>
             Повторить проверку
           </button>
         </>

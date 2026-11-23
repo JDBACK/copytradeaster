@@ -55,8 +55,18 @@ def leg_side(pos_side: PosSide) -> PosSide:
     return pos_side
 
 
+def _require_testnet(cfg: Settings) -> Settings:
+    """Fail-closed guard: manual smoke helper must never run on mainnet (SEC-03)."""
+    if not cfg.is_testnet or cfg.allow_mainnet:
+        raise SystemExit(
+            "REFUSED: manual_master_order.py is testnet-only "
+            f"(rest_base_url={cfg.rest_base_url!r}, allow_mainnet={cfg.allow_mainnet!r})."
+        )
+    return cfg
+
+
 async def make_client() -> tuple[AsterClient, Database]:
-    cfg = Settings()
+    cfg = _require_testnet(Settings())
     db = Database(cfg.db_path)
     await db.connect()
     await db.migrate()

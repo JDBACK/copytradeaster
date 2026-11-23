@@ -1,6 +1,6 @@
-/** Shared presentational pieces (part-1 scope). */
+/** Shared presentational pieces (part-1 scope + dynamic environment badge). */
 
-import { useEffect, useRef, type ReactNode } from 'react'
+import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { TRUST_RAIL_STEPS, TRUST_STEP } from '../trustSteps'
 
 export function Brand({ right }: { right?: ReactNode }) {
@@ -13,6 +13,69 @@ export function Brand({ right }: { right?: ReactNode }) {
       {right}
     </header>
   )
+}
+
+/** Network badge driven strictly by session.environment — never hardcodes testnet. */
+export function NetworkBadge({
+  environment,
+  compact = false,
+}: {
+  environment?: string | null
+  compact?: boolean
+}) {
+  const normalized = environment?.trim().toLowerCase()
+  if (!normalized) return null
+  if (normalized === 'mainnet') {
+    return (
+      <span className="badge-mainnet">
+        {compact ? 'Mainnet' : 'Aster mainnet'}
+      </span>
+    )
+  }
+  return (
+    <span className="badge-testnet">
+      {compact ? normalized : `Aster ${normalized}`}
+    </span>
+  )
+}
+
+/** Shared screen header showing the masked wallet chip and/or network badge.
+ * On mainnet, keeps a high-contrast Mainnet indicator visible alongside the
+ * wallet chip so real-money sessions are always unmistakable. */
+export function AccountBrand({
+  accountMasked,
+  environment,
+  onAccountClick,
+}: {
+  accountMasked?: string | null
+  environment?: string | null
+  onAccountClick?: () => void
+}) {
+  const isMainnet = environment?.trim().toLowerCase() === 'mainnet'
+  const chip = accountMasked ? (
+    onAccountClick ? (
+      <button type="button" className="wallet-chip num" onClick={onAccountClick}>
+        {accountMasked}
+      </button>
+    ) : (
+      <span className="wallet-chip num">{accountMasked}</span>
+    )
+  ) : null
+
+  const right = chip ? (
+    isMainnet ? (
+      <div className="brand-right-group">
+        <NetworkBadge environment={environment} compact />
+        {chip}
+      </div>
+    ) : (
+      chip
+    )
+  ) : (
+    <NetworkBadge environment={environment} />
+  )
+
+  return <Brand right={right ?? undefined} />
 }
 
 export function TrustRail({
@@ -124,6 +187,7 @@ export function Sheet({
   onClose?: () => void
   children: ReactNode
 }) {
+  const titleId = useId()
   const sheetRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
 
@@ -173,7 +237,7 @@ export function Sheet({
       window.cancelAnimationFrame(frame)
       document.removeEventListener('keydown', handleKeyDown)
       document.body.style.overflow = previousOverflow
-      previousFocus?.focus()
+      if (previousFocus?.isConnected) previousFocus.focus()
     }
   }, [])
 
@@ -182,7 +246,7 @@ export function Sheet({
       className="overlay"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="sheet-title"
+      aria-labelledby={titleId}
       onClick={(e) => {
         if (e.target === e.currentTarget && onCloseRef.current) {
           onCloseRef.current()
@@ -190,7 +254,7 @@ export function Sheet({
       }}
     >
       <div ref={sheetRef} className="sheet" tabIndex={-1}>
-        <h2 id="sheet-title" className="h2">
+        <h2 id={titleId} className="h2">
           {title}
         </h2>
         <p className="lede">{body}</p>

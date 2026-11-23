@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { AuthContext } from '../api'
-import { Brand, ErrorBox } from '../components/ui'
+import { AccountBrand, ErrorBox } from '../components/ui'
+import { WarningIcon } from '../components/icons'
 import { describeError } from '../errors'
 import { formatPnl, formatPrice, formatUsdt } from '../format'
 import { PROTECTION_WARNING } from '../protectionWarning'
@@ -13,15 +14,38 @@ import { PositionSummaryCard } from '../components/PositionSummaryCard'
 import { orderedPositions } from '../tradeView'
 import { ClosedTrades } from './TradeListScreen'
 
-const WarningIcon = ({ size }: { size: number }) => <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden><path d="M12 9v4M12 17h.01" stroke="currentColor" strokeWidth="2" /><circle cx="12" cy="12" r="9" stroke="currentColor" /></svg>
-
-export function PositionsScreen({ auth, accountMasked, active = true, warm = true, resources: providedResources, foregroundSignal, onOpen = () => {} }: {
-  auth: AuthContext; accountMasked?: string | null; active?: boolean; warm?: boolean; resources?: MiniAppResources; foregroundSignal?: number; onOpen?: (screen: NestedScreen) => void
+export function PositionsScreen({
+  auth,
+  accountMasked,
+  environment,
+  active = true,
+  warm = true,
+  resources: providedResources,
+  foregroundSignal,
+  onOpen = () => {},
+}: {
+  auth: AuthContext
+  accountMasked?: string | null
+  environment?: string | null
+  active?: boolean
+  warm?: boolean
+  resources?: MiniAppResources
+  foregroundSignal?: number
+  onOpen?: (screen: NestedScreen) => void
 }) {
   const resources = useScreenResources(providedResources, auth)
   const [segment, setSegment] = useState<'open' | 'closed'>('open')
   const [attention, setAttention] = useState(false)
-  const resource = useResource({ resources, key: 'positions', enabled: warm, active: active && segment === 'open', foregroundSignal })
+  const panelPrefix = useId()
+  const openPanelId = `${panelPrefix}-open`
+  const closedPanelId = `${panelPrefix}-closed`
+  const resource = useResource({
+    resources,
+    key: 'positions',
+    enabled: warm || active,
+    active: active && segment === 'open',
+    foregroundSignal,
+  })
   const data = resource.snapshot.data
   const railOwnsOutage = railSpeaks(useLiveSnapshot(resources), data !== null)
   // The engine's own "this snapshot is stale" verdict is a different fact from
@@ -29,11 +53,14 @@ export function PositionsScreen({ auth, accountMasked, active = true, warm = tru
   const snapshotStale = data?.is_stale === true && !railOwnsOutage
   const positions = orderedPositions(data?.positions ?? [], attention)
   return <div className="screen">
-    <Brand right={accountMasked ? <span className="wallet-chip num">{accountMasked}</span> : undefined} />
+    <AccountBrand accountMasked={accountMasked} environment={environment} />
     <h1 className="h1">Позиции</h1>
-    <div className="history-segments" role="tablist" aria-label="Состояние позиций"><button type="button" role="tab" aria-selected={segment === 'open'} onClick={() => setSegment('open')}>Открытые {data?.count ?? '—'}</button><button type="button" role="tab" aria-selected={segment === 'closed'} onClick={() => setSegment('closed')}>Закрытые</button></div>
-    <div hidden={segment !== 'closed'}><ClosedTrades resources={resources} onOpen={onOpen} active={active && segment === 'closed'} preview foregroundSignal={foregroundSignal} /></div>
-    <div hidden={segment !== 'open'} className="history-stack">
+    <div className="history-segments" role="tablist" aria-label="Состояние позиций">
+      <button type="button" role="tab" aria-selected={segment === 'open'} aria-controls={openPanelId} onClick={() => setSegment('open')}>Открытые {data?.count ?? '—'}</button>
+      <button type="button" role="tab" aria-selected={segment === 'closed'} aria-controls={closedPanelId} onClick={() => setSegment('closed')}>Закрытые</button>
+    </div>
+    <div id={closedPanelId} role="tabpanel" hidden={segment !== 'closed'}><ClosedTrades resources={resources} onOpen={onOpen} active={active && segment === 'closed'} preview foregroundSignal={foregroundSignal} /></div>
+    <div id={openPanelId} role="tabpanel" hidden={segment !== 'open'} className="history-stack">
       {resource.snapshot.error && !railOwnsOutage && <ErrorBox {...describeError(resource.snapshot.error)} />}
       {!data && !resource.snapshot.error && <div className="skeleton" style={{ minHeight: 240 }} aria-label="Загрузка позиций" />}
       {snapshotStale && <p className="position-warning" role="status">Снимок позиций не обновляется. Статус защиты может быть неполным.</p>}

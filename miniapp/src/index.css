@@ -151,6 +151,30 @@ body {
   padding: 5px 10px;
 }
 
+.badge-mainnet {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--canvas);
+  background: var(--champagne);
+  border: 1px solid var(--champagne);
+  border-radius: var(--radius-pill);
+  padding: 5px 10px;
+}
+
+.brand-right-group {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.brand-right-group .wallet-chip,
+.brand-right-group .badge-mainnet,
+.brand-right-group .badge-testnet {
+  margin-left: 0;
+}
+
 /* --- headings -------------------------------------------------------------- */
 
 .h1 {

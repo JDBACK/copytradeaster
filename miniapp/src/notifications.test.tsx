@@ -1,108 +1,67 @@
-/** Tests for the Notifications screen (P2.3): the pure toggle state machine
- * (server-confirmed UI, double-tap protection, keep-confirmed-on-error) and
- * the static render contract of the production screen and switch. */
+/** Tests for the Notifications screen (P2.3) and shared MutationLockStore
+ * double-tap / unknown-outcome lock semantics. */
 
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MutationLockStore } from './mutationLocks'
+import { failedCountTone } from './notificationsView'
 import { NotificationToggle, NotificationsScreen } from './screens/NotificationsScreen'
-import {
-  createToggleGate,
-  failedCountTone,
-  initialNotificationsState,
-  reduceNotifications,
-} from './notificationsView'
-import type { NotificationSettingsDTO } from './types'
 
-function dto(overrides: Partial<NotificationSettingsDTO> = {}): NotificationSettingsDTO {
-  return {
-    enabled: true,
-    last_delivery_at: '2026-09-02T12:41:00+00:00',
-    pending: 0,
-    failed: 0,
-    ...overrides,
-  }
-}
-
-describe('createToggleGate (synchronous double-tap lock)', () => {
+describe('MutationLockStore (synchronous double-tap and unknown-outcome lock)', () => {
   it('admits exactly one of two taps landing before a re-render', () => {
-    const gate = createToggleGate()
-    // Two clicks in the same tick: only the first may start a mutation —
-    // the second reaches the API only if the gate already reopened.
-    expect(gate.tryBegin()).toBe(true)
-    expect(gate.tryBegin()).toBe(false)
-    expect(gate.tryBegin()).toBe(false)
-    // The gate reopens only when the in-flight mutation settles.
-    gate.end()
-    expect(gate.tryBegin()).toBe(true)
+    const locks = new MutationLockStore()
+    const noop = () => {}
+    const first = locks.acquire('notifications', noop)
+    expect(first).not.toBeNull()
+    expect(locks.state('notifications')).toBe('active')
+    expect(locks.isLocked('notifications')).toBe(true)
+    // Second and third clicks in the same tick are rejected while active.
+    expect(locks.acquire('notifications', noop)).toBeNull()
+    expect(locks.acquire('notifications', noop)).toBeNull()
+    // Reopening happens only when the in-flight mutation releases.
+    first?.()
+    expect(locks.state('notifications')).toBeNull()
+    const next = locks.acquire('notifications', noop)
+    expect(next).not.toBeNull()
+    next?.()
   })
 
-  it('stays closed after end() is called once per settled mutation', () => {
-    const gate = createToggleGate()
-    expect(gate.tryBegin()).toBe(true)
-    gate.end()
-    gate.end()
-    // Extra end() calls must not corrupt the lock for the next tap.
-    expect(gate.tryBegin()).toBe(true)
-    expect(gate.tryBegin()).toBe(false)
-  })
-})
-
-describe('reduceNotifications (toggle state machine)', () => {
-  it('starts empty and enters saving on the first request', () => {
-    const idle = initialNotificationsState()
-    expect(idle.confirmed).toBeNull()
-    expect(idle.saving).toBe(false)
-
-    const loaded = reduceNotifications(idle, { type: 'save_succeeded', dto: dto() })
-    const saving = reduceNotifications(loaded, { type: 'save_requested' })
-    expect(saving.saving).toBe(true)
-    expect(saving.confirmed?.enabled).toBe(true)
+  it('keeps release idempotent so extra calls never unlock a newer mutation', () => {
+    const locks = new MutationLockStore()
+    const noop = () => {}
+    const first = locks.acquire('notifications', noop)
+    expect(first).not.toBeNull()
+    first?.()
+    first?.()
+    const second = locks.acquire('notifications', noop)
+    expect(second).not.toBeNull()
+    // Calling the stale release handle must not clear the second lock.
+    first?.()
+    expect(locks.state('notifications')).toBe('active')
+    expect(locks.acquire('notifications', noop)).toBeNull()
+    second?.()
+    expect(locks.state('notifications')).toBeNull()
   })
 
-  it('ignores a second request while saving (double-tap protection)', () => {
-    const loaded = reduceNotifications(initialNotificationsState(), {
-      type: 'save_succeeded',
-      dto: dto(),
-    })
-    const saving = reduceNotifications(loaded, { type: 'save_requested' })
-    const second = reduceNotifications(saving, { type: 'save_requested' })
-    // Same object reference: no state change, no second mutation started.
-    expect(second).toBe(saving)
-  })
-
-  it('ignores requests before the initial load confirmed anything', () => {
-    const idle = initialNotificationsState()
-    expect(reduceNotifications(idle, { type: 'save_requested' })).toBe(idle)
-  })
-
-  it('applies only the server-returned DTO on success', () => {
-    const loaded = reduceNotifications(initialNotificationsState(), {
-      type: 'save_succeeded',
-      dto: dto(),
-    })
-    const saving = reduceNotifications(loaded, { type: 'save_requested' })
-    // The user asked to disable; the server confirms enabled=false.
-    const saved = reduceNotifications(saving, {
-      type: 'save_succeeded',
-      dto: dto({ enabled: false }),
-    })
-    expect(saved.saving).toBe(false)
-    expect(saved.error).toBeNull()
-    expect(saved.confirmed?.enabled).toBe(false)
-  })
-
-  it('keeps the last confirmed state and records the code on failure', () => {
-    const loaded = reduceNotifications(initialNotificationsState(), {
-      type: 'save_succeeded',
-      dto: dto({ enabled: true }),
-    })
-    const saving = reduceNotifications(loaded, { type: 'save_requested' })
-    const failed = reduceNotifications(saving, { type: 'save_failed', code: 'network_error' })
-    expect(failed.saving).toBe(false)
-    expect(failed.error).toBe('network_error')
-    expect(failed.confirmed?.enabled).toBe(true)
-    // The confirmed state object survives untouched.
-    expect(failed.confirmed).toBe(loaded.confirmed)
+  it('transitions active -> unknown on ambiguous outcome and stays locked until resolved', () => {
+    const changed: string[] = []
+    const onChange = (resourceKey: string) => {
+      changed.push(resourceKey)
+    }
+    const locks = new MutationLockStore()
+    const release = locks.acquire('notifications', onChange)
+    expect(release).not.toBeNull()
+    expect(locks.markUnknown('notifications', 'notifications', 7, onChange)).toBe(true)
+    release?.()
+    // Releasing the active flight preserves the unknown lock until strong read confirms.
+    expect(locks.state('notifications')).toBe('unknown')
+    expect(locks.unknownReason('notifications')).toBe('notifications')
+    expect(locks.unknownSinceRevision('notifications')).toBe(7)
+    expect(locks.acquire('notifications', onChange)).toBeNull()
+    expect(locks.resolveUnknown('notifications', onChange)).toBe(true)
+    expect(locks.state('notifications')).toBeNull()
+    expect(locks.unknownReason('notifications')).toBeNull()
+    expect(changed).toEqual(['notifications', 'notifications', 'notifications'])
   })
 })
 
@@ -123,10 +82,7 @@ describe('NotificationsScreen render', () => {
     expect(html).not.toContain('role="switch"')
   })
 
-  it('renders the error state with a retry button when the load fails', () => {
-    // The production screen fetches on mount; renderToStaticMarkup shows the
-    // initial (loading) frame, so the error frame is covered by the pure
-    // state machine above and the retry flow by the toggle tests.
+  it('renders the loading state without a manual retry button', () => {
     const html = renderToStaticMarkup(
       <NotificationsScreen auth={{ initData: 'test' }} />,
     )

@@ -9,8 +9,6 @@ import { NestedRoute } from './components/AppShell'
 import { RiskRuler } from './components/RiskRuler'
 import { RiskScreen } from './screens/RiskScreen'
 import {
-  RISK_DEMO_BALANCE_USDT,
-  demoLossUsdt,
   enumerateRiskSteps,
   formatRiskPercent,
   isRiskAllowed,
@@ -129,14 +127,6 @@ describe('isRiskDirty', () => {
     expect(isRiskDirty('0.01', '0.01')).toBe(false)
     expect(isRiskDirty('0.01', '0.02')).toBe(true)
     expect(isRiskDirty('0.01', '0.015')).toBe(true)
-  })
-})
-
-describe('demoLossUsdt (labelled demo, never a trade forecast)', () => {
-  it('scales the demo balance by the selected fraction', () => {
-    expect(RISK_DEMO_BALANCE_USDT).toBe(1240)
-    expect(demoLossUsdt(1240, '0.02')).toContain('24,80')
-    expect(demoLossUsdt(1240, '0.01')).toContain('12,40')
   })
 })
 

@@ -53,8 +53,51 @@ describe('MiniAppResources live quote cadence', () => {
     await flush()
 
     expect(resources.getSnapshot('positions').data?.count).toBe(7)
-    expect(resources.getSnapshot('positions').stale).toBe(false)
+    // Pre-tick data publishes immediately (no starvation), while staying stale
+    // so the next ensure fetches the post-tick quote once.
+    expect(resources.getSnapshot('positions').stale).toBe(true)
     expect(spy).toHaveBeenCalledTimes(1)
+
+    const followUp = deferred<PositionPageDTO>()
+    spy.mockReturnValueOnce(followUp.promise)
+    const nextRead = resources.ensure('positions', { strength: 'weak' })
+    expect(spy).toHaveBeenCalledTimes(2)
+    followUp.resolve(positionPage(8))
+    await nextRead
+    await flush()
+    expect(resources.getSnapshot('positions').data?.count).toBe(8)
+    expect(resources.getSnapshot('positions').stale).toBe(false)
+  })
+
+  it('pullRefresh does not let strong dashboard self-fence a concurrent strong positions read', async () => {
+    const resources = new MiniAppResources(AUTH, 'pull-concurrent')
+    const unsubDash = resources.subscribe('dashboard', () => {})
+    const unsubPos = resources.subscribe('positions', () => {})
+    const dashGate = deferred<import('./types').DashboardDTO>()
+    const posGate = deferred<PositionPageDTO>()
+    const dashSpy = vi.spyOn(api, 'dashboard').mockReturnValue(dashGate.promise)
+    const posSpy = vi.spyOn(api, 'positions').mockReturnValue(posGate.promise)
+
+    const pull = resources.pullRefresh()
+    // Dashboard resolves BEFORE positions while strong positions is still in flight.
+    dashGate.resolve({
+      copy_state: 'active',
+      system_state: 'ready',
+      notification_enabled: true,
+      is_admin: false,
+      snapshot_captured_at: '2026-09-10T00:00:00Z',
+    })
+    await flush()
+    posGate.resolve(positionPage(3))
+    await pull
+    await flush()
+
+    expect(dashSpy).toHaveBeenCalledTimes(1)
+    expect(posSpy).toHaveBeenCalledTimes(1)
+    expect(resources.getSnapshot('positions').data?.count).toBe(3)
+    expect(resources.getSnapshot('positions').stale).toBe(false)
+    unsubDash()
+    unsubPos()
   })
 
   it('still fences the read a state boundary raced', async () => {

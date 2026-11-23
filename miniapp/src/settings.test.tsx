@@ -5,11 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SettingsView } from './screens/SettingsScreen'
-import {
-  copySummary,
-  notificationsValue,
-  systemStatusValue,
-} from './settingsView'
+import { notificationsValue, systemStatusValue } from './settingsView'
 import type { DashboardDTO } from './types'
 
 function makeDashboard(overrides: Partial<DashboardDTO> = {}): DashboardDTO {
@@ -25,16 +21,6 @@ function makeDashboard(overrides: Partial<DashboardDTO> = {}): DashboardDTO {
     ...overrides,
   }
 }
-
-describe('copySummary', () => {
-  it('maps copying states to Russian labels with honest tones', () => {
-    expect(copySummary('active')).toEqual({ label: 'Включено', tone: 'success' })
-    expect(copySummary('paused')).toEqual({ label: 'На паузе', tone: 'warning' })
-    expect(copySummary('degraded')).toEqual({ label: 'Требует проверки', tone: 'warning' })
-    expect(copySummary('blocked')).toEqual({ label: 'Остановлено', tone: 'danger' })
-    expect(copySummary('empty')).toEqual({ label: 'Не подключено', tone: 'muted' })
-  })
-})
 
 describe('systemStatusValue', () => {
   const SNAPSHOT = '2026-09-02T12:00:00+00:00'

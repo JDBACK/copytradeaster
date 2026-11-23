@@ -5,12 +5,12 @@
  * so acceptance issues are visible to the operator without user screenshots.
  */
 
-import { useLayoutEffect, useReducer, useState } from 'react'
+import { useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { api, ApiError, type AuthContext } from '../api'
 import { describeError } from '../errors'
 import { formatDateFromMs, formatFeeRate } from '../format'
 import { hapticImpact, hapticNotify, setClosingConfirmation } from '../telegram'
-import { Brand, Check, ErrorBox, Row, TrustRail } from '../components/ui'
+import { AccountBrand, Check, ErrorBox, Row, TrustRail } from '../components/ui'
 import {
   initialWizardState,
   railIndex,
@@ -20,9 +20,9 @@ import {
 } from '../wizard'
 import type { BuilderOnboardedDTO } from '../types'
 import {
-  createInjectedAdapter,
-  createWalletConnectAdapter,
   REGISTRATION_CHAIN_ID,
+  resolveWalletAdapter,
+  validateApproveAgentTypedData,
   WalletError,
   walletConnectProjectId,
   type WalletAdapter,
@@ -30,13 +30,23 @@ import {
 
 interface Props {
   auth: AuthContext
+  environment?: string | null
   onConnected: (result: BuilderOnboardedDTO) => void
+  onAlreadyConnected?: () => void
+  onInvalidSession?: () => void
 }
 
-export function BuilderWizard({ auth, onConnected }: Props) {
+export function BuilderWizard({
+  auth,
+  environment,
+  onConnected,
+  onAlreadyConnected,
+  onInvalidSession,
+}: Props) {
   const [state, dispatch] = useReducer(wizardReducer, initialWizardState)
-  const [adapter, setAdapter] = useState<WalletAdapter | null>(null)
   const [busyMessage, setBusyMessage] = useState<string | null>(null)
+  const adapterRef = useRef<WalletAdapter | null>(null)
+  const busyRef = useRef(false)
   const railDone = state.step === 'sync' ? 3 : railIndex(state.step)
 
   function report(event: string, err: unknown, fallbackCode: string) {
@@ -52,6 +62,7 @@ export function BuilderWizard({ auth, onConnected }: Props) {
       .clientLog(auth, { level: 'error', event, code: err.code })
       .catch(() => {})
   }
+
   function emit(event: WizardEvent) {
     dispatch(event)
   }
@@ -62,28 +73,14 @@ export function BuilderWizard({ auth, onConnected }: Props) {
     return () => setClosingConfirmation(false)
   }, [state.step])
 
-  async function resolveAdapter(): Promise<WalletAdapter> {
-    if (adapter) return adapter
-    const wcProjectId = walletConnectProjectId()
-    const injected = createInjectedAdapter()
-    if (injected) {
-      setAdapter(injected)
-      return injected
-    }
-    if (wcProjectId) {
-      const wc = await createWalletConnectAdapter(wcProjectId)
-      setAdapter(wc)
-      return wc
-    }
-    throw new WalletError('no_wallet')
-  }
-
   async function connectWallet() {
+    if (busyRef.current) return
+    busyRef.current = true
     hapticImpact('light')
     setBusyMessage('Подключаем кошелёк…')
     emit({ type: 'connecting' })
     try {
-      const wallet = await resolveAdapter()
+      const wallet = await resolveWalletAdapter(adapterRef)
       const address = await wallet.connect()
       emit({ type: 'wallet_connected', address })
       await runPrepare(address, wallet)
@@ -93,6 +90,7 @@ export function BuilderWizard({ auth, onConnected }: Props) {
       emit({ type: 'preparation_failed', code, status: 0 })
     } finally {
       setBusyMessage(null)
+      busyRef.current = false
     }
   }
 
@@ -102,9 +100,23 @@ export function BuilderWizard({ auth, onConnected }: Props) {
     try {
       await wallet.switchToRegistrationChain()
       const dto = await api.builderPrepare(auth, address)
+      if (dto.already_connected) {
+        hapticNotify('success')
+        onAlreadyConnected?.()
+        return
+      }
+      if (!dto.pending_id || !dto.eip712) {
+        throw new ApiError(0, 'invalid_response', 'Некорректный ответ сервера.')
+      }
+      // SEC-09 WYSIWYS check before presenting review terms.
+      validateApproveAgentTypedData(dto.eip712, address, dto, environment)
       hapticImpact('medium')
       emit({ type: 'prepared', prepare: dto, address })
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.code === 'invalid_session')) {
+        onInvalidSession?.()
+        return
+      }
       hapticNotify('error')
       if (err instanceof ApiError) {
         reportApi('prepare_failed', err)
@@ -119,19 +131,25 @@ export function BuilderWizard({ auth, onConnected }: Props) {
   }
 
   async function sign() {
+    if (busyRef.current) return
     if (!state.prepare || !state.address || !state.prepare.pending_id) return
+    busyRef.current = true
     hapticImpact('medium')
     emit({ type: 'signing' })
     setBusyMessage('Ждём подпись в кошельке…')
     let signature = ''
+    let wallet: WalletAdapter | null = null
     try {
-      const wallet = await resolveAdapter()
+      wallet = await resolveWalletAdapter(adapterRef)
+      // SEC-09 WYSIWYS guard right before eth_signTypedData_v4.
+      validateApproveAgentTypedData(state.prepare.eip712, state.address, state.prepare, environment)
       signature = await wallet.signTypedData(state.address, state.prepare.eip712)
     } catch (err) {
       hapticNotify('error')
       const { code } = report('sign_failed', err, 'wallet_unavailable')
       emit({ type: 'signing_failed', code })
       setBusyMessage(null)
+      busyRef.current = false
       return
     }
 
@@ -140,11 +158,15 @@ export function BuilderWizard({ auth, onConnected }: Props) {
     try {
       const result = await api.builderSubmit(auth, state.prepare.pending_id, signature)
       hapticNotify('success')
-      if (adapter && typeof adapter.disconnect === 'function') {
-        void adapter.disconnect().catch(() => {})
+      if (wallet && typeof wallet.disconnect === 'function') {
+        void wallet.disconnect().catch(() => {})
       }
       onConnected(result)
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.code === 'invalid_session')) {
+        onInvalidSession?.()
+        return
+      }
       hapticNotify('error')
       if (err instanceof ApiError) {
         reportApi('submit_failed', err)
@@ -155,6 +177,7 @@ export function BuilderWizard({ auth, onConnected }: Props) {
       }
     } finally {
       setBusyMessage(null)
+      busyRef.current = false
     }
   }
 
@@ -163,7 +186,7 @@ export function BuilderWizard({ auth, onConnected }: Props) {
 
   return (
     <div className="screen">
-      <Brand right={<span className="badge-testnet">Aster testnet</span>} />
+      <AccountBrand environment={environment} />
 
       <h1 className="h1">Подключение Aster</h1>
       <TrustRail active={railIndex(state.step)} doneCount={railDone} />
@@ -202,7 +225,7 @@ export function BuilderWizard({ auth, onConnected }: Props) {
                   <Check ok={prepare.can_perp_trade === true} /> Торговля фьючерсами
                 </>
               }
-            value={prepare.can_perp_trade == null ? 'Не удалось проверить' : prepare.can_perp_trade ? 'Включена' : 'Выключена'}
+              value={prepare.can_perp_trade == null ? 'Не удалось проверить' : prepare.can_perp_trade ? 'Включена' : 'Выключена'}
             />
             <Row
               label={
@@ -210,8 +233,8 @@ export function BuilderWizard({ auth, onConnected }: Props) {
                   <Check ok={prepare.can_withdraw === false} /> Вывод средств
                 </>
               }
-            value={prepare.can_withdraw == null ? 'Не удалось проверить' : prepare.can_withdraw ? 'Включён' : 'Запрещён'}
-            valueClass={prepare.can_withdraw ? 'tone-danger' : undefined}
+              value={prepare.can_withdraw == null ? 'Не удалось проверить' : prepare.can_withdraw ? 'Включён' : 'Запрещён'}
+              valueClass={prepare.can_withdraw ? 'tone-danger' : undefined}
             />
             <Row label="Кошелёк" value={prepare.user_masked ?? '—'} />
             <Row label="Agent" value={prepare.agent_masked ?? '—'} />
@@ -219,7 +242,7 @@ export function BuilderWizard({ auth, onConnected }: Props) {
 
           <section className="panel">
             <div className="h2">Builder и комиссия</div>
-            <Row label="Builder" value={prepare.builder_name || 'copytradeaster'} />
+            <Row label="Builder" value={prepare.builder_name || '—'} />
             <Row label="Адрес Builder" value={prepare.builder_masked ?? '—'} />
             <Row label="Комиссия Builder" value={prepare.max_fee_rate ? formatFeeRate(prepare.max_fee_rate) : 'Условия не получены'} />
             <Row label="Действует до" value={formatDateFromMs(prepare.agent_expires_at_ms ?? 0)} />
@@ -227,7 +250,12 @@ export function BuilderWizard({ auth, onConnected }: Props) {
 
           {state.step === 'review' && (
             <div className="btn-stack">
-              <button type="button" className="btn btn-primary" disabled={state.busy || !prepare.max_fee_rate || prepare.can_perp_trade !== true || prepare.can_withdraw !== false} onClick={sign}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={state.busy || !prepare.max_fee_rate || prepare.can_perp_trade !== true || prepare.can_withdraw !== false}
+                onClick={sign}
+              >
                 {busyMessage ?? 'Подписать авторизацию'}
               </button>
               <p className="lede" style={{ textAlign: 'center' }}>
