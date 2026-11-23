@@ -32,6 +32,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import sqlite3
 import time
 from dataclasses import asdict, dataclass
@@ -58,7 +59,6 @@ from copytradeaster.domain.models import RiskPolicy
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
-    CredentialRepo,
     NonceStore,
     SettingsRepo,
     TelegramUserRepo,
@@ -85,6 +85,57 @@ DEFAULT_AGENT_EXPIRY_DAYS = 180
 DEFAULT_FAUCET_USDT = "1000"
 DEFAULT_FAUCET_ASTER = "1000"
 MIN_FUNDED_USDT = Decimal("100")
+
+_QUERY_STRING_RE = re.compile(r"\?[^\s\"'<>]+")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(signature|initdata|private_key|main_key|signer_key|ticket|listenkey)=([^&\s\"',}]+)"
+)
+_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+_LONG_HEX_RE = re.compile(r"(?:0x)?[0-9a-fA-F]{32,}")
+
+
+def sanitize_error_text(text: str, *, max_len: int = 160) -> str:
+    """Strip query strings, signatures, tokens and long hex blobs from error text."""
+    cleaned = _QUERY_STRING_RE.sub("?<redacted>", text)
+    cleaned = _SENSITIVE_KV_RE.sub(r"\1=<redacted>", cleaned)
+    cleaned = _BOT_TOKEN_RE.sub("bot<redacted>", cleaned)
+    cleaned = _LONG_HEX_RE.sub("<hex>", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:max_len]
+
+
+def sanitize_error_message(exc: BaseException) -> str:
+    """Render an exception safely for stdout and --report JSON without leaking secrets."""
+    name = type(exc).__name__
+    if isinstance(exc, AsterError):
+        detail = sanitize_error_text(exc.msg)
+        return f"{name}(code={exc.code}, http={exc.http_status}): {detail}"
+    if isinstance(exc, ManagementError):
+        detail = sanitize_error_text(exc.msg)
+        return f"{name}(code={exc.code}): {detail}"
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        return f"{name}(http={status})"
+    if isinstance(exc, httpx.HTTPError):
+        return name
+    return f"{name}: {sanitize_error_text(str(exc))}"
+
+
+def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON report with owner-only 0600 permissions."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True))
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
 
 
 @dataclass(slots=True)
@@ -296,7 +347,8 @@ def _read_source_account_readonly(src_db: Path, account_id: str) -> dict[str, An
         if account_row is None:
             raise KeyError(f"account {account_id!r} not found in {src_db}")
         cred_row = conn.execute(
-            "SELECT encrypted, algo FROM credentials WHERE account_id = ?", (account_id,)
+            "SELECT encrypted, algo, updated_at FROM credentials WHERE account_id = ?",
+            (account_id,),
         ).fetchone()
         if cred_row is None:
             raise KeyError(f"encrypted credentials for {account_id!r} not found in {src_db}")
@@ -307,7 +359,11 @@ def _read_source_account_readonly(src_db: Path, account_id: str) -> dict[str, An
         ).fetchone()
         return {
             "account": dict(account_row),
-            "credential_blob": bytes(cred_row["encrypted"]),
+            "credential": {
+                "encrypted": bytes(cred_row["encrypted"]),
+                "algo": str(cred_row["algo"] or "AESGCM-v1"),
+                "updated_at": str(cred_row["updated_at"] or datetime.now(UTC).isoformat()),
+            },
             "copy_settings": dict(settings_row) if settings_row is not None else None,
         }
     finally:
@@ -363,7 +419,15 @@ async def _clone_account_into_target(
             account_id,
         ),
     )
-    await CredentialRepo(target_db).put_encrypted(account_id, snapshot["credential_blob"])
+    # Preserve algo verbatim so both AESGCM-v1 and SEC-08 AESGCM-v2 blobs decrypt cleanly.
+    cred = snapshot["credential"]
+    await target_db.execute_write(
+        "INSERT INTO credentials(account_id, encrypted, algo, updated_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(account_id) DO UPDATE SET "
+        "encrypted=excluded.encrypted, algo=excluded.algo, updated_at=excluded.updated_at",
+        (account_id, cred["encrypted"], cred["algo"], cred["updated_at"]),
+    )
 
     raw_settings = snapshot["copy_settings"]
     if raw_settings is not None:
@@ -444,7 +508,8 @@ async def _approve_agent_with_retry(
             if not exc.outcome_unknown and exc.code not in {429, -1003, -1000, -1006, -1007}:
                 raise
             await asyncio.sleep(1.0 * (attempt + 1) + random.uniform(0.1, 0.4))
-    raise RuntimeError(f"approveAgent failed after retries: {last_exc}")
+    detail = sanitize_error_message(last_exc) if last_exc is not None else "unknown error"
+    raise RuntimeError(f"approveAgent failed after retries: {detail}")
 
 
 async def _claim_faucet_with_retry(
@@ -491,9 +556,9 @@ async def _claim_faucet_with_retry(
             msg = str(claim_body.get("message") or claim_body.get("msg") or "")
             if "already" in msg.lower() or "claimed" in msg.lower():
                 return {"claimed": False, "code": code, "already_claimed": True}
-            last_error = f"faucet/claim code={code!r} msg={msg[:120]!r}"
+            last_error = f"faucet/claim code={code!r} msg={sanitize_error_text(msg, max_len=120)!r}"
         except (httpx.HTTPError, ValueError) as exc:
-            last_error = f"{type(exc).__name__}: {exc}"
+            last_error = sanitize_error_message(exc)
         await asyncio.sleep(2.0 * (attempt + 1) + random.uniform(0.2, 0.6))
     raise RuntimeError(f"faucet claim failed after retries: {last_error}")
 
@@ -755,8 +820,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--position-mode",
         choices=("one_way", "hedge"),
-        default="one_way",
-        help="Target futures position mode to normalize on each wallet (default: one_way).",
+        default=None,
+        help=(
+            "Target futures position mode to normalize on each wallet "
+            "(defaults to Settings().position_mode)."
+        ),
     )
     parser.add_argument(
         "--clone-account",
@@ -815,6 +883,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"--concurrency must be in 1..{MAX_CONCURRENCY}, got {args.concurrency}")
     scale_ids = plan_scale_account_ids(args.count, args.prefix)
     clone_specs = [parse_clone_spec(spec) for spec in args.clone_account]
+    effective_position_mode = (args.position_mode or cfg.position_mode).upper()
     bind_target = args.bind_account or (scale_ids[0] if scale_ids else None)
     if args.bind_telegram_user is not None and not bind_target:
         raise ValueError("--bind-telegram-user requires --bind-account or --count >= 1")
@@ -837,7 +906,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             "rest_base_url": cfg.rest_base_url,
             "builder_masked": mask_address(cfg.builder_address) if cfg.builder_address else None,
             "max_fee_rate": cfg.max_fee_rate if cfg.builder_address else None,
-            "position_mode": args.position_mode.upper(),
+            "position_mode": effective_position_mode,
             "concurrency": args.concurrency,
             "clones": clone_preview,
             "planned_followers": scale_ids,
@@ -853,7 +922,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
     outcomes: list[ProvisionOutcome] = []
     errors: list[dict[str, str]] = []
-    want_dual = args.position_mode == "hedge"
+    want_dual = effective_position_mode == "HEDGE"
 
     try:
         for src_db, account_id in clone_specs:
@@ -897,9 +966,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     outcomes.append(outcome)
                 except Exception as exc:  # noqa: BLE001 - collect per-wallet errors for resumability
-                    errors.append(
-                        {"account_id": account_id, "error": f"{type(exc).__name__}: {exc}"}
-                    )
+                    errors.append({"account_id": account_id, "error": sanitize_error_message(exc)})
 
             await asyncio.gather(*(_worker(aid) for aid in scale_ids))
 
@@ -937,15 +1004,14 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         "rest_base_url": cfg.rest_base_url,
         "builder_masked": mask_address(cfg.builder_address) if cfg.builder_address else None,
         "max_fee_rate": cfg.max_fee_rate if cfg.builder_address else None,
-        "position_mode": args.position_mode.upper(),
+        "position_mode": effective_position_mode,
         "total_outcomes": len(outcomes),
         "error_count": len(errors),
         "outcomes": [asdict(item) for item in sorted(outcomes, key=lambda o: o.account_id)],
         "errors": errors,
     }
     if args.report is not None:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
+        _write_private_json(args.report, summary)
     return summary
 
 

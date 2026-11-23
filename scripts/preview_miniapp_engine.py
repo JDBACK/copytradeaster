@@ -81,6 +81,7 @@ def _settings(port: int) -> Settings:
         miniapp_enabled=True,
         miniapp_bind_host="127.0.0.1",
         miniapp_port=port,
+        miniapp_public_url="",
         miniapp_static_dir=Path("miniapp/dist"),
         miniapp_dev_unsigned=True,
         miniapp_dev_user_id=PREVIEW_USER_ID,

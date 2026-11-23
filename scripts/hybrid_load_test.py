@@ -36,7 +36,6 @@ from copytradeaster.domain.models import PosSide, Side, SymbolFilters
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
-    CredentialRepo,
     NonceStore,
     SettingsRepo,
 )
@@ -90,8 +89,6 @@ async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path)
         await source.migrate()
         await target.migrate()
         account_repo = AccountRepo(target)
-        source_credentials = CredentialRepo(source)
-        target_credentials = CredentialRepo(target)
         source_settings = SettingsRepo(source)
         target_settings = SettingsRepo(target)
         rows = await source.fetchall(
@@ -113,8 +110,25 @@ async def _clone_real_accounts(cfg: Settings, source_path: Path, run_path: Path)
                 "UPDATE accounts SET enabled=? WHERE id=?",
                 (int(row["enabled"]), account_id),
             )
-            blob = await source_credentials.get(account_id)
-            await target_credentials.put_encrypted(account_id, blob)
+            cred_row = await source.fetchone(
+                "SELECT encrypted, algo, updated_at FROM credentials WHERE account_id=?",
+                (account_id,),
+            )
+            if cred_row is None:
+                raise RuntimeError(f"missing credentials row for {account_id!r} in {source_path}")
+            # Preserve algo verbatim so both AESGCM-v1 and SEC-08 AESGCM-v2 blobs decrypt cleanly.
+            await target.execute_write(
+                "INSERT INTO credentials(account_id, encrypted, algo, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(account_id) DO UPDATE SET "
+                "encrypted=excluded.encrypted, algo=excluded.algo, updated_at=excluded.updated_at",
+                (
+                    account_id,
+                    bytes(cred_row["encrypted"]),
+                    str(cred_row["algo"] or "AESGCM-v1"),
+                    str(cred_row["updated_at"] or datetime.now(UTC).isoformat()),
+                ),
+            )
             policy = await source_settings.get_policy(account_id)
             if policy is not None:
                 await target_settings.upsert_policy(policy, account_id)
