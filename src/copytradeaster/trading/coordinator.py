@@ -257,7 +257,6 @@ class Coordinator:
         try:
             master_fresh = self._state_fresh(delta.state)
             shared_trade_cache: dict[PositionKey, int | None] = {}
-            global_entries_allowed = await self._global_entries_allowed()
 
             async def _bounded_recompute(fr: FollowerRuntime) -> int:
                 async with semaphore:
@@ -266,7 +265,6 @@ class Coordinator:
                         delta,
                         master_fresh=master_fresh,
                         active_trade_cache=shared_trade_cache,
-                        global_entries_allowed=global_entries_allowed,
                     )
 
             results = await asyncio.gather(
@@ -442,24 +440,23 @@ class Coordinator:
             return True
         return (time.time() * 1000 - master.event_time) <= self._stale_master_ms
 
-    async def _global_entries_allowed(self) -> bool:
+    async def _entries_allowed(self, policy: RiskPolicy) -> bool:
+        if not policy.allow_new_entries:
+            return False
         try:
             if not self._entry_admission():
                 return False
         except Exception:
             return False
-        flag = await self._app_flags.get_flag("allow_new_entries")
-        emergency = await self._app_flags.get_flag("emergency_active")
+        get_flags = getattr(self._app_flags, "get_flags", None)
+        if callable(get_flags):
+            flags = await get_flags(("allow_new_entries", "emergency_active"))
+            flag = flags.get("allow_new_entries")
+            emergency = flags.get("emergency_active")
+        else:
+            flag = await self._app_flags.get_flag("allow_new_entries")
+            emergency = await self._app_flags.get_flag("emergency_active")
         return flag != "false" and emergency != "true"
-
-    async def _entries_allowed(
-        self, policy: RiskPolicy, *, global_entries_allowed: bool | None = None
-    ) -> bool:
-        if not policy.allow_new_entries:
-            return False
-        if global_entries_allowed is not None:
-            return global_entries_allowed
-        return await self._global_entries_allowed()
 
     async def _recompute_follower(
         self,
@@ -469,7 +466,6 @@ class Coordinator:
         master_fresh: bool | None = None,
         use_latest_master: bool = False,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
-        global_entries_allowed: bool | None = None,
     ) -> int:
         async with fr.lock, self._executor.mutation_context(fr.account_id):
             await self._executor.resolve_in_flight(fr.account_id, client=fr.client)
@@ -487,13 +483,11 @@ class Coordinator:
                 delta = MasterDelta(frozenset({"*"}), latest)
                 master_fresh = None
                 active_trade_cache = None
-                global_entries_allowed = None
             return await self._recompute_follower_locked(
                 fr,
                 delta,
                 master_fresh=master_fresh,
                 active_trade_cache=active_trade_cache,
-                global_entries_allowed=global_entries_allowed,
             )
 
     async def _recompute_follower_locked(
@@ -503,12 +497,14 @@ class Coordinator:
         *,
         master_fresh: bool | None = None,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
-        global_entries_allowed: bool | None = None,
     ) -> int:
         policy = await self._settings.get_policy(fr.account_id)
         if policy is None or not policy.enabled:
             return -1
         actual = await self._snapshot(fr)
+        sync_external = getattr(getattr(self._basis, "db", None), "sync_external_writes", None)
+        if callable(sync_external):
+            await sync_external()
         trade_cache: dict[PositionKey, int | None] = (
             active_trade_cache if active_trade_cache is not None else {}
         )
@@ -523,7 +519,6 @@ class Coordinator:
             client=fr.client,
             master_fresh=master_fresh,
             active_trade_cache=trade_cache,
-            global_entries_allowed=global_entries_allowed,
         )
         await self._emit_skips(fr.account_id, skips, delta.state)
 
@@ -685,13 +680,10 @@ class Coordinator:
         client: AsterClient | None = None,
         master_fresh: bool | None = None,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
-        global_entries_allowed: bool | None = None,
     ) -> tuple[list[TargetPosition], list[SkipRecord]]:
         if master_fresh is None:
             master_fresh = self._state_fresh(master)
-        entries_allowed = await self._entries_allowed(
-            policy, global_entries_allowed=global_entries_allowed
-        )
+        entries_allowed = await self._entries_allowed(policy)
         ctx = TargetBuildContext(
             account_id=account_id,
             master=master,

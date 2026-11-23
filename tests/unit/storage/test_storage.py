@@ -378,3 +378,125 @@ async def test_database_read_caches_stay_coherent_across_writes_and_transactions
     assert await links.by_trade(tid2) == []
     await links.add(tid2, "f1", "PLACE_STOP", "ct-stop-1")
     assert len(await links.by_trade(tid2)) == 1
+
+
+async def test_cross_process_lease_fencing_flags_policy_and_cache_invalidation(tmp_path: Path):
+    """Two independent Database connections on the same SQLite file observe external commits."""
+    db_path = tmp_path / "shared.sqlite3"
+    db_a = Database(db_path)
+    db_b = Database(db_path)
+    await db_a.connect()
+    await db_a.migrate()
+    await db_b.connect()
+    try:
+        await AccountRepo(db_a).upsert(
+            "f1", "follower", "f1", "0x1111111111111111111111111111111111111111"
+        )
+        settings_a, settings_b = SettingsRepo(db_a), SettingsRepo(db_b)
+        await settings_a.upsert_policy(RiskPolicy(Decimal("0.01"), 10, Decimal("0.01")), "f1")
+        await settings_a.start_runtime("proc-A", 1_000)
+        assert await settings_a.heartbeat("proc-A", 2_000) is True
+
+        # (a) Split-brain lease fencing: Process B takes over runtime_id; Process A must yield.
+        await settings_b.start_runtime("proc-B", 3_000)
+        assert await settings_a.heartbeat("proc-A", 4_000) is False
+
+        # (b) Out-of-band CLI pause, emergency, and policy updates are immediately visible to A.
+        await settings_a.set_flag("allow_new_entries", "true")
+        assert await settings_a.get_flag("allow_new_entries") == "true"
+        await settings_b.set_flag("allow_new_entries", "false")
+        await settings_b.set_flag("emergency_active", "true")
+        await settings_b.patch_policy("f1", allow_new_entries=False, max_leverage=7)
+
+        assert await settings_a.get_flag("allow_new_entries") == "false"
+        assert await settings_a.get_flag("emergency_active") == "true"
+        flags = await settings_a.get_flags(("allow_new_entries", "emergency_active", "missing"))
+        assert flags == {
+            "allow_new_entries": "false",
+            "emergency_active": "true",
+            "missing": None,
+        }
+        policy_a = await settings_a.get_policy("f1")
+        assert policy_a is not None
+        assert policy_a.allow_new_entries is False
+        assert policy_a.max_leverage == 7
+
+        # (c) Cached trading repos invalidate across connections via PRAGMA data_version.
+        trades_a, trades_b = CopyTradeRepo(db_a), CopyTradeRepo(db_b)
+        basis_a, basis_b = SyncBasisRepo(db_a), SyncBasisRepo(db_b)
+        links_a, links_b = OrderLinkRepo(db_a), OrderLinkRepo(db_b)
+        tid = await trades_a.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        await basis_a.observe_episode_qty("f1", "BTCUSDT", "BOTH", tid, Decimal("0.5"), None)
+        assert await basis_a.external_close_block_reason("f1", "BTCUSDT", "BOTH", tid) is None
+        assert await links_a.by_trade(tid) == []
+
+        await basis_b.mark_external_close("f1", "BTCUSDT", "BOTH", tid, reason="CLI_RECONCILE")
+        await links_b.add(tid, "f1", "PLACE_STOP", "ct-ext-stop")
+        await trades_b.close_trade(tid)
+
+        assert await db_a.sync_external_writes() is True
+        assert (
+            await basis_a.external_close_block_reason("f1", "BTCUSDT", "BOTH", tid)
+            == "CLI_RECONCILE"
+        )
+        assert len(await links_a.by_trade(tid)) == 1
+        assert await trades_a.active_trade("BTCUSDT", "BOTH") is None
+    finally:
+        await db_b.close()
+        await db_a.close()
+
+
+async def test_single_hop_write_rolls_back_on_commit_failure(tmp_path: Path):
+    """Commit failure inside execute_write / execute_write_returning rolls back open tx."""
+
+    class _Cursor:
+        rowcount = 1
+        lastrowid = 1
+
+        def fetchone(self):
+            return {"revision": 1}
+
+        def close(self) -> None:
+            return None
+
+    class _FailingRawConn:
+        def __init__(self) -> None:
+            self.in_transaction = False
+            self.rollbacks = 0
+
+        def execute(self, sql: str, _params: tuple = ()):
+            if sql != "PRAGMA data_version":
+                self.in_transaction = True
+            return _Cursor()
+
+        def commit(self) -> None:
+            raise OSError("disk full")
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            self.in_transaction = False
+
+    class _FakeAioConn:
+        def __init__(self, raw: _FailingRawConn) -> None:
+            self._conn = raw
+
+        async def _execute(self, fn, *args):
+            return fn(*args)
+
+    raw = _FailingRawConn()
+    db = Database(tmp_path / "fail-commit.sqlite3")
+    db.conn = _FakeAioConn(raw)  # type: ignore[assignment]
+
+    with pytest.raises(OSError, match="disk full"):
+        await db.execute_write("INSERT INTO app_state(key, value) VALUES (?, ?)", ("k", "v"))
+    assert raw.rollbacks == 1
+    assert raw.in_transaction is False
+
+    with pytest.raises(OSError, match="disk full"):
+        await db.execute_write_returning(
+            "INSERT INTO sync_basis(account_id, symbol, pos_side, master_ref_abs, revision,"
+            " updated_at) VALUES (?, ?, ?, 0, 1, ?) RETURNING *",
+            ("f1", "BTCUSDT", "BOTH", "2026-01-01T00:00:00+00:00"),
+        )
+    assert raw.rollbacks == 2
+    assert raw.in_transaction is False

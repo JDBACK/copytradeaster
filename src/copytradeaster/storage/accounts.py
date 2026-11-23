@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -170,34 +171,22 @@ class SettingsRepo:
         self.db = db
 
     async def get_policy(self, account_id: str) -> RiskPolicy | None:
-        cache = getattr(self.db, "_policy_cache", None)
-        if cache is not None:
-            hit, value = cache.get(account_id)
-            if hit:
-                return value
-            token = cache.token(account_id)
         row = await self.db.fetchone(
             "SELECT * FROM copy_settings WHERE account_id=?", (account_id,)
         )
-        policy = (
-            None
-            if row is None
-            else RiskPolicy(
-                risk_percent=Decimal(row["risk_percent"]),
-                max_leverage=int(row["max_leverage"]),
-                max_entry_deviation_pct=Decimal(row["max_entry_deviation_pct"]),
-                enabled=bool(row["enabled"]),
-                allow_new_entries=bool(row["allow_new_entries"]),
-            )
+        if row is None:
+            return None
+        return RiskPolicy(
+            risk_percent=Decimal(row["risk_percent"]),
+            max_leverage=int(row["max_leverage"]),
+            max_entry_deviation_pct=Decimal(row["max_entry_deviation_pct"]),
+            enabled=bool(row["enabled"]),
+            allow_new_entries=bool(row["allow_new_entries"]),
         )
-        if cache is not None:
-            cache.put_if_fresh(account_id, policy, token)
-        return policy
 
     async def upsert_policy(
         self, policy: RiskPolicy, account_id: str, risk_base: str = "available_balance"
     ) -> None:
-        cache = getattr(self.db, "_policy_cache", None)
         await self.db.execute_write(
             """
             INSERT INTO copy_settings(account_id, risk_percent, max_leverage,
@@ -218,10 +207,6 @@ class SettingsRepo:
                 risk_base,
                 int(policy.enabled),
                 int(policy.allow_new_entries),
-            ),
-            _skip_cache_invalidation=True,
-            _on_commit=(
-                (lambda: cache.set_after_commit(account_id, policy)) if cache is not None else None
             ),
         )
 
@@ -299,30 +284,29 @@ class SettingsRepo:
         return await self.patch_policy(account_id, enabled=enabled)
 
     async def get_flag(self, key: str) -> str | None:
-        cache = getattr(self.db, "_flag_cache", None)
-        if cache is not None:
-            hit, value = cache.get(key)
-            if hit:
-                return value
-            token = cache.token(key)
         row = await self.db.fetchone("SELECT value FROM app_state WHERE key=?", (key,))
-        val = None if row is None else str(row["value"])
-        if cache is not None:
-            cache.put_if_fresh(key, val, token)
-        return val
+        return None if row is None else str(row["value"])
+
+    async def get_flags(self, keys: Sequence[str]) -> dict[str, str | None]:
+        """Read multiple runtime flags from SQLite in one query without caching."""
+        unique = tuple(dict.fromkeys(str(k) for k in keys))
+        if not unique:
+            return {}
+        placeholders = ",".join("?" for _ in unique)
+        rows = await self.db.fetchall(
+            f"SELECT key, value FROM app_state WHERE key IN ({placeholders})",
+            unique,
+        )
+        result: dict[str, str | None] = dict.fromkeys(unique, None)
+        for row in rows:
+            result[str(row["key"])] = str(row["value"])
+        return result
 
     async def set_flag(self, key: str, value: str) -> None:
-        cache = getattr(self.db, "_flag_cache", None)
         await self.db.execute_write(
             "INSERT INTO app_state(key, value) VALUES (?, ?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, value),
-            _skip_cache_invalidation=(key != "degraded"),
-            _on_commit=(
-                (lambda: cache.set_after_commit(key, str(value)))
-                if (cache is not None and key != "degraded")
-                else None
-            ),
         )
         if key == "degraded":
             # A repeated re-arm inside one episode must not restart the clock.

@@ -80,6 +80,13 @@ class Reconciler:
     ) -> ReconcileReport:
         """Sweep every requested follower against the full master state."""
         started = time.monotonic()
+        sync_external = getattr(
+            getattr(getattr(self._coordinator, "_basis", None), "db", None),
+            "sync_external_writes",
+            None,
+        )
+        if callable(sync_external):
+            await sync_external()
         report = ReconcileReport(authoritative=not snapshot_scope)
         followers = [
             fr

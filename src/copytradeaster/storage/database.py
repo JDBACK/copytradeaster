@@ -711,16 +711,25 @@ class _KeyedTableCache:
         self._values.clear()
 
 
+def _read_data_version(raw_conn: Any) -> int | None:
+    cur = raw_conn.execute("PRAGMA data_version")
+    try:
+        row = cur.fetchone()
+    finally:
+        cur.close()
+    return None if row is None else int(row[0])
+
+
 class Database:
     _CMD_META_MAX = 4096
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._is_memory = _is_memory_path(path)
         self.conn: aiosqlite.Connection | None = None
         self.write_lock = asyncio.Lock()
+        self._data_version: int | None = None
         self._sync_basis_cache = _KeyedTableCache()
-        self._policy_cache = _KeyedTableCache()
-        self._flag_cache = _KeyedTableCache()
         self._copy_trade_active_cache = _KeyedTableCache()
         self._copy_trade_latest_cache = _KeyedTableCache()
         self._close_leg_cache = _KeyedTableCache(group_fn=lambda k: k[0])
@@ -728,8 +737,6 @@ class Database:
         self._cmd_meta: dict[str, tuple[str, str]] = {}
         self._all_caches = (
             self._sync_basis_cache,
-            self._policy_cache,
-            self._flag_cache,
             self._copy_trade_active_cache,
             self._copy_trade_latest_cache,
             self._close_leg_cache,
@@ -741,14 +748,38 @@ class Database:
             cache.invalidate_all()
         self._cmd_meta.clear()
 
+    def _observe_data_version(self, version: int | None) -> bool:
+        if version is None:
+            return False
+        if self._data_version is None:
+            self._data_version = version
+            return False
+        if version != self._data_version:
+            self._data_version = version
+            self._clear_all_caches()
+            return True
+        return False
+
+    async def sync_external_writes(self) -> bool:
+        """Invalidate process-local read caches if another connection committed."""
+        if self._is_memory or self.conn is None:
+            return False
+        raw_conn = getattr(self.conn, "_conn", None)
+        exec_fn = getattr(self.conn, "_execute", None)
+        if raw_conn is not None and callable(exec_fn):
+            version = await exec_fn(_read_data_version, raw_conn)
+            return self._observe_data_version(version)
+        cur = await self.conn.execute("PRAGMA data_version")
+        try:
+            row = await cur.fetchone()
+        finally:
+            await cur.close()
+        return self._observe_data_version(None if row is None else int(row[0]))
+
     def _invalidate_for_sql(self, sql: str) -> None:
         lower = sql.lower()
         if "sync_basis" in lower:
             self._sync_basis_cache.invalidate_all()
-        if "copy_settings" in lower:
-            self._policy_cache.invalidate_all()
-        if "app_state" in lower:
-            self._flag_cache.invalidate_all()
         if "copy_trades" in lower:
             self._copy_trade_active_cache.invalidate_all()
             self._copy_trade_latest_cache.invalidate_all()
@@ -771,7 +802,7 @@ class Database:
         await self.close()
 
     async def connect(self) -> None:
-        is_memory = _is_memory_path(self.path)
+        is_memory = self._is_memory
         if not is_memory:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             _enforce_dir_mode(self.path.parent)
@@ -786,13 +817,14 @@ class Database:
         try:
             conn.row_factory = aiosqlite.Row
             await _exec_and_close(conn, "PRAGMA journal_mode=WAL")
-            await _exec_and_close(conn, "PRAGMA synchronous=NORMAL")
             await _exec_and_close(conn, "PRAGMA temp_store=MEMORY")
             await _exec_and_close(conn, "PRAGMA foreign_keys=ON")
             # concurrent writers: repository writes and nonce allocation share a
             # single connection-level lock.
             await _exec_and_close(conn, f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+            self._data_version = None
             self._clear_all_caches()
+            await self.sync_external_writes()
         except BaseException:
             await self.close()
             raise
@@ -880,6 +912,7 @@ class Database:
         )
 
     async def close(self) -> None:
+        self._data_version = None
         self._clear_all_caches()
         if self.conn is not None:
             await self.conn.close()
@@ -889,11 +922,16 @@ class Database:
         if self.conn is None:
             raise RuntimeError("Database.connect() must be called first")
         lead = sql.lstrip()[:7].upper()
-        if not (
+        is_read = (
             lead.startswith("SELECT") or lead.startswith("PRAGMA") or lead.startswith("EXPLAIN")
-        ):
+        )
+        if not is_read:
             self._clear_all_caches()
-        return await self.conn.execute(sql, params)
+        try:
+            return await self.conn.execute(sql, params)
+        finally:
+            if not is_read:
+                self._clear_all_caches()
 
     async def execute_write(
         self,
@@ -916,19 +954,27 @@ class Database:
             raw_conn = getattr(self.conn, "_conn", None)
             exec_fn = getattr(self.conn, "_execute", None)
             if raw_conn is not None and callable(exec_fn):
+                is_mem = self._is_memory
 
-                def _run_write() -> tuple[int, int | None]:
-                    cur = raw_conn.execute(sql, params)
+                def _run_write() -> tuple[tuple[int, int | None], int | None]:
                     try:
-                        rc = cur.rowcount
-                        lr = cur.lastrowid
-                    finally:
-                        cur.close()
-                    if raw_conn.in_transaction:
-                        raw_conn.commit()
-                    return rc, lr
+                        cur = raw_conn.execute(sql, params)
+                        try:
+                            rc = cur.rowcount
+                            lr = cur.lastrowid
+                        finally:
+                            cur.close()
+                        if raw_conn.in_transaction:
+                            raw_conn.commit()
+                        dv = None if is_mem else _read_data_version(raw_conn)
+                        return (rc, lr), dv
+                    except BaseException:
+                        if raw_conn.in_transaction:
+                            raw_conn.rollback()
+                        raise
 
-                result = await exec_fn(_run_write)
+                result, dv = await exec_fn(_run_write)
+                self._observe_data_version(dv)
                 if _on_commit is not None:
                     _on_commit()
                 elif not _skip_cache_invalidation:
@@ -942,7 +988,12 @@ class Database:
                 await cur.close()
             if self.conn is None:
                 raise RuntimeError("Database.connect() must be called first")
-            await self.conn.commit()
+            try:
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                self._clear_all_caches()
+                raise
             if _on_commit is not None:
                 _on_commit()
             elif not _skip_cache_invalidation:
@@ -964,18 +1015,26 @@ class Database:
             raw_conn = getattr(self.conn, "_conn", None)
             exec_fn = getattr(self.conn, "_execute", None)
             if raw_conn is not None and callable(exec_fn):
+                is_mem = self._is_memory
 
-                def _run_write_returning() -> Any:
-                    cur = raw_conn.execute(sql, params)
+                def _run_write_returning() -> tuple[Any, int | None]:
                     try:
-                        row = cur.fetchone()
-                    finally:
-                        cur.close()
-                    if raw_conn.in_transaction:
-                        raw_conn.commit()
-                    return row
+                        cur = raw_conn.execute(sql, params)
+                        try:
+                            row = cur.fetchone()
+                        finally:
+                            cur.close()
+                        if raw_conn.in_transaction:
+                            raw_conn.commit()
+                        dv = None if is_mem else _read_data_version(raw_conn)
+                        return row, dv
+                    except BaseException:
+                        if raw_conn.in_transaction:
+                            raw_conn.rollback()
+                        raise
 
-                row = await exec_fn(_run_write_returning)
+                row, dv = await exec_fn(_run_write_returning)
+                self._observe_data_version(dv)
                 if _on_commit is not None:
                     _on_commit(row)
                 elif not _skip_cache_invalidation:
@@ -988,7 +1047,12 @@ class Database:
                 await cur.close()
             if self.conn is None:
                 raise RuntimeError("Database.connect() must be called first")
-            await self.conn.commit()
+            try:
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                self._clear_all_caches()
+                raise
             if _on_commit is not None:
                 _on_commit(row)
             elif not _skip_cache_invalidation:
@@ -1032,15 +1096,20 @@ class Database:
         raw_conn = getattr(self.conn, "_conn", None)
         exec_fn = getattr(self.conn, "_execute", None)
         if raw_conn is not None and callable(exec_fn):
+            is_mem = self._is_memory
 
-            def _run_one() -> object | None:
+            def _run_one() -> tuple[object | None, int | None]:
                 cur = raw_conn.execute(sql, params)
                 try:
-                    return cur.fetchone()
+                    row = cur.fetchone()
                 finally:
                     cur.close()
+                dv = None if is_mem else _read_data_version(raw_conn)
+                return row, dv
 
-            return await exec_fn(_run_one)
+            row, dv = await exec_fn(_run_one)
+            self._observe_data_version(dv)
+            return row
         cur = await self.execute(sql, params)
         try:
             return await cur.fetchone()
@@ -1053,15 +1122,20 @@ class Database:
         raw_conn = getattr(self.conn, "_conn", None)
         exec_fn = getattr(self.conn, "_execute", None)
         if raw_conn is not None and callable(exec_fn):
+            is_mem = self._is_memory
 
-            def _run_all() -> list:
+            def _run_all() -> tuple[list, int | None]:
                 cur = raw_conn.execute(sql, params)
                 try:
-                    return list(cur.fetchall())
+                    rows = list(cur.fetchall())
                 finally:
                     cur.close()
+                dv = None if is_mem else _read_data_version(raw_conn)
+                return rows, dv
 
-            return await exec_fn(_run_all)
+            rows, dv = await exec_fn(_run_all)
+            self._observe_data_version(dv)
+            return rows
         cur = await self.execute(sql, params)
         try:
             return list(await cur.fetchall())

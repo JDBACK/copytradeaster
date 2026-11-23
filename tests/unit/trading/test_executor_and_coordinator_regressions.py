@@ -362,3 +362,126 @@ class TestS1ScopedSnapshotReader:
         eth_pos = state.positions[PositionKey("ETHUSDT", PosSide.BOTH)]
         assert eth_pos.stop is not None
         assert eth_pos.stop.stop_price == D("2900")
+
+
+class TestMidFanoutAdmissionFailClosed:
+    """Flipping global pause/emergency or stream admission mid-fanout blocks waiting followers."""
+
+    @pytest.mark.parametrize("trigger", ["pause_flag", "emergency_flag", "entry_admission"])
+    async def test_mid_fanout_pause_or_disconnect_blocks_waiting_followers(
+        self, db: Database, monkeypatch: pytest.MonkeyPatch, trigger: str
+    ):
+        from copytradeaster.aster.shadow import ShadowExchange
+        from copytradeaster.domain.models import (
+            PositionState,
+            ProtectiveOrder,
+            RiskPolicy,
+            SymbolFilters,
+        )
+        from copytradeaster.master.projector import MasterDelta, MasterState
+        from copytradeaster.storage.repositories import AccountRepo, CopyTradeRepo, SyncBasisRepo
+        from copytradeaster.trading import coordinator as coordinator_mod
+        from copytradeaster.trading.coordinator import Coordinator, FollowerRuntime
+
+        monkeypatch.setattr(coordinator_mod, "DELTA_FANOUT_CONCURRENCY", 1)
+
+        exchange = ShadowExchange(hedge=False, fill_price=D("65000"))
+        for aid in ("f1", "f2"):
+            exchange.add_account(aid, D("1000"))
+            await AccountRepo(db).upsert(aid, "follower", aid, f"shadow://{aid}")
+            await SettingsRepo(db).upsert_policy(RiskPolicy(D("0.01"), 20, D("0.01")), aid)
+
+        admission_open = True
+        settings_repo = SettingsRepo(db)
+        trades_repo = CopyTradeRepo(db)
+        await trades_repo.open_trade("BTCUSDT", "BOTH", None, direction=1)
+
+        class _GatingClient:
+            def __init__(self, inner: ShadowExchange) -> None:
+                self._inner = inner
+                self._flipped = False
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            async def place_order(self, account_id: str, req):
+                nonlocal admission_open
+                result = await self._inner.place_order(account_id, req)
+                if account_id == "f1" and not self._flipped:
+                    self._flipped = True
+                    # Flip admission while f1 completes its entry and f2 waits on the semaphore.
+                    if trigger == "pause_flag":
+                        await settings_repo.set_flag("allow_new_entries", "false")
+                    elif trigger == "emergency_flag":
+                        await settings_repo.set_flag("emergency_active", "true")
+                    else:
+                        admission_open = False
+                return result
+
+        gating_client = _GatingClient(exchange)
+        executor = Executor(
+            lambda _aid: gating_client,  # type: ignore[arg-type]
+            CommandRepo(db),
+            OrderLinkRepo(db),
+            {},
+            settings=settings_repo,
+        )
+        filters = {
+            "BTCUSDT": SymbolFilters(
+                symbol="BTCUSDT",
+                tick_size=D("0.1"),
+                step_size=D("0.001"),
+                min_qty=D("0.001"),
+                max_qty=D("1000"),
+                market_max_qty=D("120"),
+                min_notional=D("5"),
+            )
+        }
+        coordinator = Coordinator(
+            followers=[
+                FollowerRuntime("f1", gating_client, None, execution_mode="SHADOW"),  # type: ignore[arg-type]
+                FollowerRuntime("f2", gating_client, None, execution_mode="SHADOW"),  # type: ignore[arg-type]
+            ],
+            settings=settings_repo,
+            executor=executor,
+            trades=trades_repo,
+            links=OrderLinkRepo(db),
+            filters_provider=lambda: filters,
+            app_flags=settings_repo,
+            symbol_whitelist=["BTCUSDT"],
+            fee_buffer_pct=D("0.001"),
+            working_type="MARK_PRICE",
+            basis=SyncBasisRepo(db),
+            entry_admission=lambda: admission_open,
+        )
+        key = PositionKey("BTCUSDT", PosSide.BOTH)
+        master_state = MasterState(
+            positions={
+                key: PositionState(
+                    key=key,
+                    qty=D("1"),
+                    entry_price=D("65000"),
+                    mark_price=D("65000"),
+                    leverage=20,
+                    liquidation_price=D("61750"),
+                    margin_type="CROSSED",
+                    stop=ProtectiveOrder(
+                        client_order_id="m-stop-1",
+                        order_id=1,
+                        type="STOP_MARKET",
+                        side=Side.SELL,
+                        stop_price=D("64500"),
+                        reduce_only=True,
+                        close_position=True,
+                        working_type="MARK_PRICE",
+                    ),
+                )
+            },
+            event_time=0,
+        )
+
+        await coordinator.on_master_delta(MasterDelta(frozenset({"BTCUSDT"}), master_state))
+
+        # f1 opened before the flip (proving admission was live); queued f2 is blocked fail-closed.
+        assert len(exchange.audit("f1")["positions"]) == 1
+        assert exchange.audit("f2")["positions"] == []
