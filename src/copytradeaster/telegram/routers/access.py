@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 from datetime import UTC, datetime
 
 from aiogram import Bot, Router
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from copytradeaster.application.models import (
@@ -15,12 +13,12 @@ from copytradeaster.application.models import (
     ApplicationError,
     ApplicationProtocol,
     UserContext,
-    UserRole,
 )
 from copytradeaster.config import Settings
 from copytradeaster.telegram.access import (
     AccessDecisionAction,
     AccessDecisionCallback,
+    AdminAlertThrottler,
     CaptchaChallengeStore,
     CaptchaRateLimitedError,
     CaptchaResult,
@@ -37,13 +35,19 @@ from copytradeaster.telegram.menu import (
     render_access_rejected,
     render_access_wait,
 )
+from copytradeaster.telegram.routers.common import _admin_allowed
 
 RETRY_COOLDOWN_SECONDS = 60
 logger = logging.getLogger(__name__)
 
 
-def create_access_router(captcha: CaptchaChallengeStore) -> Router:
+def create_access_router(
+    captcha: CaptchaChallengeStore,
+    *,
+    alert_throttler: AdminAlertThrottler | None = None,
+) -> Router:
     router = Router(name="telegram_access")
+    throttler = alert_throttler or AdminAlertThrottler()
 
     @router.callback_query(GuestAccessCallback.filter())
     async def guest_access_callback(
@@ -163,29 +167,8 @@ def create_access_router(captcha: CaptchaChallengeStore) -> Router:
                     display_name=query.from_user.full_name,
                 )
                 view = render_access_pending(request)
-                # ``created`` comes from the same SQLite transaction as the
-                # pending-row uniqueness check.  A duplicate captcha callback
-                # may still arrive outside aiogram's event-isolation window,
-                # but it must not fan out duplicate approval cards.
-                if request.created:
-                    card_text, card_markup = access_request_card(request)
-                    for admin_id in settings.telegram_admin_ids:
-                        try:
-                            await bot.send_message(
-                                chat_id=admin_id,
-                                text=card_text,
-                                reply_markup=card_markup,
-                                parse_mode=None,
-                            )
-                        except Exception as exc:
-                            # The durable request remains visible in the
-                            # admin fallback screen.  A Bot API/network
-                            # failure must never roll it back or expose a
-                            # transport exception to the user.
-                            logger.warning(
-                                "access request admin delivery failed (%s)",
-                                type(exc).__name__,
-                            )
+                if request.created and settings.telegram_admin_ids:
+                    await _notify_admins_access_request(bot, settings, request, throttler)
             except ApplicationError:
                 view = render_access_wait("Заявка не отправлена. Повторите /start чуть позже.")
 
@@ -208,11 +191,7 @@ def create_access_router(captcha: CaptchaChallengeStore) -> Router:
         application: ApplicationProtocol | None,
         settings: Settings,
     ) -> None:
-        if (
-            application is None
-            or user_context.role is not UserRole.ADMIN
-            or user_context.user_id not in settings.telegram_admin_ids
-        ):
+        if application is None or not _admin_allowed(user_context, settings):
             return
         try:
             decision = await application.admin_decide_access(
@@ -258,26 +237,30 @@ def create_access_router(captcha: CaptchaChallengeStore) -> Router:
         message = query.message if isinstance(query.message, Message) else None
         if message is None:
             return
-        session = await menu.sessions.get(
+        async with menu.sessions.serialized(
             user_context.user_id,
             message.chat.id,
             message.message_id,
-        )
-        if session is not None and session.screen is Screen.ADMIN_REQUESTS:
-            view = await menu.admin_access_requests(
+        ):
+            session = await menu.sessions.get(
                 user_context.user_id,
-                revision=session.revision + 1,
+                message.chat.id,
+                message.message_id,
             )
-            await menu.open(
-                bot,
-                user_id=user_context.user_id,
-                chat_id=user_context.chat_id,
-                view=view,
-                message=message,
-                query=query,
-            )
-            return
-        with contextlib.suppress(TelegramBadRequest):
+            if session is not None and session.screen is Screen.ADMIN_REQUESTS:
+                view = await menu.admin_access_requests(
+                    user_context.user_id,
+                    revision=session.revision + 1,
+                )
+                await menu.open(
+                    bot,
+                    user_id=user_context.user_id,
+                    chat_id=user_context.chat_id,
+                    view=view,
+                    message=message,
+                    query=query,
+                )
+                return
             try:
                 await message.edit_text(
                     access_decision_text(decision, menu_sent=menu_sent),
@@ -291,6 +274,40 @@ def create_access_router(captcha: CaptchaChallengeStore) -> Router:
                 )
 
     return router
+
+
+async def _notify_admins_access_request(
+    bot: Bot,
+    settings: Settings,
+    request: object,
+    throttler: AdminAlertThrottler,
+) -> None:
+    mode = throttler.decide()
+    if mode == "suppress":
+        return
+    if mode == "digest":
+        digest_text = (
+            "Поступило несколько новых заявок на доступ.\n"
+            "Откройте раздел «Заявки» в админке, чтобы рассмотреть их."
+        )
+        for admin_id in settings.telegram_admin_ids:
+            try:
+                await bot.send_message(chat_id=admin_id, text=digest_text, parse_mode=None)
+            except Exception as exc:
+                logger.warning("access request digest delivery failed (%s)", type(exc).__name__)
+        return
+
+    card_text, card_markup = access_request_card(request)  # type: ignore[arg-type]
+    for admin_id in settings.telegram_admin_ids:
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=card_text,
+                reply_markup=card_markup,
+                parse_mode=None,
+            )
+        except Exception as exc:
+            logger.warning("access request admin delivery failed (%s)", type(exc).__name__)
 
 
 async def _show_current_request(

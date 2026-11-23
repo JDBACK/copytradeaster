@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
@@ -32,7 +31,6 @@ from copytradeaster.storage.repositories import (
 )
 
 log = get_logger(__name__)
-_SAFE_FRAGMENT = re.compile(r"[^A-Za-z0-9_.:-]+")
 _RECOVERY_WARN_KINDS = frozenset({"PROTECTION_UNCONFIRMED", "CONNECTIVITY_LOST"})
 
 
@@ -41,11 +39,6 @@ def _recovery_severity(kind: str) -> NotificationSeverity:
     if kind in _RECOVERY_WARN_KINDS:
         return NotificationSeverity.WARN
     return NotificationSeverity.INFO
-
-
-def _safe_fragment(value: Any, fallback: str = "unknown") -> str:
-    text = _SAFE_FRAGMENT.sub("_", str(value or ""))[:80].strip("_")
-    return text or fallback
 
 
 def _safe_created_at(value: Any) -> datetime:
@@ -88,17 +81,19 @@ class NotificationRouter:
 
     @staticmethod
     def _deliverable(row: Any | None) -> bool:
-        return row is not None and bool(row["notifications_enabled"]) and row["blocked_at"] is None
+        if row is None:
+            return False
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        access_ok = bool(row["access_enabled"]) if "access_enabled" in keys else True
+        return access_ok and bool(row["notifications_enabled"]) and row["blocked_at"] is None
 
     async def _admin_recipients(self) -> list[Any]:
-        # The configured ID allow-list is the sole authority.  Database role
-        # is deliberately not filtered: one identity may be both the owner of
-        # a follower account and an administrator.
         if not self._admin_ids:
             return []
-        return await self._users.notification_recipients(
+        rows = await self._users.notification_recipients(
             telegram_user_ids=self._admin_ids,
         )
+        return [row for row in rows if self._deliverable(row)]
 
     async def _recipients(self, event: NotificationEvent) -> list[Any]:
         recipients: dict[int, Any] = {}
@@ -117,11 +112,7 @@ class NotificationRouter:
     def plan_outbox_rows(
         event: NotificationEvent, recipients: Iterable[Any]
     ) -> list[dict[str, Any]]:
-        """Build one durable outbox row per recipient without touching the DB.
-
-        Shared by the live ``emit`` path and the durable delivery sweep so
-        both persist the identical row shape.
-        """
+        """Build one durable outbox row per recipient without touching the DB."""
         return [
             {
                 "event_key": event.event_key,
@@ -142,20 +133,15 @@ class NotificationRouter:
     async def prepare_user_event_notification(
         self, stored: StoredEvent, *, scope: HistoryScope | None = None
     ) -> tuple[NotificationEvent, list[Any]] | None:
-        """Format one stored event and resolve recipients before any commit.
-
-        ``scope`` supplies the history scope whose proven episode money may be
-        attached to a close card. Without it (or without a money reader) the
-        card keeps the honest gross copy. Returns ``None`` for an explicit
-        deliberate skip: no deliverable recipient exists, so enabling
-        notifications later must never retroactively send it. Raises
-        ``ValueError`` for an unrenderable eligible row (unknown kind, action/ref
-        mismatch); the durable sweep keeps such rows blocking instead of
-        advancing past them silently.
-        """
+        """Format one stored event and resolve recipients before any commit."""
         record = stored.event
         money = None
-        if self._money is not None and record.trade_ref and scope is not None:
+        if (
+            self._money is not None
+            and record.kind == "POSITION_CLOSED"
+            and record.trade_ref
+            and scope is not None
+        ):
             try:
                 money = (await self._money.money_for(scope, record.trade_ref)).get(record.trade_ref)
             except Exception:  # noqa: BLE001 - money is presentation only
@@ -178,8 +164,6 @@ class NotificationRouter:
         return (event, recipients)
 
     async def emit(self, event: NotificationEvent) -> None:
-        # Console is deliberately best-effort: a broken local sink must not
-        # prevent durable outbox enqueue.
         try:
             await self._console.emit(event)
         except Exception:  # noqa: BLE001 - local sink must not affect trading

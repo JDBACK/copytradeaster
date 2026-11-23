@@ -38,6 +38,8 @@ from copytradeaster.application.models import (
     PositionSummaryDTO,
     ServiceUnavailableError,
     SystemState,
+    UserContext,
+    UserRole,
     ValidationError,
 )
 from copytradeaster.config import Settings
@@ -126,6 +128,19 @@ class FakeApplication:
     resume_calls: list = field(default_factory=list)
     begin_calls: list = field(default_factory=list)
     confirm_calls: list = field(default_factory=list)
+    allowed: bool = True
+    authorize_calls: list = field(default_factory=list)
+
+    async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
+        self.authorize_calls.append((user_id, chat_id, chat_type))
+        if self.fail_with:
+            raise self.fail_with
+        return UserContext(
+            user_id=user_id,
+            chat_id=chat_id,
+            role=UserRole.USER,
+            allowed=self.allowed,
+        )
 
     async def miniapp_session(self, user_id: int) -> MiniAppSessionDTO:
         self.user_id_seen = user_id
@@ -256,6 +271,7 @@ class FakeApplication:
 
 def _settings(**overrides) -> Settings:
     return Settings(
+        _env_file=None,
         encryption_key="00" * 32,
         telegram_bot_token=BOT_TOKEN,
         miniapp_enabled=True,
@@ -370,9 +386,7 @@ async def test_dev_session_rejects_other_user_and_mainnet_base(fake_app):
         ws_user_base="wss://fstream.asterdex.com/ws",
         allow_mainnet=True,
         testnet_ip_whitelist_override=False,
-        miniapp_dev_unsigned=True,
-        miniapp_dev_user_id=777,
-    )
+    ).model_copy(update={"miniapp_dev_unsigned": True, "miniapp_dev_user_id": 777})
     app = create_miniapp_app(mainnet, fake_app)
     server = TestServer(app)
     client = TestClient(server)
@@ -638,9 +652,17 @@ async def test_builder_recover_route(client, fake_app):
 
 async def test_builder_resume_attempt_route_uses_authenticated_user(client, fake_app):
     init_data = _make_init_data(BOT_TOKEN, 777)
-    resp = await client.post(
+    bad = await client.post(
         "/miniapp/api/builder/resume-attempt",
         json={"pending_id": "client-must-not-control-this"},
+        headers=_auth_header(init_data),
+    )
+    assert bad.status == 400
+    assert fake_app.resume_attempt_calls == []
+
+    resp = await client.post(
+        "/miniapp/api/builder/resume-attempt",
+        json={},
         headers=_auth_header(init_data),
     )
     body = await resp.json()
@@ -662,12 +684,18 @@ async def test_security_headers_and_cache_control(tmp_path, fake_app):
     client = TestClient(server)
     await client.start_server()
     try:
-        # Index response has nosniff and no-cache
+        # Index response has full SEC-05 headers, CSP with frame-ancestors, and no-store
         resp = await client.get("/miniapp/")
         assert resp.status == 200
         assert resp.headers.get("X-Content-Type-Options") == "nosniff"
-        assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
-        assert "no-cache" in resp.headers.get("Cache-Control", "")
+        assert resp.headers.get("Referrer-Policy") == "no-referrer"
+        assert "camera=()" in resp.headers.get("Permissions-Policy", "")
+        assert resp.headers.get("Cross-Origin-Resource-Policy") == "same-origin"
+        assert "no-store" in resp.headers.get("Cache-Control", "")
+        assert resp.headers.get("Pragma") == "no-cache"
+        csp = resp.headers.get("Content-Security-Policy", "")
+        assert "frame-ancestors" in csp and "https://web.telegram.org" in csp
+        assert "https://telegram.org" in csp
 
         # Asset response has immutable cache
         asset_resp = await client.get("/miniapp/assets/app.1234.js")

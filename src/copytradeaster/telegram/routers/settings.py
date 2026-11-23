@@ -1,9 +1,11 @@
-"""Inline dashboard screens and state-changing callbacks."""
+"""Follower dashboard settings, risk, activity, notifications, and confirmation router."""
 
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import AiogramError
@@ -14,28 +16,54 @@ from aiogram.types import CallbackQuery, Message
 from copytradeaster.application.models import (
     ApplicationError,
     ApplicationProtocol,
+    Confirmation,
     ConfirmationAction,
     CopyState,
     DashboardDTO,
     RiskUpdateInput,
     UserContext,
-    UserRole,
 )
 from copytradeaster.config import Settings
-from copytradeaster.telegram.flow import AdminUserFlow, RiskFlow, SingleUseConfirmationStore
+from copytradeaster.telegram.confirmations import SingleUseConfirmationStore
+from copytradeaster.telegram.flow import RiskFlow
 from copytradeaster.telegram.menu import (
     MenuAction,
     MenuCallback,
     MenuEngine,
     MenuView,
-    follower_selection_key,
     render_account,
-    render_admin_user_confirmation,
     render_confirmation,
     render_error,
     render_prompt,
 )
-from copytradeaster.telegram.routers.common import _callback_scope, _open_callback_view
+from copytradeaster.telegram.routers.common import (
+    _admin_allowed,
+    _callback_scope,
+    _open_callback_view,
+)
+
+_CONFIRMATION_ACTION_MAP: dict[MenuAction, ConfirmationAction] = {
+    MenuAction.RESUME: ConfirmationAction.RESUME,
+    MenuAction.DISCONNECT: ConfirmationAction.DISCONNECT,
+    MenuAction.ADMIN_PAUSE: ConfirmationAction.GLOBAL_PAUSE,
+    MenuAction.ADMIN_RESUME: ConfirmationAction.GLOBAL_RESUME,
+    MenuAction.ADMIN_EMERGENCY: ConfirmationAction.GLOBAL_EMERGENCY,
+}
+_ADMIN_CONFIRM_MENU_ACTIONS = frozenset(
+    {
+        MenuAction.ADMIN_PAUSE,
+        MenuAction.ADMIN_RESUME,
+        MenuAction.ADMIN_EMERGENCY,
+    }
+)
+_ADMIN_CONFIRM_HANDLERS: dict[
+    ConfirmationAction,
+    Callable[[ApplicationProtocol, int, Confirmation], Awaitable[Any]],
+] = {
+    ConfirmationAction.GLOBAL_PAUSE: lambda app, uid, conf: app.admin_pause(uid, conf),
+    ConfirmationAction.GLOBAL_RESUME: lambda app, uid, conf: app.admin_resume(uid, conf),
+    ConfirmationAction.GLOBAL_EMERGENCY: lambda app, uid, conf: app.admin_emergency(uid, conf),
+}
 
 
 def create_settings_router(
@@ -48,11 +76,14 @@ def create_settings_router(
     async def status(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -66,11 +97,14 @@ def create_settings_router(
     async def status_refresh(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -88,11 +122,14 @@ def create_settings_router(
     async def risk(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -115,6 +152,7 @@ def create_settings_router(
             if not accepted:
                 return
             if callback_data.key != "risk":
+                await state.clear()
                 await _open_callback_view(
                     menu,
                     bot,
@@ -139,22 +177,24 @@ def create_settings_router(
     async def risk_preset(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
         application: ApplicationProtocol | None,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             try:
                 if application is None:
                     raise ApplicationError("application protocol is not configured")
-                if callback_data.key != "risk" or not 0 < callback_data.page < 100:
-                    raise ValueError("invalid risk preset")
+                fraction = _parse_risk_preset(callback_data.key, callback_data.page)
                 await application.update_risk(
                     user_context.user_id,
-                    RiskUpdateInput(risk_percent=Decimal(callback_data.page) / Decimal(100)),
+                    RiskUpdateInput(risk_percent=fraction),
                 )
                 view = await menu.risk(user_context.user_id, callback_data.revision + 1)
             except (ApplicationError, ValueError):
@@ -178,7 +218,7 @@ def create_settings_router(
                 raise ApplicationError("application protocol is not configured")
             await application.update_risk(user_context.user_id, values)
             await state.clear()
-            await _send_dashboard_after_message(menu, bot, message, user_context)
+            await _send_dashboard_after_message(menu, bot, user_context)
         except (ApplicationError, ValueError):
             with contextlib.suppress(AiogramError):
                 await message.answer("Значение не прошло проверку. Попробуйте ещё раз или /cancel.")
@@ -187,11 +227,14 @@ def create_settings_router(
     async def activity(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -205,11 +248,14 @@ def create_settings_router(
     async def activity_page(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -227,11 +273,14 @@ def create_settings_router(
     async def notifications(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -245,21 +294,24 @@ def create_settings_router(
     async def notifications_toggle(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
         application: ApplicationProtocol | None,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             try:
-                # The DTO is intentionally not reconstructed from rendered
-                # text; ask the protocol for its authoritative current value.
                 if application is None:
                     raise ApplicationError("application protocol is not configured")
-                settings = await application.notification_settings(user_context.user_id)
-                await application.set_notifications(user_context.user_id, not settings.enabled)
+                notif_settings = await application.notification_settings(user_context.user_id)
+                await application.set_notifications(
+                    user_context.user_id, not notif_settings.enabled
+                )
                 view = await menu.notifications(user_context.user_id, callback_data.revision + 1)
             except ApplicationError:
                 view = render_error("Уведомления временно недоступны.", callback_data.revision + 1)
@@ -269,20 +321,21 @@ def create_settings_router(
     async def account(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
+        settings: Settings,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             dto = DashboardDTO()
             if menu.application is not None:
                 dto = await menu.application.dashboard(user_context.user_id)
             if dto.copy_state is CopyState.EMPTY or dto.account_id is None:
-                # A stale account callback can survive disconnect/replacement.
-                # Never render destructive account actions for an empty owner
-                # scope; return to the fresh dashboard instead.
                 await _open_callback_view(
                     menu,
                     bot,
@@ -292,19 +345,30 @@ def create_settings_router(
                 )
                 return
             await _open_callback_view(
-                menu, bot, query, user_context, render_account(dto, callback_data.revision + 1)
+                menu,
+                bot,
+                query,
+                user_context,
+                render_account(
+                    dto,
+                    callback_data.revision + 1,
+                    direct_onboarding_enabled=settings.is_testnet,
+                ),
             )
 
     @router.callback_query(MenuCallback.filter(F.action == MenuAction.PAUSE))
     async def pause(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
         application: ApplicationProtocol | None,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             try:
@@ -318,51 +382,30 @@ def create_settings_router(
                 )
             await _open_callback_view(menu, bot, query, user_context, view)
 
-    @router.callback_query(
-        MenuCallback.filter(
-            F.action.in_(
-                {
-                    MenuAction.RESUME,
-                    MenuAction.DISCONNECT,
-                    MenuAction.ADMIN_PAUSE,
-                    MenuAction.ADMIN_RESUME,
-                    MenuAction.ADMIN_EMERGENCY,
-                }
-            )
-        )
-    )
+    @router.callback_query(MenuCallback.filter(F.action.in_(set(_CONFIRMATION_ACTION_MAP))))
     async def request_confirmation(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
         application: ApplicationProtocol | None,
         settings: Settings,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             try:
                 if application is None:
                     raise ApplicationError("application protocol is not configured")
-                admin_actions = {
-                    MenuAction.ADMIN_PAUSE,
-                    MenuAction.ADMIN_RESUME,
-                    MenuAction.ADMIN_EMERGENCY,
-                }
-                if callback_data.action in admin_actions and (
-                    user_context.role is not UserRole.ADMIN
-                    or user_context.user_id not in settings.telegram_admin_ids
+                if callback_data.action in _ADMIN_CONFIRM_MENU_ACTIONS and not _admin_allowed(
+                    user_context, settings
                 ):
                     raise ApplicationError("admin access denied")
-                action = {
-                    MenuAction.RESUME: ConfirmationAction.RESUME,
-                    MenuAction.DISCONNECT: ConfirmationAction.DISCONNECT,
-                    MenuAction.ADMIN_PAUSE: ConfirmationAction.GLOBAL_PAUSE,
-                    MenuAction.ADMIN_RESUME: ConfirmationAction.GLOBAL_RESUME,
-                    MenuAction.ADMIN_EMERGENCY: ConfirmationAction.GLOBAL_EMERGENCY,
-                }[callback_data.action]
+                action = _CONFIRMATION_ACTION_MAP[callback_data.action]
                 confirmation = await application.begin_confirmation(user_context.user_id, action)
                 message = query.message
                 await confirmation_store.put(
@@ -380,13 +423,16 @@ def create_settings_router(
     async def confirm(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
         application: ApplicationProtocol | None,
         settings: Settings,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             message = query.message
@@ -410,23 +456,11 @@ def create_settings_router(
             try:
                 if application is None:
                     raise ApplicationError("application protocol is not configured")
-                if confirmation.action in {
-                    ConfirmationAction.GLOBAL_PAUSE,
-                    ConfirmationAction.GLOBAL_RESUME,
-                    ConfirmationAction.GLOBAL_EMERGENCY,
-                } and (
-                    user_context.role is not UserRole.ADMIN
-                    or user_context.user_id not in settings.telegram_admin_ids
-                ):
-                    raise ApplicationError("admin access denied")
-                if confirmation.action is ConfirmationAction.GLOBAL_PAUSE:
-                    await application.admin_pause(user_context.user_id, confirmation)
-                    view = await menu.admin(user_context.user_id, callback_data.revision + 1)
-                elif confirmation.action is ConfirmationAction.GLOBAL_RESUME:
-                    await application.admin_resume(user_context.user_id, confirmation)
-                    view = await menu.admin(user_context.user_id, callback_data.revision + 1)
-                elif confirmation.action is ConfirmationAction.GLOBAL_EMERGENCY:
-                    await application.admin_emergency(user_context.user_id, confirmation)
+                admin_handler = _ADMIN_CONFIRM_HANDLERS.get(confirmation.action)
+                if admin_handler is not None:
+                    if not _admin_allowed(user_context, settings):
+                        raise ApplicationError("admin access denied")
+                    await admin_handler(application, user_context.user_id, confirmation)
                     view = await menu.admin(user_context.user_id, callback_data.revision + 1)
                 else:
                     await application.confirm_action(user_context.user_id, confirmation)
@@ -435,315 +469,6 @@ def create_settings_router(
                 view = render_error(
                     "Операция не выполнена. Проверьте статус.", callback_data.revision + 1
                 )
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN))
-    async def admin(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if (
-                user_context.role is not UserRole.ADMIN
-                or user_context.user_id not in settings.telegram_admin_ids
-            ):
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    render_error("Недоступно.", callback_data.revision + 1),
-                )
-                return
-            await _open_callback_view(
-                menu,
-                bot,
-                query,
-                user_context,
-                await menu.admin(user_context.user_id, callback_data.revision + 1),
-            )
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_REQUESTS))
-    async def admin_access_requests(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if not _admin_allowed(user_context, settings):
-                view = render_error("Недоступно.", callback_data.revision + 1)
-            else:
-                try:
-                    view = await menu.admin_access_requests(
-                        user_context.user_id,
-                        page=max(0, callback_data.page),
-                        revision=callback_data.revision + 1,
-                    )
-                except ApplicationError:
-                    view = render_error(
-                        "Список заявок временно недоступен.",
-                        callback_data.revision + 1,
-                    )
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_USERS))
-    async def admin_users(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if not _admin_allowed(user_context, settings):
-                view = render_error("Недоступно.", callback_data.revision + 1)
-            else:
-                try:
-                    view = await menu.admin_users(
-                        user_context.user_id,
-                        page=max(0, callback_data.page),
-                        revision=callback_data.revision + 1,
-                    )
-                except ApplicationError:
-                    view = render_error(
-                        "Список пользователей временно недоступен.",
-                        callback_data.revision + 1,
-                    )
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_USER_ADD))
-    async def admin_user_add(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        state: FSMContext,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if not _admin_allowed(user_context, settings):
-                view = render_error("Недоступно.", callback_data.revision + 1)
-            else:
-                await state.set_state(AdminUserFlow.telegram_user_id)
-                view = render_prompt(
-                    "Резервная выдача доступа\n\n"
-                    "Пришлите числовой Telegram ID пользователя. Обычная регистрация "
-                    "проходит автоматически через заявку.\n"
-                    "Отмена: /cancel",
-                    callback_data.revision + 1,
-                )
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.message(StateFilter(AdminUserFlow.telegram_user_id))
-    async def admin_user_id(
-        message: Message,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        if not _admin_allowed(user_context, settings):
-            await state.clear()
-            return
-        raw = (message.text or "").strip()
-        try:
-            target_user_id = int(raw)
-            if target_user_id <= 0 or raw != str(target_user_id):
-                raise ValueError
-        except ValueError:
-            with contextlib.suppress(AiogramError):
-                await message.answer("Нужен только положительный числовой Telegram ID.")
-            return
-        await state.clear()
-        await menu.open(
-            bot,
-            user_id=user_context.user_id,
-            chat_id=user_context.chat_id,
-            view=render_admin_user_confirmation(target_user_id),
-        )
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_USER_ALLOW))
-    async def admin_user_allow(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            try:
-                if not _admin_allowed(user_context, settings) or application is None:
-                    raise ApplicationError("admin access denied")
-                target_user_id = int(callback_data.key)
-                await application.admin_allow_user(user_context.user_id, target_user_id)
-                view = await menu.admin_users(
-                    user_context.user_id,
-                    revision=callback_data.revision + 1,
-                )
-            except (ApplicationError, ValueError):
-                view = render_error("Не удалось разрешить доступ.", callback_data.revision + 1)
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_USER_TOGGLE))
-    async def admin_user_toggle(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            try:
-                if not _admin_allowed(user_context, settings) or application is None:
-                    raise ApplicationError("admin access denied")
-                target_user_id = int(callback_data.key)
-                users = await application.admin_users(
-                    user_context.user_id,
-                    page=max(0, callback_data.page),
-                )
-                selected = next(
-                    (item for item in users.items if item.user_id == target_user_id),
-                    None,
-                )
-                if selected is None or selected.is_admin:
-                    raise ValueError("stale user selection")
-                await application.admin_set_user_access(
-                    user_context.user_id,
-                    target_user_id,
-                    not selected.access_enabled,
-                )
-                view = await menu.admin_users(
-                    user_context.user_id,
-                    page=users.page,
-                    revision=callback_data.revision + 1,
-                )
-            except (ApplicationError, ValueError):
-                view = render_error("Не удалось изменить доступ.", callback_data.revision + 1)
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_FOLLOWERS))
-    async def admin_followers(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if not _admin_allowed(user_context, settings):
-                view = render_error("Недоступно.", callback_data.revision + 1)
-            else:
-                try:
-                    view = await menu.admin_followers(
-                        user_context.user_id,
-                        page=max(0, callback_data.page),
-                        revision=callback_data.revision + 1,
-                    )
-                except ApplicationError:
-                    view = render_error(
-                        "Список счетов временно недоступен.",
-                        callback_data.revision + 1,
-                    )
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_FOLLOWER_RECONCILE))
-    async def admin_follower_reconcile(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            try:
-                if not _admin_allowed(user_context, settings) or application is None:
-                    raise ApplicationError("admin access denied")
-                followers = await application.admin_followers(
-                    user_context.user_id,
-                    page=max(0, callback_data.page),
-                )
-                selected = next(
-                    (
-                        item
-                        for item in followers.items
-                        if follower_selection_key(item.account_id) == callback_data.key
-                    ),
-                    None,
-                )
-                if selected is None:
-                    raise ValueError("stale follower selection")
-                await application.admin_reconcile(
-                    user_context.user_id,
-                    selected.account_id,
-                )
-                view = await menu.admin_followers(
-                    user_context.user_id,
-                    page=followers.page,
-                    revision=callback_data.revision + 1,
-                )
-            except (ApplicationError, ValueError):
-                view = render_error("Пересверка не выполнена.", callback_data.revision + 1)
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ADMIN_RECONCILE))
-    async def admin_reconcile(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if (
-                user_context.role is not UserRole.ADMIN
-                or user_context.user_id not in settings.telegram_admin_ids
-            ):
-                view = render_error("Недоступно.", callback_data.revision + 1)
-            elif application is None:
-                view = render_error("Админ-сервис временно недоступен.", callback_data.revision + 1)
-            else:
-                try:
-                    await application.admin_reconcile(user_context.user_id)
-                    view = await menu.admin(user_context.user_id, callback_data.revision + 1)
-                except ApplicationError:
-                    view = render_error("Пересверка не выполнена.", callback_data.revision + 1)
             await _open_callback_view(menu, bot, query, user_context, view)
 
     return router
@@ -756,8 +481,21 @@ def _risk_prompt(field: str, revision: int) -> MenuView:
     return render_prompt(f"Введите {label}.\nМожно отменить командой /cancel.", revision)
 
 
-def _admin_allowed(context: UserContext, settings: Settings) -> bool:
-    return context.role is UserRole.ADMIN and context.user_id in settings.telegram_admin_ids
+def _parse_risk_preset(key: str, page: int) -> Decimal:
+    if key == "risk":
+        if not 0 < page < 100:
+            raise ValueError("invalid risk preset")
+        return Decimal(page) / Decimal(100)
+    if key.startswith("risk_"):
+        raw = key.removeprefix("risk_")
+        try:
+            fraction = Decimal(raw)
+        except InvalidOperation as exc:
+            raise ValueError("invalid risk preset") from exc
+        if not fraction.is_finite() or not Decimal(0) < fraction < Decimal(1):
+            raise ValueError("invalid risk preset")
+        return fraction
+    raise ValueError("invalid risk preset")
 
 
 def _parse_risk_value(field: str, raw: str) -> RiskUpdateInput:
@@ -779,7 +517,6 @@ def _parse_risk_value(field: str, raw: str) -> RiskUpdateInput:
 async def _send_dashboard_after_message(
     menu: MenuEngine,
     bot: Bot,
-    message: Message,
     context: UserContext,
 ) -> None:
     await menu.open(
@@ -788,3 +525,11 @@ async def _send_dashboard_after_message(
         chat_id=context.chat_id,
         view=await menu.dashboard(context.user_id),
     )
+
+
+__all__ = [
+    "_ADMIN_CONFIRM_HANDLERS",
+    "_parse_risk_preset",
+    "_parse_risk_value",
+    "create_settings_router",
+]
