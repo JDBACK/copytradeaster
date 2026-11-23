@@ -36,7 +36,9 @@ def normalize_margin_type(value: str | None) -> str | None:
 
 
 def format_money(value: Decimal, *, strip_zeros: bool = True) -> str:
-    """Format a Decimal without scientific notation, normalizing zero to '0'."""
+    """Format a finite Decimal without scientific notation, normalizing zero to '0'."""
+    if not value.is_finite():
+        raise ValueError("money value must be finite")
     if value == 0:
         return "0"
     text = format(value, "f")
