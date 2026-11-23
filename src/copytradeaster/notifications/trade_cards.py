@@ -8,12 +8,21 @@ result signs, no invented units or links: a missing fact omits its line.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from copytradeaster.storage.events import UserEvent
 
 _OPEN_TRADE_ACTION = "open_trade"
+_SKIP_FLAT_REASON = "INTENTIONAL_FLAT"
+
+_RESULT_LINE_PREFIXES: tuple[str, ...] = (
+    "PnL до комиссий",
+    "Итог сделки",
+    "Итог уточняется",
+    "Результат уточняется",
+)
 
 # Engine skip codes turn into plain copy here: the feed is read by the owner, and
 # a raw enum (``STALE_MASTER``) means nothing outside the code.  ``INTENTIONAL_FLAT``
@@ -39,11 +48,14 @@ _SKIP_REASON_COPY: dict[str, str] = {
     "MARGIN_TYPE_MISMATCH": "режим маржи отличается; увеличение позиции остановлено",
 }
 
-_SKIP_FLAT_REASON = "INTENTIONAL_FLAT"
 
-
-def _num(value: Any) -> str | None:
-    """Canonical fact string with thousands grouping; None stays missing."""
+def format_grouped_decimal(
+    value: Any,
+    *,
+    decimal_sep: str = ",",
+    max_decimals: int | None = None,
+) -> str | None:
+    """Format finite Decimals with space thousands separators; None on missing/non-finite."""
     if value is None:
         return None
     text = str(value).strip()
@@ -57,13 +69,22 @@ def _num(value: Any) -> str | None:
         return None
     if dec == dec.to_integral_value():
         grouped = f"{int(dec):,}".replace(",", " ")
+    elif max_decimals is not None:
+        grouped = f"{dec:,.{max_decimals}f}".replace(",", " ")
+        if "." in grouped:
+            grouped = grouped.rstrip("0").rstrip(".")
     else:
         raw = format(dec, "f")
         head, _, tail = raw.partition(".")
         sign = "-" if dec < 0 else ""
         grouped = sign + f"{abs(int(head)):,}".replace(",", " ") + "." + tail
         grouped = grouped.rstrip("0").rstrip(".")
-    return grouped.replace(".", ",")
+    return grouped.replace(".", decimal_sep)
+
+
+def _num(value: Any) -> str | None:
+    """Canonical Russian fact string with thousands grouping; None stays missing."""
+    return format_grouped_decimal(value, decimal_sep=",")
 
 
 def _side_suffix(facts: dict[str, Any]) -> str:
@@ -108,134 +129,6 @@ def _slot_word(slot: Any) -> str:
     return "Тейк-профит" if str(slot) == "take_profit" else "Стоп"
 
 
-def format_user_event(
-    event: UserEvent,
-    *,
-    quantity_asset: str | None = None,
-    money: Any | None = None,
-) -> str:
-    """Render one stored user event as Russian plain text.
-
-    ``quantity_asset`` supplies the base-asset unit when the caller knows
-    it (service layer); without it quantities render unitless rather than
-    guessed. ``money`` is the optional proven :class:`EpisodeMoneyView` of the
-    event's episode: a closed trade prints one net result when every cost is
-    proven, and says so when they are not — never a gross figure the reader
-    would take for final. Raises ValueError on an unknown kind.
-    """
-    facts = dict(event.facts)
-    quantity_asset = quantity_asset or facts.get("quantity_asset")
-    symbol = str(facts.get("symbol") or "—")
-    kind = event.kind
-    if kind == "POSITION_OPENED":
-        lines = [f"Открыта {symbol}{_side_suffix(facts)}"]
-        qty = _with_asset(_num(facts.get("entry_qty")), quantity_asset)
-        if qty is not None:
-            lines.append(f"Объём: {qty}")
-        price = _num(facts.get("entry_price"))
-        if price is not None:
-            lines.append(f"Средняя цена исполнения: {price}")
-        return "\n".join(lines)
-    if kind == "POSITION_INCREASED":
-        lines = [f"Увеличена {symbol}{_side_suffix(facts)}"]
-        qty = _with_asset(_num(facts.get("added_qty")), quantity_asset)
-        price = _num(facts.get("price"))
-        if qty is not None and price is not None:
-            lines.append(f"Добавлено: {qty} по {price}")
-        elif qty is not None:
-            lines.append(f"Добавлено: {qty}")
-        remaining = _with_asset(_num(facts.get("remaining_qty")), quantity_asset)
-        if remaining is not None:
-            lines.append(f"Осталось: {remaining}")
-        return "\n".join(lines)
-    if kind == "POSITION_REDUCED":
-        lines = [f"Сокращена {symbol}{_side_suffix(facts)}"]
-        qty = _with_asset(_num(facts.get("closed_qty")), quantity_asset)
-        price = _num(facts.get("close_price"))
-        if qty is not None and price is not None:
-            lines.append(f"Закрыто: {qty} по {price}")
-        elif qty is not None:
-            lines.append(f"Закрыто: {qty}")
-        remaining = _with_asset(_num(facts.get("remaining_qty")), quantity_asset)
-        if remaining is not None:
-            lines.append(f"Осталось: {remaining}")
-        gross = _num(facts.get("realized_gross"))
-        if gross is not None:
-            # The closed share keeps its own gross: an episode-level net would
-            # also absorb the entry costs of the still-open remainder.
-            lines.append(f"PnL закрытой части: {gross} USDT до комиссий")
-        return "\n".join(lines)
-    if kind == "POSITION_CLOSED":
-        lines = [f"Закрыта {symbol}{_side_suffix(facts)}"]
-        entry = _num(facts.get("entry_price"))
-        if entry is not None:
-            lines.append(f"Средний вход: {entry}")
-        exit_price = _num(facts.get("exit_price"))
-        if exit_price is not None:
-            lines.append(f"Средний выход: {exit_price}")
-        # One result per trade: the proven net replaces the gross headline, and
-        # an unproven composition says so instead of printing gross as final.
-        if money is not None and getattr(money, "result_state", None) == "net_complete":
-            net = _num(getattr(money, "net", None))
-            if net is not None:
-                lines.append(f"Итог сделки: {net} USDT")
-        elif money is not None:
-            lines.append("Итог уточняется: начисления ещё сверяются")
-        else:
-            gross = _num(facts.get("realized_gross"))
-            if gross is not None:
-                lines.append(f"PnL до комиссий: {gross} USDT")
-            else:
-                lines.append("Результат уточняется")
-        duration = _duration(facts.get("duration_ms"))
-        if duration is not None:
-            lines.append(f"В позиции: {duration}")
-        return "\n".join(lines)
-    if kind in ("PROTECTION_SET", "PROTECTION_CHANGED", "PROTECTION_UNCONFIRMED"):
-        slot = _slot_word(facts.get("slot"))
-        if kind == "PROTECTION_SET":
-            price = _num(facts.get("new_price"))
-            suffix = f": {price}" if price is not None else ""
-            return f"{slot} {symbol} установлен{suffix}"
-        if kind == "PROTECTION_CHANGED":
-            old = _num(facts.get("old_price"))
-            new = _num(facts.get("new_price"))
-            if old is not None and new is not None:
-                return f"{slot} {symbol} изменён: {old} → {new}"
-            if new is not None:
-                return f"{slot} {symbol} изменён: {new}"
-            return f"{slot} {symbol} изменён"
-        return f"{slot} {symbol} не подтверждён"
-    if kind == "RISK_CHANGED":
-        new = _percent(facts.get("risk_percent"))
-        old = _percent(facts.get("previous_percent"))
-        if new is not None and old is not None:
-            return f"Риск на сделку изменён: {old} → {new}"
-        if new is not None:
-            return f"Риск на сделку: {new}"
-        return "Риск на сделку изменён"
-    if kind == "COPY_PAUSED":
-        return "Копирование приостановлено. Открытые позиции и защита продолжают работать."
-    if kind == "COPY_RESUMED":
-        return "Копирование возобновлено."
-    if kind == "CONNECTIVITY_LOST":
-        return "Связь с биржей потеряна. Проверяем состояние позиций."
-    if kind == "CONNECTIVITY_RESTORED":
-        return "Связь с биржей восстановлена."
-    if kind == "HISTORY_CORRECTED":
-        return "История сделки уточнена. Откройте детали для актуального результата."
-    if kind == "ENTRY_SKIPPED":
-        reason = str(facts.get("reason") or "").strip()
-        if reason == _SKIP_FLAT_REASON:
-            return f"Фиксация позиции {symbol}{_paren_side(facts)}"
-        lines = [f"Вход {symbol}{_paren_side(facts)} пропущен"]
-        reason_copy = _SKIP_REASON_COPY.get(reason)
-        if reason_copy is not None:
-            lines.append(f"Причина: {reason_copy}")
-        return "\n".join(lines)
-    raise ValueError(f"unsupported user event kind: {kind!r}")
-
-
 def _percent(value: Any) -> str | None:
     """Fraction fact (0.02) becomes a Russian percent (2,0%)."""
     if value is None:
@@ -244,6 +137,8 @@ def _percent(value: Any) -> str | None:
         dec = Decimal(str(value)) * 100
     except (InvalidOperation, ValueError):
         return str(value)
+    if not dec.is_finite():
+        return None
     text = format(dec, "f")
     if "." in text:
         text = text.rstrip("0")
@@ -254,8 +149,214 @@ def _percent(value: Any) -> str | None:
     return text.replace(".", ",") + "%"
 
 
+def _symbol(facts: dict[str, Any]) -> str:
+    return str(facts.get("symbol") or "—")
+
+
+def _fmt_opened(facts: dict[str, Any], quantity_asset: str | None, _money: Any | None) -> str:
+    lines = [f"Открыта {_symbol(facts)}{_side_suffix(facts)}"]
+    qty = _with_asset(_num(facts.get("entry_qty")), quantity_asset)
+    if qty is not None:
+        lines.append(f"Объём: {qty}")
+    price = _num(facts.get("entry_price"))
+    if price is not None:
+        lines.append(f"Средняя цена исполнения: {price}")
+    return "\n".join(lines)
+
+
+def _fmt_increased(facts: dict[str, Any], quantity_asset: str | None, _money: Any | None) -> str:
+    lines = [f"Увеличена {_symbol(facts)}{_side_suffix(facts)}"]
+    qty = _with_asset(_num(facts.get("added_qty")), quantity_asset)
+    price = _num(facts.get("price"))
+    if qty is not None and price is not None:
+        lines.append(f"Добавлено: {qty} по {price}")
+    elif qty is not None:
+        lines.append(f"Добавлено: {qty}")
+    remaining = _with_asset(_num(facts.get("remaining_qty")), quantity_asset)
+    if remaining is not None:
+        lines.append(f"Осталось: {remaining}")
+    return "\n".join(lines)
+
+
+def _fmt_reduced(facts: dict[str, Any], quantity_asset: str | None, _money: Any | None) -> str:
+    lines = [f"Сокращена {_symbol(facts)}{_side_suffix(facts)}"]
+    qty = _with_asset(_num(facts.get("closed_qty")), quantity_asset)
+    price = _num(facts.get("close_price"))
+    if qty is not None and price is not None:
+        lines.append(f"Закрыто: {qty} по {price}")
+    elif qty is not None:
+        lines.append(f"Закрыто: {qty}")
+    remaining = _with_asset(_num(facts.get("remaining_qty")), quantity_asset)
+    if remaining is not None:
+        lines.append(f"Осталось: {remaining}")
+    gross = _num(facts.get("realized_gross"))
+    if gross is not None:
+        lines.append(f"PnL закрытой части: {gross} USDT до комиссий")
+    return "\n".join(lines)
+
+
+def _closed_result_line(facts: dict[str, Any], money: Any | None) -> str:
+    if money is not None and getattr(money, "result_state", None) == "net_complete":
+        net = _num(getattr(money, "net", None))
+        if net is not None:
+            return f"Итог сделки: {net} USDT"
+    elif money is not None:
+        issues = tuple(getattr(money, "issues", ()) or ())
+        if "non_usdt_cost" not in issues:
+            return "Итог уточняется: начисления ещё сверяются"
+    raw_gross = facts.get("realized_gross")
+    if raw_gross is None and money is not None:
+        raw_gross = getattr(money, "gross", None)
+    gross = _num(raw_gross)
+    if gross is not None:
+        return f"PnL до комиссий: {gross} USDT"
+    return "Результат уточняется"
+
+
+def _fmt_closed(facts: dict[str, Any], _quantity_asset: str | None, money: Any | None) -> str:
+    lines = [f"Закрыта {_symbol(facts)}{_side_suffix(facts)}"]
+    entry = _num(facts.get("entry_price"))
+    if entry is not None:
+        lines.append(f"Средний вход: {entry}")
+    exit_price = _num(facts.get("exit_price"))
+    if exit_price is not None:
+        lines.append(f"Средний выход: {exit_price}")
+    lines.append(_closed_result_line(facts, money))
+    duration = _duration(facts.get("duration_ms"))
+    if duration is not None:
+        lines.append(f"В позиции: {duration}")
+    return "\n".join(lines)
+
+
+def _fmt_protection_set(facts: dict[str, Any], _asset: str | None, _money: Any | None) -> str:
+    slot = _slot_word(facts.get("slot"))
+    price = _num(facts.get("new_price"))
+    suffix = f": {price}" if price is not None else ""
+    return f"{slot} {_symbol(facts)} установлен{suffix}"
+
+
+def _fmt_protection_changed(facts: dict[str, Any], _asset: str | None, _money: Any | None) -> str:
+    slot = _slot_word(facts.get("slot"))
+    old = _num(facts.get("old_price"))
+    new = _num(facts.get("new_price"))
+    if old is not None and new is not None:
+        return f"{slot} {_symbol(facts)} изменён: {old} → {new}"
+    if new is not None:
+        return f"{slot} {_symbol(facts)} изменён: {new}"
+    return f"{slot} {_symbol(facts)} изменён"
+
+
+def _fmt_protection_unconfirmed(
+    facts: dict[str, Any], _asset: str | None, _money: Any | None
+) -> str:
+    return f"{_slot_word(facts.get('slot'))} {_symbol(facts)} не подтверждён"
+
+
+def _fmt_risk_changed(facts: dict[str, Any], _asset: str | None, _money: Any | None) -> str:
+    new = _percent(facts.get("risk_percent"))
+    old = _percent(facts.get("previous_percent"))
+    if new is not None and old is not None:
+        return f"Риск на сделку изменён: {old} → {new}"
+    if new is not None:
+        return f"Риск на сделку: {new}"
+    return "Риск на сделку изменён"
+
+
+def _fmt_entry_skipped(facts: dict[str, Any], _asset: str | None, _money: Any | None) -> str:
+    reason = str(facts.get("reason") or "").strip()
+    if reason == _SKIP_FLAT_REASON:
+        return f"Фиксация позиции {_symbol(facts)}{_paren_side(facts)}"
+    lines = [f"Вход {_symbol(facts)}{_paren_side(facts)} пропущен"]
+    reason_copy = _SKIP_REASON_COPY.get(reason)
+    if reason_copy is not None:
+        lines.append(f"Причина: {reason_copy}")
+    return "\n".join(lines)
+
+
+def _static_formatter(text: str) -> Callable[[dict[str, Any], str | None, Any | None], str]:
+    def _render(_facts: dict[str, Any], _asset: str | None, _money: Any | None) -> str:
+        return text
+
+    return _render
+
+
+_EVENT_FORMATTERS: dict[str, Callable[[dict[str, Any], str | None, Any | None], str]] = {
+    "POSITION_OPENED": _fmt_opened,
+    "POSITION_INCREASED": _fmt_increased,
+    "POSITION_REDUCED": _fmt_reduced,
+    "POSITION_CLOSED": _fmt_closed,
+    "PROTECTION_SET": _fmt_protection_set,
+    "PROTECTION_CHANGED": _fmt_protection_changed,
+    "PROTECTION_UNCONFIRMED": _fmt_protection_unconfirmed,
+    "RISK_CHANGED": _fmt_risk_changed,
+    "COPY_PAUSED": _static_formatter(
+        "Копирование приостановлено. Открытые позиции и защита продолжают работать."
+    ),
+    "COPY_RESUMED": _static_formatter("Копирование возобновлено."),
+    "CONNECTIVITY_LOST": _static_formatter("Связь с биржей потеряна. Проверяем состояние позиций."),
+    "CONNECTIVITY_RESTORED": _static_formatter("Связь с биржей восстановлена."),
+    "HISTORY_CORRECTED": _static_formatter(
+        "История сделки уточнена. Откройте детали для актуального результата."
+    ),
+    "ENTRY_SKIPPED": _fmt_entry_skipped,
+}
+
+
+def format_user_event(
+    event: UserEvent,
+    *,
+    quantity_asset: str | None = None,
+    money: Any | None = None,
+) -> str:
+    """Render one stored user event as Russian plain text."""
+    formatter = _EVENT_FORMATTERS.get(event.kind)
+    if formatter is None:
+        raise ValueError(f"unsupported user event kind: {event.kind!r}")
+    facts = dict(event.facts)
+    asset = quantity_asset or facts.get("quantity_asset")
+    return formatter(facts, asset, money)
+
+
+def rewrite_closed_card_with_net(stored_text: str, money: Any) -> str | None:
+    """Replace any pending/gross/prior result line with one formatted net-PnL line.
+
+    Strips all four result-line prefixes (``PnL до комиссий``, ``Итог сделки``,
+    ``Итог уточняется``, ``Результат уточняется``), formats ``money.net`` via
+    :func:`_num`, and preserves card ordering by inserting the net result line
+    immediately before ``В позиции:`` when present. Returns ``None`` when
+    ``money`` is not proven ``net_complete`` or ``stored_text`` has no body.
+    """
+    if money is None or getattr(money, "result_state", None) != "net_complete":
+        return None
+    net = _num(getattr(money, "net", None))
+    if net is None:
+        return None
+    kept = [line for line in stored_text.splitlines() if not line.startswith(_RESULT_LINE_PREFIXES)]
+    if not kept:
+        return None
+    net_line = f"Итог сделки: {net} USDT"
+    insert_at = next(
+        (idx for idx, line in enumerate(kept) if line.startswith("В позиции:")),
+        len(kept),
+    )
+    kept.insert(insert_at, net_line)
+    return "\n".join(kept)
+
+
 def event_notification_action(kind: str) -> str | None:
     """Typed keyboard action for an event kind; trade opens link the trade."""
     if kind in ("POSITION_OPENED", "POSITION_INCREASED", "POSITION_REDUCED", "POSITION_CLOSED"):
         return _OPEN_TRADE_ACTION
     return None
+
+
+__all__ = [
+    "_EVENT_FORMATTERS",
+    "_RESULT_LINE_PREFIXES",
+    "_SKIP_REASON_COPY",
+    "_num",
+    "event_notification_action",
+    "format_grouped_decimal",
+    "format_user_event",
+    "rewrite_closed_card_with_net",
+]

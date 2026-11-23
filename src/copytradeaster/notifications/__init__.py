@@ -17,6 +17,7 @@ from copytradeaster.notifications.router import NotificationRouter
 from copytradeaster.notifications.trade_cards import (
     event_notification_action,
     format_user_event,
+    rewrite_closed_card_with_net,
 )
 from copytradeaster.notifications.worker import TelegramOutboxWorker
 
@@ -37,4 +38,5 @@ __all__ = [
     "format_skip_reason",
     "format_user_event",
     "notify",
+    "rewrite_closed_card_with_net",
 ]

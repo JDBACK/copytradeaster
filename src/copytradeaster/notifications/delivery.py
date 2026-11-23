@@ -229,17 +229,22 @@ async def _commit_batch(
         state = await cursor.fetchone()
         await cursor.close()
         committed_seq = int(state["scanned_seq"]) if state is not None else 0
-        for row in due_rows:
-            if int(row["user_event_seq"]) <= committed_seq:
-                continue  # A toggle or another committed sweep already consumed it.
+        pending_rows = [row for row in due_rows if int(row["user_event_seq"]) > committed_seq]
+        eligible_users: set[int] = set()
+        if pending_rows:
+            candidate_ids = sorted({int(row["telegram_user_id"]) for row in pending_rows})
+            placeholders = ",".join("?" for _ in candidate_ids)
             cursor = await conn.execute(
-                "SELECT 1 FROM telegram_users WHERE telegram_user_id=? AND account_id=? "
-                "AND notifications_enabled=1 AND blocked_at IS NULL",
-                (row["telegram_user_id"], scope.account_id),
+                "SELECT telegram_user_id FROM telegram_users "
+                f"WHERE account_id=? AND access_enabled=1 AND notifications_enabled=1 "
+                f"AND blocked_at IS NULL AND telegram_user_id IN ({placeholders})",
+                (scope.account_id, *candidate_ids),
             )
-            eligible = await cursor.fetchone()
+            eligible_rows = await cursor.fetchall()
             await cursor.close()
-            if eligible is None:
+            eligible_users = {int(found["telegram_user_id"]) for found in eligible_rows}
+        for row in pending_rows:
+            if int(row["telegram_user_id"]) not in eligible_users:
                 continue
             # Pure value mapping shared with the live outbox path, so the row
             # shape stays identical by construction (see repositories).

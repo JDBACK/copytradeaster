@@ -87,6 +87,7 @@ class TelegramOutboxWorker:
         trade_links_enabled: bool = False,
         user_events_only: bool = False,
         maintenance_interval: float = 3600.0,
+        lease_recovery_interval: float = 5.0,
         user_event_renderer: UserEventRenderer | None = None,
     ) -> None:
         if bot is None and sender is None:
@@ -99,8 +100,8 @@ class TelegramOutboxWorker:
             raise ValueError("pacing and retry delays cannot be negative")
         if drain_timeout <= 0:
             raise ValueError("drain_timeout must be positive")
-        if maintenance_interval <= 0:
-            raise ValueError("maintenance_interval must be positive")
+        if maintenance_interval <= 0 or lease_recovery_interval <= 0:
+            raise ValueError("maintenance_interval and lease_recovery_interval must be positive")
         if outbox is None or users is None:
             if db is None:
                 raise ValueError("db is required when repositories are not supplied")
@@ -127,6 +128,7 @@ class TelegramOutboxWorker:
         self._retry_jitter = retry_jitter
         self._drain_timeout = drain_timeout
         self._maintenance_interval = maintenance_interval
+        self._lease_recovery_interval = lease_recovery_interval
         self._user_event_renderer = user_event_renderer
         self._stop_event = asyncio.Event()
         self._lifecycle_lock = asyncio.Lock()
@@ -154,7 +156,30 @@ class TelegramOutboxWorker:
             self._tasks.append(
                 asyncio.create_task(self._maintenance_loop(), name=f"{self._worker_id}-maint")
             )
+            self._tasks.append(
+                asyncio.create_task(
+                    self._lease_recovery_loop(), name=f"{self._worker_id}-lease-recovery"
+                )
+            )
             self._started = True
+
+    async def _lease_recovery_loop(self) -> None:
+        """Periodic stale-lease recovery on a single bounded cadence (avoids idle write churn)."""
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(self._stop_event.wait()),
+                    timeout=self._lease_recovery_interval,
+                )
+            except TimeoutError:
+                try:
+                    await self._outbox.recover_expired()
+                except Exception:  # noqa: BLE001 - recovery must not kill delivery
+                    log.exception("outbox lease recovery tick failed")
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("outbox lease recovery loop failed")
 
     async def _maintenance_loop(self) -> None:
         """Hourly bounded terminal cleanup; a long-lived process must not
@@ -255,7 +280,6 @@ class TelegramOutboxWorker:
         worker_id = f"{self._worker_id}:{index}"
         while not self._stop_event.is_set():
             try:
-                await self._outbox.recover_expired()
                 row = await self._outbox.claim_one(
                     worker_id,
                     lease_seconds=self._lease_seconds,
@@ -308,7 +332,18 @@ class TelegramOutboxWorker:
             return
         user_id = int(row["telegram_user_id"])
         active = await self._users.notification_recipients(telegram_user_ids=[user_id])
-        if not active:
+        eligible = [
+            recipient
+            for recipient in active
+            if (
+                bool(recipient["access_enabled"])
+                if "access_enabled" in (recipient.keys() if hasattr(recipient, "keys") else ())
+                else True
+            )
+            and bool(recipient["notifications_enabled"])
+            and recipient["blocked_at"] is None
+        ]
+        if not eligible:
             await self._outbox.fail(row["id"], "recipient_disabled", worker_id)
             return
         chat_id = int(row["chat_id"])

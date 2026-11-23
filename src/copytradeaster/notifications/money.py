@@ -84,6 +84,3 @@ class SqliteEpisodeMoneyReader:
 
 
 __all__ = ["EpisodeMoneyReader", "SqliteEpisodeMoneyReader"]
-
-
-__all__ = ["EpisodeMoneyReader", "SqliteEpisodeMoneyReader"]
