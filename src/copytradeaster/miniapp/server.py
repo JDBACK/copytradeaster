@@ -31,6 +31,7 @@ from copytradeaster.miniapp.transport import (
     create_rate_limit_middleware,
     create_request_validation_middleware,
     create_security_headers_middleware,
+    create_security_headers_prepare_hook,
 )
 from copytradeaster.miniapp.ws import build_ws_handlers
 
@@ -62,6 +63,7 @@ def create_miniapp_app(
             create_rate_limit_middleware(settings, limiter),
         ],
     )
+    app.on_response_prepare.append(create_security_headers_prepare_hook(settings))
     app.router.add_post("/miniapp/api/session", reads["session"])
     app.router.add_post("/miniapp/api/live-ticket", ws["live_ticket"])
     app.router.add_get("/miniapp/api/live", ws["live_socket"])

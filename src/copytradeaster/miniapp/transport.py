@@ -602,8 +602,10 @@ def _apply_security_headers(
     request: web.Request,
     response: web.StreamResponse,
     settings: Settings,
+    *,
+    in_prepare_hook: bool = False,
 ) -> None:
-    if response.prepared:
+    if response.prepared and not in_prepare_hook:
         return
     headers = response.headers
     headers["X-Content-Type-Options"] = "nosniff"
@@ -640,6 +642,15 @@ def create_security_headers_middleware(settings: Settings) -> Any:
         return response
 
     return security_headers
+
+
+def create_security_headers_prepare_hook(settings: Settings) -> Any:
+    """Re-apply security headers once FileResponse/HTTPException finalizes status."""
+
+    async def on_response_prepare(request: web.Request, response: web.StreamResponse) -> None:
+        _apply_security_headers(request, response, settings, in_prepare_hook=True)
+
+    return on_response_prepare
 
 
 def create_request_validation_middleware(settings: Settings) -> Any:
@@ -722,6 +733,7 @@ __all__ = [
     "create_rate_limit_middleware",
     "create_request_validation_middleware",
     "create_security_headers_middleware",
+    "create_security_headers_prepare_hook",
     "has_proxy_headers",
     "host_matches_allowlist",
     "is_loopback_host",
