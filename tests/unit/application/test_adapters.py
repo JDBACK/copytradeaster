@@ -617,3 +617,80 @@ async def test_onboarding_activation_failure_surfaces_as_typed_error(database):
     with pytest.raises(LeverageError):
         await adapter._activate("tg-7")
     assert len(manager.calls) == first_calls + 1
+
+
+def _hedge_state(pos_side: PosSide, qty: str) -> AccountState:
+    key = PositionKey("SOLUSDT", pos_side)
+    position = PositionState(
+        key=key,
+        qty=Decimal(qty),
+        entry_price=150,
+        leverage=5,
+        mark_price=150,
+        liquidation_price=0,
+    )
+    return AccountState("tg-7", 100, {key: position}, [{"client_order_id": "ct-managed"}])
+
+
+async def test_resume_safety_accepts_and_bounds_hedge_long_and_short(database):
+    """B3: HEDGE SHORT positions have negative qty/target and must resume safely."""
+    credentials = SqliteCredentials(database, bytes.fromhex("11" * 32))
+    app = _App(database, _settings(), credentials)
+    adapter = AppStage2RuntimeAdapter(app)
+    for pos_side, target_qty in (("LONG", "2"), ("SHORT", "-2")):
+        await database.execute_write(
+            "INSERT INTO sync_basis(account_id, symbol, pos_side, master_ref_abs, revision, "
+            "issued_target, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "tg-7",
+                "SOLUSDT",
+                pos_side,
+                "1",
+                1,
+                json.dumps({"qty": target_qty, "stop_price": None}),
+                "2026-08-24T00:00:00+00:00",
+            ),
+        )
+
+    # HEDGE LONG valid exact & smaller; oversized & wrong-sign rejected.
+    await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.LONG, "2"))
+    await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.LONG, "1"))
+    with pytest.raises(RuntimeError, match="exceeds issued target"):
+        await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.LONG, "2.5"))
+    with pytest.raises(RuntimeError, match="exceeds issued target"):
+        await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.LONG, "-1"))
+
+    # HEDGE SHORT valid exact & smaller magnitude; oversized & wrong-sign rejected.
+    await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.SHORT, "-2"))
+    await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.SHORT, "-1"))
+    with pytest.raises(RuntimeError, match="exceeds issued target"):
+        await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.SHORT, "-2.5"))
+    with pytest.raises(RuntimeError, match="exceeds issued target"):
+        await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.SHORT, "1"))
+
+    # Zero target fails closed for HEDGE SHORT too.
+    await database.execute_write(
+        "UPDATE sync_basis SET issued_target=? WHERE account_id=? AND pos_side='SHORT'",
+        (json.dumps({"qty": "0", "stop_price": None}), "tg-7"),
+    )
+    with pytest.raises(RuntimeError, match="exceeds issued target"):
+        await adapter.validate_resume_safety("tg-7", _hedge_state(PosSide.SHORT, "-1"))
+
+
+async def test_pause_global_and_entries_drain_master_deltas_when_present(database):
+    """Seam E (S2): pause_global/pause_entries drain app master deltas when exposed."""
+    credentials = SqliteCredentials(database, bytes.fromhex("11" * 32))
+    app = _App(database, _settings(), credentials)
+    drained: list[str] = []
+
+    async def drain_master_deltas() -> None:
+        drained.append("drained")
+
+    app.drain_master_deltas = drain_master_deltas  # type: ignore[attr-defined]
+    adapter = AppStage2RuntimeAdapter(app)
+
+    await adapter.pause_global()
+    await adapter.pause_entries()
+    await adapter.pause_account("tg-7")
+    assert drained == ["drained", "drained", "drained"]
+    assert "close" in app.coordinator.events

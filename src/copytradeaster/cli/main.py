@@ -1,29 +1,47 @@
 """CLI: init-db, import-wallet, approve-builder, run-bot, status, reconcile,
-pause/resume, emergency-close-all."""
+pause/resume, emergency-close-all, prove-builder-fee, backfill-income."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import json
-import sqlite3
 import sys
+import time
+from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
-from copytradeaster.application.control import (
-    EmergencyController,
-    EmergencyReport,
-)
+from copytradeaster.application.control import EmergencyController, EmergencyReport
 from copytradeaster.application.control import build_close_plan as _build_close_plan
+from copytradeaster.cli.telegram_users import (
+    telegram_user_add,
+    telegram_user_list,
+    telegram_user_set_blocked,
+)
+from copytradeaster.cli.wallet import approve_builder, import_wallet, parse_wallet_file
 from copytradeaster.config import Settings
-from copytradeaster.logging_utils import redact
-from copytradeaster.storage.repositories import NonceStore, SettingsRepo, TelegramUserRepo
+from copytradeaster.storage.database import Database
+from copytradeaster.storage.history import HistoryScope
+from copytradeaster.storage.repositories import AccountRepo, SettingsRepo
+
+CommandHandler = Callable[[argparse.Namespace], Awaitable[int]]
+
+
+def _disable_core_dumps() -> None:
+    """Best-effort RLIMIT_CORE=0 hardening so process crashes never dump secrets."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, OSError, ValueError):
+        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="copytradeaster",
-        description="AsterDex V3 copy-trade bot: core engine and Telegram runtime (testnet)",
+        description="AsterDex V3 copy-trade bot: core engine and Telegram runtime",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -44,15 +62,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     telegram_user_sub.add_parser("list", help="list safe Telegram allowlist fields")
     for action, help_text in (
-        ("block", "block Telegram notifications for one user"),
-        ("unblock", "restore Telegram notifications for one user"),
+        ("block", "revoke Telegram access and notifications for one user"),
+        ("unblock", "restore Telegram access and notifications for one user"),
     ):
         p_action = telegram_user_sub.add_parser(action, help=help_text)
         p_action.add_argument("user_id", help="positive numeric Telegram user ID")
 
     p_import = sub.add_parser("import-wallet", help="import wallet.txt blocks")
     p_import.add_argument("file", type=Path)
-    p_import.add_argument("--wipe", action="store_true", help="replace credentials")
+    p_import.add_argument("--wipe", action="store_true", help="replace credentials and address")
 
     p_approve = sub.add_parser("approve-builder", help="approveAgent+approveBuilder run")
     p_approve.add_argument("--accounts", default="all", help="all or comma-separated IDs")
@@ -88,6 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    _disable_core_dumps()
     parser = build_parser()
     args = parser.parse_args()
     try:
@@ -100,381 +119,58 @@ def main() -> int:
         return 1
 
 
-async def _dispatch(args) -> int:
-    if args.command == "init-db":
-        return await _init_db()
-    if args.command == "telegram-user":
-        if args.telegram_user_action == "add":
-            return await _telegram_user_add(args.user_id, args.chat_id)
-        if args.telegram_user_action == "list":
-            return await _telegram_user_list()
-        if args.telegram_user_action == "block":
-            return await _telegram_user_set_blocked(args.user_id, blocked=True)
-        if args.telegram_user_action == "unblock":
-            return await _telegram_user_set_blocked(args.user_id, blocked=False)
-        print("error: unknown telegram-user action", file=sys.stderr)
+async def _dispatch(args: argparse.Namespace) -> int:
+    handler = COMMAND_DISPATCH.get(args.command)
+    if handler is None:
+        print(f"unknown command {args.command}", file=sys.stderr)
         return 2
-    if args.command == "import-wallet":
-        return await _import_wallet(args.file, wipe=args.wipe)
-    if args.command == "approve-builder":
-        return await _approve_builder(args.accounts, args.max_fee_rate)
-    if args.command == "run":
-        return await _run()
-    if args.command == "run-bot":
-        return await _run_bot()
-    if args.command == "status":
-        return await _status()
-    if args.command == "reconcile":
-        return await _reconcile(args.account)
-    if args.command == "pause":
-        return await _set_pause(True)
-    if args.command == "resume":
-        return await _set_pause(False)
-    if args.command == "emergency-close-all":
-        if not args.yes:
-            print("refusing without --yes", file=sys.stderr)
-            return 2
-        return await _emergency_close_all()
-    if args.command == "backfill-income":
-        return await _backfill_income(args.account, args.days)
-    if args.command == "prove-builder-fee":
-        if not args.yes:
-            print("refusing without --yes", file=sys.stderr)
-            return 2
-        return await _prove_builder_fee(args.account, args.symbol, args.quantity)
-    print(f"unknown command {args.command}", file=sys.stderr)
-    return 2
+    return await handler(args)
 
 
 def _load_settings() -> Settings:
     return Settings()
 
 
-def _domain_imports():
-    from copytradeaster.domain.models import (
-        ActionKind,
-        ExecutionAction,
-        ExecutionPlan,
-        PosSide,
-        TargetPosition,
-        TargetState,
-    )
-
-    return ActionKind, ExecutionAction, ExecutionPlan, PosSide, TargetPosition, TargetState
-
-
 async def _init_db() -> int:
-    from copytradeaster.storage.database import Database
-
     cfg = _load_settings()
-    db = Database(cfg.db_path)
-    await db.connect()
-    applied = await db.migrate()
-    await db.close()
+    async with Database(cfg.db_path) as db:
+        applied = await db.migrate()
     print(f"database ready at {cfg.db_path} (migrations applied: {applied})")
     return 0
 
 
-# --- Telegram allowlist bootstrap ------------------------------------------------------
-
-
-def _positive_telegram_id(value: object, field: str) -> int:
-    """Normalize a CLI Telegram ID without accepting bools or lossy integers."""
-    if isinstance(value, bool):
-        raise ValueError(f"{field} must be a positive integer")
-    if isinstance(value, int):
-        parsed = value
-    elif isinstance(value, str):
-        text = value.strip()
-        if not text or not text.isdecimal():
-            raise ValueError(f"{field} must be a positive integer")
-        parsed = int(text)
-    else:
-        raise ValueError(f"{field} must be a positive integer")
-    if parsed <= 0:
-        raise ValueError(f"{field} must be a positive integer")
-    return parsed
-
-
-async def _telegram_db():
-    from copytradeaster.storage.database import Database
-
-    cfg = _load_settings()
-    db = Database(cfg.db_path)
-    await db.connect()
-    await db.migrate()
-    return db
-
-
 async def _telegram_user_add(user_id: object, chat_id: object | None = None) -> int:
-    try:
-        telegram_user_id = _positive_telegram_id(user_id, "user_id")
-        requested_chat_id = None if chat_id is None else _positive_telegram_id(chat_id, "chat_id")
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
-    db = await _telegram_db()
-    try:
-        users = TelegramUserRepo(db)
-        current = await users.get(telegram_user_id)
-        if current is None:
-            effective_chat_id = telegram_user_id if requested_chat_id is None else requested_chat_id
-            await users.upsert(
-                telegram_user_id,
-                effective_chat_id,
-                role="USER",
-            )
-            print(f"added telegram user {telegram_user_id} chat_id={effective_chat_id} role=USER")
-            return 0
-
-        # Re-adding an existing identity is deliberately a no-op on ownership,
-        # role, and notification state.  An explicit --chat-id may repair a
-        # changed private chat destination; omission preserves the stored one.
-        effective_chat_id = (
-            int(current["chat_id"]) if requested_chat_id is None else requested_chat_id
-        )
-        notifications_enabled = _telegram_bool_value(
-            current["notifications_enabled"], "notifications"
-        )
-        await users.upsert(
-            telegram_user_id,
-            effective_chat_id,
-            role=str(current["role"]),
-            account_id=current["account_id"],
-            notifications_enabled=notifications_enabled,
-            blocked_at=current["blocked_at"],
-        )
-        print(
-            f"already present telegram user {telegram_user_id} "
-            f"chat_id={effective_chat_id} role={current['role']} "
-            f"account={current['account_id'] or '-'}"
-        )
-        return 0
-    except (ValueError, sqlite3.IntegrityError) as exc:
-        print(f"error: cannot add telegram user {telegram_user_id}: {exc}", file=sys.stderr)
-        return 2
-    finally:
-        await db.close()
+    return await telegram_user_add(user_id, chat_id, load_settings=_load_settings)
 
 
 async def _telegram_user_list() -> int:
-    db = await _telegram_db()
-    try:
-        rows = await db.fetchall(
-            "SELECT telegram_user_id, chat_id, role, account_id, "
-            "notifications_enabled, blocked_at, access_enabled FROM telegram_users "
-            "ORDER BY telegram_user_id"
-        )
-        for row in rows:
-            notifications = _telegram_bool_word(row["notifications_enabled"], "notifications")
-            blocked = "yes" if row["blocked_at"] is not None else "no"
-            print(
-                f"user_id={row['telegram_user_id']} chat_id={row['chat_id']} "
-                f"role={row['role']} account={row['account_id'] or '-'} "
-                f"access={'on' if row['access_enabled'] else 'off'} "
-                f"notifications={notifications} blocked={blocked}"
-            )
-        print(f"telegram users: {len(rows)}")
-        return 0
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        await db.close()
-
-
-def _telegram_bool_word(value: object, field: str) -> str:
-    return "on" if _telegram_bool_value(value, field) else "off"
-
-
-def _telegram_bool_value(value: object, field: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in {0, 1}:
-        return bool(value)
-    if isinstance(value, str) and value in {"0", "1"}:
-        return value == "1"
-    raise ValueError(f"{field} must be stored as 0 or 1")
+    return await telegram_user_list(load_settings=_load_settings)
 
 
 async def _telegram_user_set_blocked(user_id: object, *, blocked: bool) -> int:
-    if not isinstance(blocked, bool):
-        print("error: blocked must be a boolean", file=sys.stderr)
-        return 2
-    try:
-        telegram_user_id = _positive_telegram_id(user_id, "user_id")
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
-    db = await _telegram_db()
-    try:
-        users = TelegramUserRepo(db)
-        current = await users.get(telegram_user_id)
-        if current is None:
-            print(f"error: telegram user {telegram_user_id} not found", file=sys.stderr)
-            return 2
-        currently_blocked = current["blocked_at"] is not None
-        if currently_blocked != blocked:
-            await users.set_notifications_enabled(telegram_user_id, not blocked)
-        print(f"{'blocked' if blocked else 'unblocked'} telegram user {telegram_user_id}")
-        return 0
-    finally:
-        await db.close()
+    return await telegram_user_set_blocked(user_id, blocked=blocked, load_settings=_load_settings)
 
 
-# --- wallet.txt parser ------------------------------------------------------------
-
-
-def parse_wallet_file(path: Path) -> list[dict]:
-    """Blocks separated by blank lines. Fields (case-insensitive):
-    '<label>' (first line), 'evm adress:', 'api wallet adress:', 'privte key:',
-    optional 'main privte key:'. The literal 'adress' typo is part of the format.
-    """
-    text = path.read_text(encoding="utf-8")
-    blocks: list[dict] = []
-    current: dict[str, str] | None = None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        lowered = line.lower()
-        if lowered.startswith("evm adress:") and current is not None:
-            current["user"] = _after_colon(line)
-        elif lowered.startswith("api wallet adress:") and current is not None:
-            current["signer_address"] = _after_colon(line)
-        elif lowered.startswith("main privte key:") and current is not None:
-            current["main_key"] = _after_colon(line)
-        elif lowered.startswith("privte key:") and current is not None:
-            current["signer_key"] = _after_colon(line)
-        else:
-            # a non-field line is the label of a NEW block
-            if current is not None and current.get("signer_key"):
-                blocks.append(current)
-                current = None
-            if current is None:
-                current = {"label": line}
-    if current is not None and current.get("signer_key"):
-        blocks.append(current)
-    return [b for b in blocks if b.get("user") or b.get("signer_key")]
-
-
-def _after_colon(line: str) -> str:
-    return line.split(":", 1)[1].strip()
+async def _dispatch_telegram_user(args: argparse.Namespace) -> int:
+    action = args.telegram_user_action
+    if action == "add":
+        return await _telegram_user_add(args.user_id, args.chat_id)
+    if action == "list":
+        return await _telegram_user_list()
+    if action == "block":
+        return await _telegram_user_set_blocked(args.user_id, blocked=True)
+    if action == "unblock":
+        return await _telegram_user_set_blocked(args.user_id, blocked=False)
+    print("error: unknown telegram-user action", file=sys.stderr)
+    return 2
 
 
 async def _import_wallet(path: Path, wipe: bool = False) -> int:
-    from copytradeaster.credentials.service import SqliteCredentials
-    from copytradeaster.storage.database import Database
-
-    blocks = parse_wallet_file(path)
-    if not blocks:
-        print("no wallet blocks found", file=sys.stderr)
-        return 2
-    cfg = _load_settings()
-    db = Database(cfg.db_path)
-    await db.connect()
-    await db.migrate()
-    creds = SqliteCredentials(db, cfg.encryption_key_bytes())
-    imported = 0
-    for block in blocks:
-        label = block.get("label", "").strip()
-        user = block.get("user", "")
-        signer_key = block.get("signer_key", "")
-        main_key = block.get("main_key")
-        if not (label and user and signer_key):
-            print(f"skip incomplete block {label!r}", file=sys.stderr)
-            continue
-        role = "master" if label.lower().startswith("main") else "follower"
-        account_id = "main" if role == "master" else label
-        if wipe:
-            from copytradeaster.storage.repositories import CredentialRepo
-
-            await db.execute_write("DELETE FROM credentials WHERE account_id=?", (account_id,))
-            del CredentialRepo
-        await creds.import_identity(
-            account_id=account_id,
-            user=user,
-            signer_private_key_hex=signer_key,
-            role=role,
-            label=label,
-            main_private_key_hex=main_key,
-        )
-        signer_address = block.get("signer_address", "")
-        print(
-            f"imported {label}: role={role} user={redact(user)} "
-            f"signer={redact(signer_address or '0x0')} main_key={'yes' if main_key else 'no'}"
-        )
-        imported += 1
-    await db.close()
-    print(f"imported {imported} accounts")
-    return 0 if imported == len(blocks) else 1
-
-
-# --- approve-builder -----------------------------------------------------------------
+    return await import_wallet(path, wipe=wipe, load_settings=_load_settings)
 
 
 async def _approve_builder(accounts: str, max_fee_rate: str | None) -> int:
-    import httpx
-
-    from copytradeaster.aster.management_api import ManagementClient
-    from copytradeaster.aster.rate_limits import RateLimits
-
-    cfg = _load_settings()
-    db_path = cfg.db_path
-    from copytradeaster.storage.database import Database
-
-    db = Database(db_path)
-    await db.connect()
-    await db.migrate()
-    from copytradeaster.credentials.service import SqliteCredentials
-
-    creds = SqliteCredentials(db, cfg.encryption_key_bytes())
-    await creds.load()
-    wanted = None if accounts == "all" else [a.strip() for a in accounts.split(",") if a.strip()]
-    targets = creds.account_ids() if wanted is None else wanted
-    http = httpx.AsyncClient(timeout=httpx.Timeout(15.0))
-    limiter = RateLimits(
-        cfg.weight_limit_per_min, cfg.orders_limit_per_min, cfg.orders_limit_per_10s
-    )
-    client = ManagementClient(
-        http=http,
-        base_url=cfg.rest_base_url,
-        limiter=limiter,
-        identities=creds,
-        keys=creds,
-        nonces=NonceStore(db),
-        cfg=cfg,
-    )
-    failures = 0
-    import time
-
-    expired_ms = int(time.time() * 1000) + 365 * 24 * 3600 * 1000
-    for account_id in targets:
-        if not creds.has_main_key(account_id):
-            print(f"[{account_id}] WARN: no main private key - skipped")
-            failures += 1
-            continue
-        try:
-            resp = await client.approve_agent(
-                account_id,
-                agent_name=cfg.builder_name,
-                expired_ms=expired_ms,
-                with_builder=bool(cfg.builder_address),
-            )
-            print(f"[{account_id}] approveAgent -> {json.dumps(resp)}")
-            resp2 = await client.approve_builder(account_id, max_fee_rate=max_fee_rate)
-            print(f"[{account_id}] approveBuilder -> {json.dumps(resp2)}")
-        except Exception as exc:  # noqa: BLE001 - report and continue
-            print(f"[{account_id}] FAILED: {exc}")
-            failures += 1
-    await http.aclose()
-    await db.close()
-    return 1 if failures else 0
-
-
-# --- run/status/reconcile/pause/close ---------------------------------------------------
+    return await approve_builder(accounts, max_fee_rate, load_settings=_load_settings)
 
 
 async def _run() -> int:
@@ -495,46 +191,52 @@ async def _run_bot() -> int:
 
 
 async def _status() -> int:
-    from copytradeaster.storage.database import Database
-
     cfg = _load_settings()
-    db = Database(cfg.db_path)
-    await db.connect()
-    await db.migrate()
-    settings = SettingsRepo(db)
-    stored_ready = await settings.get_flag("ready")
-    heartbeat_raw = await settings.get_flag("heartbeat_at")
-    heartbeat_at = int(heartbeat_raw) if heartbeat_raw and heartbeat_raw.isdigit() else 0
-    heartbeat_age_ms = max(int(__import__("time").time() * 1000) - heartbeat_at, 0)
-    stale_after_ms = max(2 * cfg.reconcile_interval_s, 30) * 1000
-    fresh = heartbeat_at > 0 and heartbeat_age_ms <= stale_after_ms
-    ready = stored_ready == "true" and fresh
-    runtime_state = "ready" if ready else ("stale" if stored_ready == "true" else "stopped")
-    degraded_active = await settings.get_flag("degraded_active")
-    degraded_reason = await settings.get_flag("degraded_reason")
-    paused = await settings.get_flag("allow_new_entries")
-    print(
-        f"ready={'true' if ready else 'false'} runtime={runtime_state} "
-        f"heartbeat_age_ms={heartbeat_age_ms if heartbeat_at else '-'} "
-        f"degraded={degraded_reason if degraded_active == 'true' else '-'} "
-        f"allow_new_entries={paused if paused is not None else 'true'}"
-    )
-    trades = await db.fetchall("SELECT * FROM copy_trades WHERE status='OPEN' ORDER BY trade_id")
-    for t in trades:
-        print(f"trade #{t['trade_id']} {t['symbol']} {t['pos_side']} opened {t['opened_at']}")
-    commands = await db.fetchall(
-        "SELECT * FROM execution_commands ORDER BY updated_at DESC LIMIT 10"
-    )
-    for c in commands:
+    async with Database(cfg.db_path) as db:
+        await db.migrate()
+        settings = SettingsRepo(db)
+        stored_ready = await settings.get_flag("ready")
+        heartbeat_raw = await settings.get_flag("heartbeat_at")
+        heartbeat_at = int(heartbeat_raw) if heartbeat_raw and heartbeat_raw.isdigit() else 0
+        heartbeat_age_ms = max(int(time.time() * 1000) - heartbeat_at, 0)
+        stale_after_ms = max(2 * cfg.reconcile_interval_s, 30) * 1000
+        fresh = heartbeat_at > 0 and heartbeat_age_ms <= stale_after_ms
+        ready = stored_ready == "true" and fresh
+        runtime_state = "ready" if ready else ("stale" if stored_ready == "true" else "stopped")
+        degraded_active = await settings.get_flag("degraded_active")
+        degraded_reason = await settings.get_flag("degraded_reason")
+        paused = await settings.get_flag("allow_new_entries")
         print(
-            f"cmd {c['command_key']} {c['kind']} {c['status']} "
-            f"attempts={c['attempts']} {c['last_error'] or ''}"
+            f"ready={'true' if ready else 'false'} runtime={runtime_state} "
+            f"heartbeat_age_ms={heartbeat_age_ms if heartbeat_at else '-'} "
+            f"degraded={degraded_reason if degraded_active == 'true' else '-'} "
+            f"allow_new_entries={paused if paused is not None else 'true'}"
         )
-    accounts = await db.fetchall("SELECT id, role, label, enabled FROM accounts ORDER BY id")
-    for a in accounts:
-        print(f"account {a['id']} role={a['role']} enabled={a['enabled']}")
-    await db.close()
+        trades = await db.fetchall(
+            "SELECT * FROM copy_trades WHERE status='OPEN' ORDER BY trade_id"
+        )
+        for t in trades:
+            print(f"trade #{t['trade_id']} {t['symbol']} {t['pos_side']} opened {t['opened_at']}")
+        commands = await db.fetchall(
+            "SELECT * FROM execution_commands ORDER BY updated_at DESC LIMIT 10"
+        )
+        for c in commands:
+            print(
+                f"cmd {c['command_key']} {c['kind']} {c['status']} "
+                f"attempts={c['attempts']} {c['last_error'] or ''}"
+            )
+        accounts = await db.fetchall("SELECT id, role, label, enabled FROM accounts ORDER BY id")
+        for a in accounts:
+            print(f"account {a['id']} role={a['role']} enabled={a['enabled']}")
     return 0
+
+
+async def _load_app_followers(app: Any) -> None:
+    accounts = await app.db.fetchall(
+        "SELECT * FROM accounts WHERE role='follower' AND enabled=1 ORDER BY id"
+    )
+    for row in accounts:
+        await app.follower_registry.publish_new(app.runtime_for_row(row))
 
 
 async def _reconcile(account: str | None) -> int:
@@ -545,11 +247,7 @@ async def _reconcile(account: str | None) -> int:
         await app.db.connect()
         await app.db.migrate()
         await app.credentials.load()
-        accounts = await app.db.fetchall(
-            "SELECT * FROM accounts WHERE role='follower' AND enabled=1 ORDER BY id"
-        )
-        for row in accounts:
-            await app.follower_registry.publish_new(app.runtime_for_row(row))
+        await _load_app_followers(app)
         exchange = await app.master_client.exchange_info(force=True)
         app._filters_cache = exchange.tradable_filters()
         await app.projector.rebuild_full(app.master_client, "main")
@@ -563,18 +261,10 @@ async def _reconcile(account: str | None) -> int:
 
 
 async def _backfill_income(account: str, days: int) -> int:
-    """One resumable pass over income windows the live worker never reaches.
-
-    Testnet and mainnet both allowed: this reads history only, never places an
-    order. The pass stops at the exchange's live 7-day boundary, so it cannot
-    race the running worker.
-    """
-    import time
-
+    """One resumable pass over income windows the live worker never reaches."""
     from copytradeaster.app import App
     from copytradeaster.history.backfill import backfill_income
     from copytradeaster.history.reader import HistoryReader
-    from copytradeaster.storage.history import HistoryScope
 
     if not 1 <= days <= 365:
         print("refusing: --days must be between 1 and 365", file=sys.stderr)
@@ -593,13 +283,7 @@ async def _backfill_income(account: str, days: int) -> int:
         account_id = str(row["id"])
         scope = HistoryScope(account_id, app.cfg.network_profile.name.lower())
         now_ms = int(time.time() * 1000)
-        # The history reader signs with the follower's own credentials; the
-        # registry is populated exactly like `reconcile` does so an unknown
-        # account can never fall back to the master client.
-        for follower in await app.db.fetchall(
-            "SELECT * FROM accounts WHERE role='follower' AND enabled=1 ORDER BY id"
-        ):
-            await app.follower_registry.publish_new(app.runtime_for_row(follower))
+        await _load_app_followers(app)
         reader = HistoryReader(app._client_for(account_id))
         report = await backfill_income(
             reader,
@@ -625,23 +309,16 @@ async def _backfill_income(account: str, days: int) -> int:
 
 
 async def _prove_builder_fee(account: str, symbol: str, quantity: str) -> int:
-    """Measure the Builder fee on a signed testnet account; stamp it only on proof.
-
-    The measurement places real (test-funds) orders, so it is testnet-only and
-    refuses a Builder account that this exchange account has not approved.
-    """
-    from decimal import Decimal as _D
-
+    """Measure the Builder fee on a signed testnet account; stamp it only on proof."""
     from copytradeaster.app import App
     from copytradeaster.history.builder_fee_proof import (
         BuilderFeeProofError,
         measure_builder_fee_policy,
         policy_stamp,
     )
-    from copytradeaster.storage.repositories import AccountRepo
 
     cfg = _load_settings()
-    if "asterdex-testnet" not in cfg.rest_base_url:
+    if not cfg.is_testnet:
         print("refusing: builder-fee proof is a testnet measurement", file=sys.stderr)
         return 2
     builder_address = str(cfg.builder_address or "").strip()
@@ -684,9 +361,9 @@ async def _prove_builder_fee(account: str, symbol: str, quantity: str) -> int:
                 client=client,
                 account_id=account_id,
                 symbol=symbol,
-                quantity=_D(quantity),
+                quantity=Decimal(quantity),
                 builder_address=builder_address,
-                fee_rate=_D(cfg.max_fee_rate),
+                fee_rate=Decimal(cfg.max_fee_rate),
                 hedge=hedge,
             )
         except BuilderFeeProofError as exc:
@@ -711,43 +388,33 @@ async def _prove_builder_fee(account: str, symbol: str, quantity: str) -> int:
 
 
 async def _set_pause(paused: bool) -> int:
-    from copytradeaster.storage.database import Database
-
     cfg = _load_settings()
-    db = Database(cfg.db_path)
-    await db.connect()
-    await db.migrate()
-    settings = SettingsRepo(db)
-    await settings.set_flag("allow_new_entries", "false" if paused else "true")
-    if not paused:
-        # Resume is deliberately explicit: emergency never re-enables entries
-        # by itself, but the operator can do so after inspecting status.
-        await settings.set_flag("emergency_active", "false")
-    await db.close()
+    async with Database(cfg.db_path) as db:
+        await db.migrate()
+        settings = SettingsRepo(db)
+        await settings.set_flag("allow_new_entries", "false" if paused else "true")
+        if not paused:
+            await settings.set_flag("emergency_active", "false")
     print("paused" if paused else "resumed")
     return 0
 
 
 async def _emergency_close_all() -> int:
     from copytradeaster.app import App
+    from copytradeaster.application.adapters import AppEmergencyStateAdapter
 
     app = App(_load_settings())
     try:
         await app.db.connect()
         await app.db.migrate()
         await app.credentials.load()
-        accounts = await app.db.fetchall(
-            "SELECT * FROM accounts WHERE role='follower' AND enabled=1 ORDER BY id"
-        )
-        for row in accounts:
-            await app.follower_registry.publish_new(app.runtime_for_row(row))
+        await _load_app_followers(app)
         exchange = await app.master_client.exchange_info(force=True)
         app._filters_cache = exchange.tradable_filters()
-        state = _CliEmergencyState(app.settings)
         controller = EmergencyController(
             lifecycle_factory=app.follower_lifecycle,
             executor=app.executor,
-            state=state,
+            state=AppEmergencyStateAdapter(app),
         )
         report = await controller.emergency_global(
             follower.account_id for follower in app.followers
@@ -758,26 +425,9 @@ async def _emergency_close_all() -> int:
         await app.stop()
 
 
-def build_close_plan(*args, **kwargs):
+def build_close_plan(*args: Any, **kwargs: Any) -> Any:
     """Compatibility export; implementation lives in application.control."""
     return _build_close_plan(*args, **kwargs)
-
-
-class _CliEmergencyState:
-    def __init__(self, settings: SettingsRepo) -> None:
-        self._settings = settings
-
-    async def pause_account(self, account_id: str) -> None:
-        await self._settings.set_allow_new_entries(account_id, False)
-
-    async def begin_global(self, operation_id: str) -> None:
-        await self._settings.set_flag("emergency_active", "true")
-        await self._settings.set_flag("allow_new_entries", "false")
-        await self._settings.set_flag("emergency_operation_id", operation_id)
-
-    async def record_result(self, report: EmergencyReport) -> None:
-        status = "CONFIRMED" if report.success else "FAILED"
-        await self._settings.set_flag("emergency_last_result", f"{status}:{report.operation_id}")
 
 
 def _print_emergency_report(report: EmergencyReport) -> None:
@@ -793,6 +443,85 @@ def _print_emergency_report(report: EmergencyReport) -> None:
         )
     else:
         print(f"emergency operation {report.operation_id}: FAILED; entries remain paused")
+
+
+async def _cmd_init_db(_args: argparse.Namespace) -> int:
+    return await _init_db()
+
+
+async def _cmd_import_wallet(args: argparse.Namespace) -> int:
+    return await _import_wallet(args.file, wipe=args.wipe)
+
+
+async def _cmd_approve_builder(args: argparse.Namespace) -> int:
+    return await _approve_builder(args.accounts, args.max_fee_rate)
+
+
+async def _cmd_run(_args: argparse.Namespace) -> int:
+    return await _run()
+
+
+async def _cmd_run_bot(_args: argparse.Namespace) -> int:
+    return await _run_bot()
+
+
+async def _cmd_status(_args: argparse.Namespace) -> int:
+    return await _status()
+
+
+async def _cmd_reconcile(args: argparse.Namespace) -> int:
+    return await _reconcile(args.account)
+
+
+async def _cmd_pause(_args: argparse.Namespace) -> int:
+    return await _set_pause(True)
+
+
+async def _cmd_resume(_args: argparse.Namespace) -> int:
+    return await _set_pause(False)
+
+
+async def _cmd_emergency_close_all(args: argparse.Namespace) -> int:
+    if not args.yes:
+        print("refusing without --yes", file=sys.stderr)
+        return 2
+    return await _emergency_close_all()
+
+
+async def _cmd_backfill_income(args: argparse.Namespace) -> int:
+    return await _backfill_income(args.account, args.days)
+
+
+async def _cmd_prove_builder_fee(args: argparse.Namespace) -> int:
+    if not args.yes:
+        print("refusing without --yes", file=sys.stderr)
+        return 2
+    return await _prove_builder_fee(args.account, args.symbol, args.quantity)
+
+
+COMMAND_DISPATCH: dict[str, CommandHandler] = {
+    "init-db": _cmd_init_db,
+    "telegram-user": _dispatch_telegram_user,
+    "import-wallet": _cmd_import_wallet,
+    "approve-builder": _cmd_approve_builder,
+    "run": _cmd_run,
+    "run-bot": _cmd_run_bot,
+    "status": _cmd_status,
+    "reconcile": _cmd_reconcile,
+    "pause": _cmd_pause,
+    "resume": _cmd_resume,
+    "emergency-close-all": _cmd_emergency_close_all,
+    "backfill-income": _cmd_backfill_income,
+    "prove-builder-fee": _cmd_prove_builder_fee,
+}
+
+__all__ = [
+    "COMMAND_DISPATCH",
+    "build_close_plan",
+    "build_parser",
+    "main",
+    "parse_wallet_file",
+]
 
 
 if __name__ == "__main__":

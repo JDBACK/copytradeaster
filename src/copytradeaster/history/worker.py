@@ -57,10 +57,6 @@ class HistoryWorker:
         self._snapshot_requests = 0
         self._capture_runs = 0
 
-    @property
-    def _dirty(self) -> set[tuple[str, str, str]]:
-        return self._dirty_import | self._dirty_capture
-
     def stats(self) -> dict[str, int]:
         """Observed request/run counters for the capacity budget."""
         return {
@@ -164,17 +160,19 @@ class HistoryWorker:
                                 # not chain.
                                 self._dirty_capture.add(key)
                                 self._publish_change(job.scope)
-            except Exception:
+            except Exception as exc:
                 count = min(failures + 1, 8)
                 self._failures[job] = (count, now + min(300000, 5000 * 2**count))
                 log.warning(
-                    "history sync failed account_id=%s stream=%s",
+                    "history sync failed account_id=%s stream=%s error=%s reason=%s",
                     job.scope.account_id,
                     "income"
                     if job.symbol is None
                     else f"capture:{job.symbol}"
                     if job.capture
                     else "fills",
+                    type(exc).__name__,
+                    _safe_failure_reason(exc),
                 )
             else:
                 self._failures.pop(job, None)
@@ -197,3 +195,24 @@ class HistoryWorker:
             except Exception:
                 log.warning("history discovery unavailable")
             await asyncio.sleep(self._interval)
+
+
+_RECONCILE_REASONS: tuple[tuple[str, str], ...] = (
+    ("fill coverage has a gap", "coverage_gap"),
+    ("import window is still incomplete", "import_incomplete"),
+    ("no complete coverage", "no_complete_coverage"),
+    ("no provable coverage", "no_provable_coverage"),
+    ("projected quantity differs", "quantity_mismatch"),
+    ("disagrees with ending snapshot", "snapshot_mismatch"),
+    ("boundary", "boundary_error"),
+)
+
+
+def _safe_failure_reason(exc: BaseException) -> str:
+    """Return a bounded, secret-safe failure category without raw URLs or payloads."""
+    raw = str(exc).lower()
+    for needle, code in _RECONCILE_REASONS:
+        if needle in raw:
+            return code
+    name = "".join(ch if ch.isalnum() else "_" for ch in type(exc).__name__).strip("_")
+    return (name or "error")[:64]

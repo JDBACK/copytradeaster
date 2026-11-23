@@ -194,10 +194,11 @@ class EventRepository:
                 raise ValueError("unknown event kind filter")
             where += f" AND kind IN ({','.join('?' * len(kinds))})"
             params.extend(kinds)
+        params.append(limit)
         rows = await self._db.fetchall(
             "SELECT seq,event_ref,trade_ref,kind,occurred_at,recorded_at,"
             f"facts,dedup_key,notify_eligible FROM user_activity_events WHERE {where}"
-            f" ORDER BY seq ASC LIMIT {limit}",
+            " ORDER BY seq ASC LIMIT ?",
             tuple(params),
         )
         return [_decode(scope, row) for row in rows]
@@ -219,8 +220,8 @@ class EventRepository:
             "SELECT seq,event_ref,trade_ref,kind,occurred_at,recorded_at,"
             "facts,dedup_key,notify_eligible FROM user_activity_events"
             " WHERE account_id=? AND environment=? AND trade_ref=? AND seq>?"
-            f" ORDER BY seq ASC LIMIT {limit}",
-            (scope.account_id, scope.environment, trade_ref, after_seq),
+            " ORDER BY seq ASC LIMIT ?",
+            (scope.account_id, scope.environment, trade_ref, after_seq, limit),
         )
         return [_decode(scope, row) for row in rows]
 
@@ -300,10 +301,11 @@ class EventRepository:
         if last_occurred_at is not None and last_seq is not None:
             where += " AND (occurred_at < ? OR (occurred_at = ? AND seq < ?))"
             params.extend([last_occurred_at, last_occurred_at, last_seq])
+        params.append(limit)
         rows = await self._db.fetchall(
             "SELECT seq,event_ref,trade_ref,kind,occurred_at,recorded_at,"
             f"facts,dedup_key,notify_eligible FROM user_activity_events WHERE {where}"
-            f" ORDER BY occurred_at DESC, seq DESC LIMIT {limit}",
+            " ORDER BY occurred_at DESC, seq DESC LIMIT ?",
             tuple(params),
         )
         return [_decode(scope, row) for row in rows], pinned
