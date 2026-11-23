@@ -19,7 +19,12 @@ from dataclasses import replace
 from typing import Protocol
 
 from copytradeaster.aster.models import PositionDTO
-from copytradeaster.history.models import LIVE_ELIGIBLE_MS, ImportDelta, TradeSource
+from copytradeaster.history.models import (
+    LIVE_ELIGIBLE_MS,
+    ImportDelta,
+    ProjectionBoundary,
+    TradeSource,
+)
 from copytradeaster.history.projection import HistoryProjection
 from copytradeaster.history.reader import Span, Window
 from copytradeaster.history.reconcile import HistoryReconciliationError
@@ -34,6 +39,7 @@ from copytradeaster.storage.repositories import CommandRepo
 log = get_logger(__name__)
 
 MAX_CAPTURE_SPAN_MS = 7 * 86400000
+DEFAULT_HISTORY_RETENTION_MS = 90 * 86400000
 
 
 class PositionSnapshotClient(Protocol):
@@ -80,9 +86,12 @@ class HistoryCapture:
         commands: CommandRepo | None = None,
         clock_margin_ms: int = 2000,
         on_request: Callable[[], None] | None = None,
+        retention_ms: int | None = DEFAULT_HISTORY_RETENTION_MS,
     ) -> None:
         if clock_margin_ms < 0:
             raise ValueError("negative clock margin")
+        if retention_ms is not None and (type(retention_ms) is not int or retention_ms <= 0):
+            raise ValueError("history retention must be a positive integer or None")
         self._on_request = on_request
         self._history = history
         self._episodes = episodes
@@ -90,7 +99,43 @@ class HistoryCapture:
             history, episodes, events, commands=commands
         )
         self._margin = clock_margin_ms
+        self._retention_ms = retention_ms
         self._locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+
+    def _is_stale_flat_boundary(
+        self, latest: ProjectionBoundary, coverage: Span, now_ms: int
+    ) -> bool:
+        """True only when a prior boundary is flat, gapped, and beyond retention."""
+        if self._retention_ms is None:
+            return False
+        if latest.mode != "settled":
+            return False
+        if not latest.seeds or any(seed.quantity != 0 for _, seed in latest.seeds):
+            return False
+        return (
+            coverage.start > latest.cutoff_ms + 1
+            and (now_ms - latest.cutoff_ms) > self._retention_ms
+        )
+
+    async def rebaseline_stale_flat_boundary(
+        self, scope: HistoryScope, symbol: str, *, now_ms: int
+    ) -> bool:
+        """Reset an unrecoverable post-retention flat boundary without deleting episodes."""
+        async with self._lock_for(scope, symbol):
+            latest = await self._episodes.load_boundary(scope, symbol)
+            coverage = await self._history.complete_frontier_span(scope, symbol)
+            if latest is None or coverage is None:
+                return False
+            if not self._is_stale_flat_boundary(latest, coverage, now_ms):
+                return False
+            removed = await self._episodes.clear_boundaries(scope, symbol)
+            if removed > 0:
+                log.info(
+                    "history capture re-baselined stale flat boundary account_id=%s symbol=%s",
+                    scope.account_id,
+                    symbol,
+                )
+            return removed > 0
 
     def set_on_request(self, on_request: Callable[[], None] | None) -> None:
         """Count boundary snapshot reads toward the request budget."""
@@ -223,9 +268,14 @@ class HistoryCapture:
         if not symbol:
             raise ValueError("capture symbol required")
         before = await self._read_boundary(snapshots, scope, symbol, clock_ms=clock_ms)
-        origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
-        import_start = origin.cutoff_ms if origin is not None else window.start
         edge = max(window.end, before.response_received)
+        rebaselined = await self.rebaseline_stale_flat_boundary(scope, symbol, now_ms=edge)
+        origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
+        if rebaselined:
+            coverage = await self._history.complete_frontier_span(scope, symbol)
+            if coverage is not None and window.start < coverage.start:
+                window = Span(coverage.start, max(window.end, coverage.start))
+        import_start = origin.cutoff_ms if origin is not None else window.start
         delta = await synchronizer.sync_fills(
             scope, symbol, Span(import_start, edge), request_budget=request_budget
         )
@@ -316,10 +366,14 @@ class HistoryCapture:
         if dirty_from is None and captured_end is not None and frontier <= captured_end:
             return None
         origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
-        # No accepted origin exists yet: a failed legacy checkpoint must never
-        # pin zero (or another stale hint) before retained coverage. Bootstrap
-        # from the continuous complete interval that contains the frontier.
-        start = origin.cutoff_ms if origin is not None else coverage.start
+        latest = await self._episodes.load_boundary(scope, symbol)
+        # No accepted origin exists yet (or the previous flat boundary is older
+        # than exchange retention with a hiatus gap): bootstrap from the
+        # continuous complete interval that contains the frontier.
+        if latest is not None and self._is_stale_flat_boundary(latest, coverage, now_ms):
+            start = coverage.start
+        else:
+            start = origin.cutoff_ms if origin is not None else coverage.start
         return Span(start, frontier)
 
     async def run_scheduled(

@@ -350,6 +350,94 @@ class HistoryRepository:
         )
         return None if row is None or row["start_ms"] is None else int(row["start_ms"])
 
+    async def coverage_complete(
+        self,
+        scope: HistoryScope,
+        *,
+        symbol: str | None = None,
+        required_symbols: Sequence[str] = (),
+    ) -> bool:
+        """Whether verified fills coverage is non-empty and contiguous without gaps."""
+        clauses = ["account_id=?", "environment=?", "stream='fills'"]
+        params: list[object] = [scope.account_id, scope.environment]
+        if symbol is not None:
+            clauses.append("symbol=?")
+            params.append(symbol)
+        rows = await self._db.fetchall(
+            "SELECT symbol, start_ms, end_ms, state FROM history_sync_state "
+            f"WHERE {' AND '.join(clauses)} ORDER BY symbol, start_ms, end_ms",
+            tuple(params),
+        )
+        if not rows:
+            return False
+        by_symbol: dict[str, list[tuple[int, int]]] = {}
+        for row in rows:
+            if str(row["state"]) != "complete":
+                return False
+            start = int(row["start_ms"])
+            end = int(row["end_ms"])
+            if end < start:
+                return False
+            by_symbol.setdefault(str(row["symbol"]), []).append((start, end))
+        if not by_symbol:
+            return False
+        for req in required_symbols:
+            if req not in by_symbol:
+                return False
+        for intervals in by_symbol.values():
+            intervals.sort()
+            _, cur_end = intervals[0]
+            for start, end in intervals[1:]:
+                if start > cur_end + 1:
+                    return False
+                cur_end = max(cur_end, end)
+        return True
+
+    async def reset_account(self, account_id: str, *, environment: str | None = None) -> None:
+        """Clear durable history projection/sync rows for an account on wallet swap.
+
+        When an operator wipes an account and binds a new wallet address,
+        retaining old wallet boundaries/fills under the same ``account_id``
+        causes permanent reconciliation deadlocks.
+        """
+        if not account_id:
+            raise ValueError("account_id is required")
+        if environment is not None and environment not in {"testnet", "mainnet", "shadow"}:
+            raise ValueError("invalid history environment")
+        async with self._db.transaction() as conn:
+            if environment is None:
+                alias_cur = await conn.execute(
+                    "DELETE FROM follower_episode_aliases WHERE alias_ref IN ("
+                    "SELECT public_ref FROM follower_episode_refs WHERE account_id=?"
+                    ")",
+                    (account_id,),
+                )
+                await alias_cur.close()
+                for table in _ACCOUNT_HISTORY_TABLES:
+                    cur = await conn.execute(
+                        f"DELETE FROM {table} WHERE account_id=?", (account_id,)
+                    )
+                    await cur.close()
+            else:
+                alias_cur = await conn.execute(
+                    "DELETE FROM follower_episode_aliases WHERE alias_ref IN ("
+                    "SELECT public_ref FROM follower_episode_refs "
+                    "WHERE account_id=? AND environment=?"
+                    ")",
+                    (account_id, environment),
+                )
+                await alias_cur.close()
+                for table in _ACCOUNT_HISTORY_TABLES:
+                    cur = await conn.execute(
+                        f"DELETE FROM {table} WHERE account_id=? AND environment=?",
+                        (account_id, environment),
+                    )
+                    await cur.close()
+
+    async def reset_scope(self, scope: HistoryScope) -> None:
+        """Clear durable history rows for a single ``(account_id, environment)`` scope."""
+        await self.reset_account(scope.account_id, environment=scope.environment)
+
     async def proven_order_sources(self, scope: HistoryScope, symbol: str) -> dict[int, str]:
         """Exchange order ids proven to be copy-driven, from durable links.
 
@@ -732,6 +820,32 @@ def _iso_to_ms(value: object) -> int | None:
     return int(parsed.timestamp() * 1000)
 
 
+_ALLOWED_SPAN_COLUMNS: frozenset[str] = frozenset({"occurred_at"})
+_ALLOWED_FACT_TABLES: frozenset[str] = frozenset({"follower_fills", "follower_cash_flows"})
+_ALLOWED_FACT_KEY_COLUMNS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("account_id", "environment", "symbol", "exchange_trade_id"),
+        ("account_id", "environment", "income_type", "tran_id"),
+    }
+)
+_ACCOUNT_HISTORY_TABLES: tuple[str, ...] = (
+    "follower_episode_allocations",
+    "follower_episode_resolutions",
+    "follower_episodes",
+    "follower_episode_refs",
+    "history_projection_boundaries",
+    "history_capture_state",
+    "history_scope_state",
+    "history_sync_state",
+    "history_order_checks",
+    "follower_order_observations",
+    "follower_fills",
+    "follower_cash_flows",
+    "user_activity_events",
+    "user_event_delivery_state",
+)
+
+
 def _bound_span(
     clauses: list[str],
     params: list[object],
@@ -740,6 +854,8 @@ def _bound_span(
     end_ms: int | None,
 ) -> None:
     """Append an inclusive ``column`` range for callers that know their span."""
+    if column not in _ALLOWED_SPAN_COLUMNS:
+        raise ValueError(f"unsupported span column: {column!r}")
     if start_ms is not None:
         clauses.append(f"{column}>=?")
         params.append(int(start_ms))
@@ -862,8 +978,12 @@ async def _insert_facts(
     rows: list[tuple],
 ) -> int:
     """Insert new facts only; returns the stored row count."""
-    # Table/columns are internal constants, never transport input. Batch both
-    # lookups and inserts to avoid one aiosqlite thread hop per individual fill.
+    if table not in _ALLOWED_FACT_TABLES:
+        raise ValueError(f"unsupported fact table: {table!r}")
+    if key_columns not in _ALLOWED_FACT_KEY_COLUMNS:
+        raise ValueError(f"unsupported fact key columns: {key_columns!r}")
+    # Table/columns are allowlisted internal constants, never transport input.
+    # Batch both lookups and inserts to avoid one aiosqlite thread hop per fill.
     inserted = 0
     for offset in range(0, len(rows), 200):
         chunk = rows[offset : offset + 200]

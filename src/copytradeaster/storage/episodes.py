@@ -610,6 +610,17 @@ class EpisodeRepository:
             revision=int(row["revision"]),
         )
 
+    async def clear_boundaries(self, scope: HistoryScope, symbol: str) -> int:
+        """Drop origin/latest boundaries for one symbol without deleting episodes."""
+        if not symbol:
+            raise ValueError("boundary symbol required")
+        rowcount, _ = await self._db.execute_write(
+            "DELETE FROM history_projection_boundaries "
+            "WHERE account_id=? AND environment=? AND symbol=?",
+            (scope.account_id, scope.environment, symbol),
+        )
+        return rowcount
+
     async def list_symbol(self, scope: HistoryScope, symbol: str) -> list[StoredEpisode]:
         """Every stored episode for one scope/symbol, oldest first."""
         if not symbol:

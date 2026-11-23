@@ -356,21 +356,26 @@ async def load_episode_money(
         builder_policy=policy,
         builder_complete=False,
     )
-    universe: dict[str, list[Episode]] = {}
-    for symbol in all_symbols:
-        listed = await episodes_repo.list_symbol(scope, symbol)
-        universe[symbol] = [item.episode for item in listed]
     attributed: dict[CashKey, str] = {}
-    for flow in cashflows:
-        if flow.income_type not in {"FUNDING_FEE", *builder_income_types}:
-            continue
-        if flow.asset != "USDT":
-            continue
-        candidates = [
-            episode for episode in universe.get(flow.symbol, ()) if _contains(episode, flow.time)
-        ]
-        if len(candidates) == 1 and candidates[0].public_ref in stored_by_canonical:
-            attributed[(flow.income_type, flow.tran_id)] = candidates[0].public_ref
+    attributable_types = {"FUNDING_FEE", *builder_income_types}
+    attributable_flows = [
+        flow
+        for flow in cashflows
+        if flow.income_type in attributable_types and flow.asset == "USDT"
+    ]
+    if attributable_flows:
+        universe: dict[str, list[Episode]] = {}
+        for symbol in sorted({flow.symbol for flow in attributable_flows if flow.symbol}):
+            listed = await episodes_repo.list_symbol(scope, symbol)
+            universe[symbol] = [item.episode for item in listed]
+        for flow in attributable_flows:
+            candidates = [
+                episode
+                for episode in universe.get(flow.symbol, ())
+                if _contains(episode, flow.time)
+            ]
+            if len(candidates) == 1 and candidates[0].public_ref in stored_by_canonical:
+                attributed[(flow.income_type, flow.tran_id)] = candidates[0].public_ref
     money_all = account_episodes(
         all_episodes,
         fills,
@@ -416,22 +421,38 @@ def _contains(episode: Episode, moment_ms: int) -> bool:
 def _money_span(episodes: Sequence[Episode]) -> tuple[int | None, int | None]:
     """Inclusive epoch-ms span covered by the episodes under account.
 
-    ``None`` on a side means "no proven bound there" (an episode without an
-    open time, or no episodes at all), and the caller then leaves that side of
-    the history read unbounded rather than guessing one.
+    ``None`` on a side means "no proven bound there" (any episode without an
+    open or close time, or no episodes at all), and the caller leaves that side
+    of the history read unbounded rather than truncating open/partial episodes.
     """
-    starts = [int(episode.opened_at) for episode in episodes if episode.opened_at is not None]
-    ends = [int(episode.closed_at) for episode in episodes if episode.closed_at is not None]
-    return (min(starts) if starts else None, max(ends) if ends else None)
+    if not episodes:
+        return (None, None)
+    if any(episode.opened_at is None for episode in episodes):
+        start: int | None = None
+    else:
+        start = min(int(episode.opened_at) for episode in episodes if episode.opened_at is not None)
+    if any(episode.closed_at is None for episode in episodes):
+        end: int | None = None
+    else:
+        end = max(int(episode.closed_at) for episode in episodes if episode.closed_at is not None)
+    return (start, end)
 
 
 def _merge_spans(
     spans: Sequence[tuple[int | None, int | None]],
 ) -> tuple[int | None, int | None]:
-    """Widest span that covers every given span; a None side stays unbounded."""
-    lower = [start for start, _ in spans if start is not None]
-    upper = [end for _, end in spans if end is not None]
-    return (min(lower) if lower else None, max(upper) if upper else None)
+    """Widest span that covers every given span; any None side stays unbounded."""
+    if not spans:
+        return (None, None)
+    if any(start is None for start, _ in spans):
+        lo: int | None = None
+    else:
+        lo = min(start for start, _ in spans if start is not None)
+    if any(end is None for _, end in spans):
+        hi: int | None = None
+    else:
+        hi = max(end for _, end in spans if end is not None)
+    return (lo, hi)
 
 
 def _income_covers_all(rows: Sequence[Any], episodes: Sequence[Episode]) -> bool:

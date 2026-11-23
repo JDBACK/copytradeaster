@@ -101,10 +101,51 @@ class HistorySynchronizer:
                 return Window(row["start_ms"], row["end_ms"])
         # Saturated timestamps remain an explicit gap for separate reconciliation;
         # repeatedly selecting them would starve all subsequent history.
-        verified_ends = [row["end_ms"] for row in states if row["state"] == "complete"]
+        covered: list[tuple[int, int]] = []
+        verified_ends: list[int] = []
+        for row in states:
+            state = row["state"]
+            start_ms, end_ms = int(row["start_ms"]), int(row["end_ms"])
+            if state == "complete":
+                verified_ends.append(end_ms)
+                covered.append((start_ms, end_ms))
+            elif state == "saturated":
+                covered.append((start_ms, end_ms))
+        covered.sort()
+        merged: list[list[int]] = []
+        for c_start, c_end in covered:
+            if merged and c_start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], c_end)
+            else:
+                merged.append([c_start, c_end])
+        # Walk [fallback.start, fallback.end] for the oldest uncovered gap first
+        # (including interior hiatus gaps between disjoint complete intervals),
+        # bounded to MAX_REQUEST_SPAN_MS.
+        cursor = fallback.start
+        for c_start, c_end in merged:
+            if c_end < cursor:
+                continue
+            if c_start > fallback.end:
+                break
+            if c_start > cursor:
+                gap_end = min(fallback.end, c_start - 1)
+                return Window(cursor, min(gap_end, cursor + MAX_REQUEST_SPAN_MS))
+            cursor = max(cursor, c_end + 1)
+            if cursor > fallback.end:
+                break
+        if cursor <= fallback.end:
+            if cursor > fallback.start:
+                # Continuing directly after verified coverage: include a 60s
+                # overlap for late facts and step forward by at most 7 days so
+                # multi-week spans never introduce new interior gaps.
+                start = max(fallback.start, (cursor - 1) - 60000)
+                return Window(start, min(fallback.end, start + MAX_REQUEST_SPAN_MS))
+            end = min(fallback.end, fallback.start + MAX_REQUEST_SPAN_MS)
+            return Window(fallback.start, end)
         if verified_ends:
-            # Bounded overlap recovers late exchange facts. Pending windows above
-            # retain priority; no gap is silently promoted to complete coverage.
+            # Entire fallback is already covered: bounded overlap at the live
+            # edge recovers late exchange facts. Pending windows above retain
+            # priority; no gap is silently promoted to complete coverage.
             start = min(fallback.end, max(fallback.start, max(verified_ends) - 60000))
             return Window(max(start, fallback.end - MAX_REQUEST_SPAN_MS), fallback.end)
         end = min(fallback.end, fallback.start + MAX_REQUEST_SPAN_MS)

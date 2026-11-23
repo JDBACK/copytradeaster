@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,6 +11,79 @@ from pathlib import Path
 import aiosqlite
 
 SQLITE_BUSY_TIMEOUT_MS = 30_000
+
+_SHARED_SYSTEM_DIRS: frozenset[Path] = frozenset({Path("/"), Path("/tmp"), Path("/var/tmp")})
+_ALLOWED_PRAGMA_TABLES: frozenset[str] = frozenset(
+    {
+        "schema_migrations",
+        "accounts",
+        "credentials",
+        "copy_settings",
+        "master_events",
+        "copy_trades",
+        "order_links",
+        "execution_commands",
+        "nonce_store",
+        "app_state",
+        "sync_basis",
+        "telegram_users",
+        "agent_validations",
+        "notification_outbox",
+        "telegram_access_requests",
+        "builder_onboarding_attempts",
+        "follower_fills",
+        "follower_cash_flows",
+        "history_sync_state",
+        "follower_order_observations",
+        "history_order_checks",
+        "follower_episode_refs",
+        "follower_episodes",
+        "follower_episode_aliases",
+        "user_activity_events",
+        "history_capture_state",
+        "history_scope_state",
+        "history_projection_boundaries",
+        "follower_episode_resolutions",
+        "follower_episode_allocations",
+        "user_event_delivery_state",
+    }
+)
+
+
+def _is_memory_path(path: Path) -> bool:
+    raw = str(path)
+    return raw == ":memory:" or raw.startswith("file::memory:")
+
+
+def _enforce_dir_mode(parent: Path) -> None:
+    try:
+        resolved = parent.resolve()
+        if resolved in _SHARED_SYSTEM_DIRS:
+            return
+        st = parent.stat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+
+
+def _enforce_db_file_modes(db_path: Path) -> None:
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ):
+        try:
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
+        except OSError:
+            pass
+
+
+async def _exec_and_close(conn: aiosqlite.Connection, sql: str, params: tuple = ()) -> None:
+    cur = await conn.execute(sql, params)
+    await cur.close()
 
 
 class MigrationConflictError(RuntimeError):
@@ -581,21 +655,39 @@ class Database:
         self.conn: aiosqlite.Connection | None = None
         self.write_lock = asyncio.Lock()
 
+    async def __aenter__(self) -> Database:
+        if self.conn is None:
+            await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.close()
+
     async def connect(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        is_memory = _is_memory_path(self.path)
+        if not is_memory:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _enforce_dir_mode(self.path.parent)
         # Repositories deliberately keep each write short and commit it in
         # the same coroutine.  Explicit autocommit prevents an implicit
         # transaction from remaining open between the awaited ``execute``
         # and ``commit`` calls when many follower reconciliations fan out at
         # once.  Ordinary writes and nonce allocation are serialized through
         # ``write_lock`` below.
-        self.conn = await aiosqlite.connect(self.path, isolation_level=None)
-        self.conn.row_factory = aiosqlite.Row
-        await self.conn.execute("PRAGMA journal_mode=WAL")
-        await self.conn.execute("PRAGMA foreign_keys=ON")
-        # concurrent writers: repository writes and nonce allocation share a
-        # single connection-level lock.
-        await self.conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        conn = await aiosqlite.connect(self.path, isolation_level=None)
+        self.conn = conn
+        try:
+            conn.row_factory = aiosqlite.Row
+            await _exec_and_close(conn, "PRAGMA journal_mode=WAL")
+            await _exec_and_close(conn, "PRAGMA foreign_keys=ON")
+            # concurrent writers: repository writes and nonce allocation share a
+            # single connection-level lock.
+            await _exec_and_close(conn, f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        except BaseException:
+            await self.close()
+            raise
+        if not is_memory:
+            _enforce_db_file_modes(self.path)
 
     async def migrate(self) -> int:
         """Applies unapplied MIGRATIONS in order; returns number applied.
@@ -607,7 +699,7 @@ class Database:
         if self.conn is None:
             raise RuntimeError("Database.connect() must be called before migrate()")
         # bootstrap the migration bookkeeping table itself
-        await self.conn.execute(MIGRATIONS[0])
+        await _exec_and_close(self.conn, MIGRATIONS[0])
         await self.conn.commit()
         cur = await self.conn.execute("SELECT COALESCE(MAX(version), -1) FROM schema_migrations")
         try:
@@ -616,7 +708,7 @@ class Database:
             await cur.close()
         applied = 0
         for version in range(last_version + 1, len(MIGRATIONS)):
-            await self.conn.execute("BEGIN")
+            await _exec_and_close(self.conn, "BEGIN")
             try:
                 if version == CASEFOLD_ADDRESS_INDEX_VERSION:
                     await self._assert_casefold_addresses_unique()
@@ -628,21 +720,27 @@ class Database:
                 )
                 if not recovery_context_exists:
                     for step in steps:
-                        await self.conn.execute(step)
-                await self.conn.execute(
-                    "INSERT INTO schema_migrations(version) VALUES (?)", (version,)
+                        await _exec_and_close(self.conn, step)
+                await _exec_and_close(
+                    self.conn,
+                    "INSERT INTO schema_migrations(version) VALUES (?)",
+                    (version,),
                 )
                 await self.conn.commit()
                 applied += 1
             except Exception:
                 await self.conn.rollback()
                 raise
+        if not _is_memory_path(self.path):
+            _enforce_db_file_modes(self.path)
         return applied
 
     async def _column_exists(self, table: str, column: str) -> bool:
         """Return whether an exact column exists in a trusted internal table."""
         if self.conn is None:
             raise RuntimeError("Database.connect() must be called first")
+        if table not in _ALLOWED_PRAGMA_TABLES:
+            raise ValueError(f"unsupported table for schema check: {table!r}")
         cursor = await self.conn.execute(f"PRAGMA table_info({table})")
         try:
             rows = await cursor.fetchall()
