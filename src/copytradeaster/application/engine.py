@@ -32,6 +32,7 @@ from copytradeaster.config import Settings
 from copytradeaster.history.composition import build_history_worker
 from copytradeaster.history.worker import HistoryWorker
 from copytradeaster.logging_utils import get_logger
+from copytradeaster.notifications import trade_cards
 from copytradeaster.notifications.console import ConsoleNotifier
 from copytradeaster.notifications.delivery import (
     ensure_user_event_rollout_floor,
@@ -108,7 +109,38 @@ def _build_telegram(settings: Settings, application: ApplicationProtocol) -> Tel
     return TelegramRuntime.build(settings, application)
 
 
-def build_user_event_renderer(db: Database) -> UserEventRenderer:
+_CLOSED_CARD_RESULT_PREFIXES = (
+    "PnL до комиссий",
+    "Итог сделки",
+    "Итог уточняется",
+    "Результат уточняется",
+)
+
+
+def _fallback_rewrite_closed_card_with_net(stored_text: str, money: Any) -> str | None:
+    """Wave 1 fallback matching notifications.trade_cards.rewrite_closed_card_with_net."""
+    if money is None or getattr(money, "result_state", None) != "net_complete":
+        return None
+    net_text = trade_cards._num(getattr(money, "net", None))
+    if net_text is None:
+        return None
+    lines = [
+        line
+        for line in stored_text.splitlines()
+        if not line.startswith(_CLOSED_CARD_RESULT_PREFIXES)
+    ]
+    if not lines:
+        return None
+    result_line = f"Итог сделки: {net_text} USDT"
+    for idx, line in enumerate(lines):
+        if line.startswith("В позиции:"):
+            lines.insert(idx, result_line)
+            return "\n".join(lines)
+    lines.append(result_line)
+    return "\n".join(lines)
+
+
+def build_user_event_renderer(db: Database, *, environment: str | None = None) -> UserEventRenderer:
     """Re-render one durable user-event row right before its Telegram send.
 
     The outbox row is formatted when the event is published, and publication
@@ -120,6 +152,9 @@ def build_user_event_renderer(db: Database) -> UserEventRenderer:
     """
     episodes = EpisodeRepository(db)
     history = HistoryRepository(db)
+    explicit_env = environment.strip().lower() if isinstance(environment, str) else ""
+    if explicit_env and explicit_env not in {"testnet", "mainnet"}:
+        raise ValueError("user-event renderer environment must be 'testnet' or 'mainnet'")
 
     async def render(row: Any, stored_text: str) -> str | None:
         keys = set(row.keys()) if hasattr(row, "keys") else set()
@@ -130,32 +165,30 @@ def build_user_event_renderer(db: Database) -> UserEventRenderer:
         # kind has no prefix: both spellings reach this seam.
         if kind.removeprefix("user.") != "POSITION_CLOSED" or not account_id or not trade_ref:
             return None
-        scope_row = await db.fetchone(
-            "SELECT environment FROM user_activity_events WHERE account_id=? LIMIT 1",
-            (account_id,),
-        )
-        environment = (
-            str(scope_row["environment"])
-            if scope_row is not None
-            else "mainnet"
-            if "mainnet" in db.path.name
-            else "testnet"
-        )
+        resolved_env = explicit_env
+        if not resolved_env:
+            scope_row = await db.fetchone(
+                "SELECT environment FROM user_activity_events "
+                "WHERE account_id=? AND trade_ref=? LIMIT 1",
+                (account_id, trade_ref),
+            )
+            if scope_row is None:
+                scope_row = await db.fetchone(
+                    "SELECT environment FROM user_activity_events WHERE account_id=? LIMIT 1",
+                    (account_id,),
+                )
+            resolved_env = str(scope_row["environment"]) if scope_row is not None else "testnet"
         reader = SqliteEpisodeMoneyReader(episodes, history)
-        money = (await reader.money_for(HistoryScope(account_id, environment), trade_ref)).get(
+        money = (await reader.money_for(HistoryScope(account_id, resolved_env), trade_ref)).get(
             trade_ref
         )
         if money is None or money.result_state != "net_complete" or money.net is None:
             return None
-        # Only the result line is rewritten: the stored card already carries the
-        # symbol, the average entry/exit and the duration of the trade.
-        lines = [
-            line for line in stored_text.splitlines() if not line.startswith("PnL до комиссий")
-        ]
-        if not lines:
-            return None
-        lines.append(f"Итог сделки: {money.net} USDT")
-        return "\n".join(lines)
+        rewrite = getattr(trade_cards, "rewrite_closed_card_with_net", None)
+        if callable(rewrite):
+            rewritten = rewrite(stored_text, money)
+            return rewritten if isinstance(rewritten, str) else None
+        return _fallback_rewrite_closed_card_with_net(stored_text, money)
 
     return render
 
@@ -175,7 +208,11 @@ def _build_worker(
         webapp_base_url=settings.miniapp_public_url or None,
         trade_links_enabled=settings.miniapp_enabled,
         user_events_only=user_events_only,
-        user_event_renderer=build_user_event_renderer(db) if user_events_only else None,
+        user_event_renderer=(
+            build_user_event_renderer(db, environment=settings.network_profile.name.lower())
+            if user_events_only
+            else None
+        ),
     )
 
 
@@ -454,6 +491,12 @@ class Stage2Process:
 
                 self.miniapp_live = MiniAppLiveRuntime(self.app)
                 self.app.history_live_publish = self.miniapp_live.publish_history
+                bind_hooks = getattr(self.application, "set_revocation_hooks", None)
+                if callable(bind_hooks):
+                    bind_hooks(
+                        on_access_revoked=getattr(self.miniapp_live, "evict_user", None),
+                        on_account_disconnected=getattr(self.miniapp_live, "evict_account", None),
+                    )
             self.history_worker = self._history_factory(self.app)
             await self.history_worker.start()
             if self._enable_user_event_delivery:
@@ -581,6 +624,10 @@ class Stage2Process:
                     errors.append(exc)
                 finally:
                     self.miniapp_live = None
+                    bind_hooks = getattr(self.application, "set_revocation_hooks", None)
+                    if callable(bind_hooks):
+                        with contextlib.suppress(Exception):
+                            bind_hooks(on_access_revoked=None, on_account_disconnected=None)
 
             if self.history_worker is not None:
                 try:

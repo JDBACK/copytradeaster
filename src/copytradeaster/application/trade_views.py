@@ -218,16 +218,25 @@ def present_allocated_fill(row: AllocatedFill) -> FillFacts:
     )
 
 
-def present_event(stored: StoredEvent) -> TradeEventItem:
+def present_event(
+    stored: StoredEvent,
+    *,
+    money: EpisodeMoney | EpisodeMoneyView | None = None,
+) -> TradeEventItem:
     """One immutable user event with its structured facts."""
     event = stored.event
+    view = _money_view(money, revision=0, as_of=None) if isinstance(money, EpisodeMoney) else money
     return TradeEventItem(
         event_ref=event.event_ref,
         kind=event.kind,
         trade_ref=event.trade_ref,
         occurred_at=_as_datetime(event.occurred_at),
         facts=dict(event.facts),
-        text=format_user_event(event, quantity_asset=event.facts.get("quantity_asset")),
+        text=format_user_event(
+            event,
+            quantity_asset=event.facts.get("quantity_asset"),
+            money=view,
+        ),
     )
 
 
@@ -320,6 +329,30 @@ def _as_datetime(moment_ms: int | None) -> datetime | None:
     if type(moment_ms) is not int or moment_ms < 0:
         raise ValueError("history time must be a nonnegative integer")
     return datetime.fromtimestamp(moment_ms / 1000, tz=UTC)
+
+
+def as_utc_datetime(value: object) -> datetime | None:
+    """Parse datetime, epoch seconds/milliseconds, or ISO string into UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        raw = float(value)
+        if raw > 10_000_000_000:
+            raw /= 1000
+        try:
+            parsed = datetime.fromtimestamp(raw, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def risk_budget_steps(
