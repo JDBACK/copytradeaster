@@ -24,7 +24,6 @@ from copytradeaster.logging_utils import get_logger
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AgentValidation,
-    CredentialRepo,
     OwnershipConflictError,
     _conn_execute,
     _conn_fetchone,
@@ -33,10 +32,19 @@ from copytradeaster.storage.repositories import (
 
 log = get_logger(__name__)
 
+ALGO_V1 = "AESGCM-v1"
+ALGO_V2 = "AESGCM-v2"
+
+
+def credentials_aad(account_id: str) -> bytes:
+    """Canonical AES-GCM associated data binding ciphertext to one account."""
+    return f"copytradeaster:credentials:v2:{account_id}".encode()
+
 
 @dataclass(slots=True)
 class _AccountCreds:
     user_address: str
+    signer_address: str
     signer_key: str = field(repr=False)
     main_key: str | None = field(default=None, repr=False)
 
@@ -63,17 +71,34 @@ class SqliteCredentials:
             "SELECT id, role, user_address FROM accounts "
             "WHERE COALESCE(execution_mode, 'REAL')='REAL' AND enabled=1"
         )
-        cred_repo = CredentialRepo(self._db)
         next_cache: dict[str, _AccountCreds] = {}
         next_roles: dict[str, str] = {}
         try:
             for row in accounts:
                 account_id = str(row["id"])
-                blob = await cred_repo.get(account_id)
-                data = json.loads(crypto.decrypt(self._key, blob))
+                cred_row = await self._db.fetchone(
+                    "SELECT encrypted, algo FROM credentials WHERE account_id=?",
+                    (account_id,),
+                )
+                if cred_row is None:
+                    raise KeyError(f"no credentials for account {account_id!r}")
+                blob = bytes(cred_row["encrypted"])
+                algo = str(cred_row["algo"] or "")
+                if algo == ALGO_V2:
+                    plaintext = crypto.decrypt(self._key, blob, aad=credentials_aad(account_id))
+                elif algo == ALGO_V1:
+                    # Legacy transition fallback: v1 blobs had no AAD.
+                    plaintext = crypto.decrypt(self._key, blob)
+                else:
+                    raise ValueError(
+                        f"unsupported credential algo {algo!r} for account {account_id!r}"
+                    )
+                data = json.loads(plaintext)
+                signer_key = data["signer_key"]
                 next_cache[account_id] = _AccountCreds(
                     user_address=str(row["user_address"]),
-                    signer_key=data["signer_key"],
+                    signer_address=Account.from_key(signer_key).address,
+                    signer_key=signer_key,
                     main_key=data.get("main_key"),
                 )
                 next_roles[account_id] = str(row["role"])
@@ -325,6 +350,7 @@ class SqliteCredentials:
             json.dumps(
                 {"signer_key": signer_private_key_hex, "main_key": main_private_key_hex}
             ).encode(),
+            aad=credentials_aad(account_id),
         )
 
         async with self._db.transaction() as conn:
@@ -383,17 +409,6 @@ class SqliteCredentials:
                                 f"Telegram user {owner_telegram_user_id} already owns "
                                 "another account"
                             )
-                account_owner = await _conn_fetchone(
-                    conn,
-                    "SELECT telegram_user_id FROM telegram_users WHERE account_id=?",
-                    (account_id,),
-                )
-                if account_owner is not None and int(account_owner["telegram_user_id"]) != int(
-                    owner_telegram_user_id
-                ):
-                    raise OwnershipConflictError(
-                        f"account {account_id!r} already has another Telegram owner"
-                    )
 
             await _conn_execute(
                 conn,
@@ -425,10 +440,11 @@ class SqliteCredentials:
             )
             await _conn_execute(
                 conn,
-                "INSERT INTO credentials(account_id, encrypted, updated_at) VALUES (?, ?, ?) "
+                "INSERT INTO credentials(account_id, encrypted, algo, updated_at) "
+                "VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(account_id) DO UPDATE SET encrypted=excluded.encrypted, "
-                "updated_at=excluded.updated_at",
-                (account_id, blob, _now_iso()),
+                "algo=excluded.algo, updated_at=excluded.updated_at",
+                (account_id, blob, ALGO_V2, _now_iso()),
             )
 
             settings = await _conn_fetchone(
@@ -537,6 +553,7 @@ class SqliteCredentials:
             signer_private_key_hex,
             role,
             main_private_key_hex,
+            signer_address=signer_address,
         )
         # The durable import is an important action, but wallet identities
         # remain credential-adjacent data and are not useful in an audit line.
@@ -561,10 +578,18 @@ class SqliteCredentials:
         signer_private_key_hex: str,
         role: str,
         main_private_key_hex: str | None = None,
+        *,
+        signer_address: str | None = None,
     ) -> None:
         """Publish a freshly committed identity into the sync key-provider cache."""
+        resolved_signer = (
+            signer_address
+            if signer_address is not None
+            else Account.from_key(signer_private_key_hex).address
+        )
         self._cache[account_id] = _AccountCreds(
             user_address=user_address,
+            signer_address=resolved_signer,
             signer_key=signer_private_key_hex,
             main_key=main_private_key_hex,
         )
@@ -577,6 +602,8 @@ class SqliteCredentials:
         signer_private_key_hex: str,
         role: str,
         main_private_key_hex: str | None = None,
+        *,
+        signer_address: str | None = None,
     ) -> None:
         """Publish a replacement only after its DB transaction has committed."""
         self.install_cache(
@@ -585,6 +612,7 @@ class SqliteCredentials:
             signer_private_key_hex,
             role,
             main_private_key_hex,
+            signer_address=signer_address,
         )
 
     def remove_cache(self, account_id: str) -> bool:
@@ -607,7 +635,7 @@ class SqliteCredentials:
         return TradingIdentity(
             account_id=account_id,
             user=creds.user_address,
-            signer=Account.from_key(creds.signer_key).address,
+            signer=creds.signer_address,
             chain_id=self._trading_chain_id,
         )
 

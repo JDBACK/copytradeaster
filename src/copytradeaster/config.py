@@ -17,6 +17,9 @@ from copytradeaster.logging_utils import (
     DEFAULT_LOG_PATH,
 )
 
+MAINNET_MAX_INIT_DATA_TTL_S = 3600
+_LOOPBACK_BIND_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CT_", env_file=".env", extra="ignore")
@@ -30,6 +33,7 @@ class Settings(BaseSettings):
     log_max_bytes: int = DEFAULT_LOG_MAX_BYTES
     log_backup_count: int = DEFAULT_LOG_BACKUP_COUNT
     reconcile_interval_s: int = 15
+    master_resnapshot_every_sweeps: int = 4
     listenkey_keepalive_min: int = 50
     weight_limit_per_min: int = 2400  # testnet reports sentinel -2; mainnet value as default
     orders_limit_per_min: int = 1200
@@ -276,8 +280,21 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_miniapp_dev_guard(self) -> "Settings":
-        if self.miniapp_dev_unsigned and self.miniapp_dev_user_id is None:
-            raise ValueError("CT_MINIAPP_DEV_UNSIGNED requires an explicit CT_MINIAPP_DEV_USER_ID")
+        if self.miniapp_dev_unsigned:
+            if self.miniapp_dev_user_id is None:
+                raise ValueError(
+                    "CT_MINIAPP_DEV_UNSIGNED requires an explicit CT_MINIAPP_DEV_USER_ID"
+                )
+            if not self.is_testnet or self.allow_mainnet:
+                raise ValueError(
+                    "CT_MINIAPP_DEV_UNSIGNED is forbidden on mainnet or with CT_ALLOW_MAINNET=true"
+                )
+            if bool(self.miniapp_public_url):
+                raise ValueError(
+                    "CT_MINIAPP_DEV_UNSIGNED is forbidden when CT_MINIAPP_PUBLIC_URL is set"
+                )
+            if self.miniapp_bind_host.strip().lower() not in _LOOPBACK_BIND_HOSTS:
+                raise ValueError("CT_MINIAPP_DEV_UNSIGNED requires a loopback CT_MINIAPP_BIND_HOST")
         if self.operator_max_leverage is not None and self.operator_max_leverage <= 0:
             raise ValueError("CT_OPERATOR_MAX_LEVERAGE must be positive")
         if not Decimal(0) < self.max_total_risk_pct <= Decimal(1):
@@ -296,6 +313,7 @@ class Settings(BaseSettings):
     def _validate_runtime_guards(self) -> "Settings":
         positive = {
             "reconcile_interval_s": self.reconcile_interval_s,
+            "master_resnapshot_every_sweeps": self.master_resnapshot_every_sweeps,
             "listenkey_keepalive_min": self.listenkey_keepalive_min,
             "weight_limit_per_min": self.weight_limit_per_min,
             "orders_limit_per_min": self.orders_limit_per_min,
@@ -329,6 +347,16 @@ class Settings(BaseSettings):
                 "Stage 1 refuses non-testnet REST/WS URLs; "
                 "CT_ALLOW_MAINNET is a future-stage override"
             )
+        if not self.is_testnet:
+            if "miniapp_init_data_ttl_s" not in self.model_fields_set:
+                self.miniapp_init_data_ttl_s = min(
+                    self.miniapp_init_data_ttl_s, MAINNET_MAX_INIT_DATA_TTL_S
+                )
+            elif self.miniapp_init_data_ttl_s > MAINNET_MAX_INIT_DATA_TTL_S:
+                raise ValueError(
+                    "CT_MINIAPP_INIT_DATA_TTL_S must be <= "
+                    f"{MAINNET_MAX_INIT_DATA_TTL_S} on mainnet"
+                )
         return self
 
     @model_validator(mode="after")

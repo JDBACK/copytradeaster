@@ -15,6 +15,7 @@ order is still rejected by the exchange.  On MAINNET the same failure blocks.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -98,6 +99,33 @@ def _pass(name: str, detail: str) -> PreflightCheck:
 
 def _block(name: str, detail: str) -> PreflightCheck:
     return PreflightCheck(name=name, ok=False, blocked=True, detail=detail)
+
+
+def _supports_symbol_arg(fn: Callable[..., object]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "symbol" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+async def _read_preflight_open_orders(
+    reads: PreflightExchangeReads,
+    account_id: str,
+    whitelist: list[str],
+    positions: list,
+) -> list:
+    scope = {str(s).strip().upper() for s in whitelist if str(s).strip()} | {
+        str(p.symbol).strip().upper() for p in positions if p.position_amt != 0
+    }
+    if scope and len(scope) < 40 and _supports_symbol_arg(reads.open_orders):
+        orders: list = []
+        for sym in sorted(scope):
+            orders.extend(await reads.open_orders(account_id, symbol=sym))
+        return orders
+    return list(await reads.open_orders(account_id))
 
 
 def _warn(name: str, detail: str) -> PreflightCheck:
@@ -246,7 +274,9 @@ async def run_mainnet_preflight(
     try:
         balances = list(await reads.balance(account_id))
         positions = list(await reads.position_risk(account_id))
-        open_orders = list(await reads.open_orders(account_id))
+        open_orders = await _read_preflight_open_orders(
+            reads, account_id, list(settings.symbol_whitelist or ()), positions
+        )
     except Exception:
         log.warning("preflight follower reads failed")
         checks.append(_block("follower_readable", "balance/positions/orders unreadable"))

@@ -1307,8 +1307,8 @@ class Coordinator:
                     leverage=leverage,
                 )
                 if decision.reason is not None:
-                    log.warning(
-                        "DEBUG entry skip %s %s: eq=%s entry=%s stop=%s reason=%s",
+                    log.debug(
+                        "entry skip %s %s: eq=%s entry=%s stop=%s reason=%s",
                         account_id,
                         key.symbol,
                         actual.available_usdt,

@@ -7,6 +7,8 @@ inferred field types per the official aster-code-demo.
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
+
 import httpx
 
 from copytradeaster.aster.ports import IdentityProvider, KeyProvider, NonceSource
@@ -22,6 +24,20 @@ from copytradeaster.logging_utils import get_logger
 log = get_logger(__name__)
 
 UNKNOWN_MUTATION_CODES = frozenset({-1000, -1006, -1007})
+MAX_ABSOLUTE_BUILDER_FEE_RATE = Decimal("0.001")
+
+
+def _validate_builder_fee_rate(raw: object) -> str:
+    """Enforce finite 0 < rate <= 0.001 fail-closed before EIP-712 signing."""
+    if isinstance(raw, (bool, float)) or raw is None:
+        raise ValueError("max_fee_rate must be a valid decimal in (0, 0.001]")
+    try:
+        rate = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError, TypeError, AttributeError):
+        raise ValueError("max_fee_rate must be a valid decimal in (0, 0.001]") from None
+    if not rate.is_finite() or not Decimal(0) < rate <= MAX_ABSOLUTE_BUILDER_FEE_RATE:
+        raise ValueError("max_fee_rate must be finite and in (0, 0.001]")
+    return format(rate, "f")
 
 
 async def post_signed_registration(
@@ -137,28 +153,25 @@ class ManagementClient:
         if main_key is None:
             raise ManagementError("no-main-key", f"account {account_id} has no main private key")
         identity = self._identities.identity(account_id)
-        params.setdefault("asterChain", "Testnet")
-        params["user"] = identity.user
-        if "nonce" not in params:
-            params["nonce"] = await self._nonces.next_nonce(identity.signer)
+        outbound = dict(params)
+        outbound.setdefault("asterChain", self._cfg.network_profile.aster_chain)
+        outbound["user"] = identity.user
+        if "nonce" not in outbound:
+            # Registration signatures belong to the MAIN wallet, not the trading signer.
+            outbound["nonce"] = await self._nonces.next_nonce(identity.user)
         primary_type = "ApproveBuilder" if path.endswith("approveBuilder") else "ApproveAgent"
-        signed, qs = sign_registration(
-            params, main_key, primary_type=primary_type, chain_id=self._cfg.registration_chain_id
+        signed, _ = sign_registration(
+            outbound, main_key, primary_type=primary_type, chain_id=self._cfg.registration_chain_id
         )
-        url = f"{self._base_url}{path}?{qs}"
-        resp = await self._http.post(url, content=b"")
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise ManagementError(resp.status_code, resp.text[:200]) from exc
-        # Registration responses may contain exchange payloads and addresses;
-        # only retain the action/status trace in application logs.
-        log.info(
-            "management request completed path=%s account_id=%s status=%s",
+        body = await post_signed_registration(
+            self._http,
+            self._base_url,
+            self._limiter,
             path,
-            account_id,
-            resp.status_code,
+            signed,
+            weight=weight,
         )
+        log.info("management request completed path=%s account_id=%s", path, account_id)
         return body
 
     async def approve_agent(
@@ -187,14 +200,17 @@ class ManagementClient:
             params["builder"] = self._cfg.builder_address
             params["maxFeeRate"] = self._cfg.max_fee_rate
             params["builderName"] = self._cfg.builder_name
-        await self._limiter.acquire_request(50)
-        return await self._post_registration(account_id, "/fapi/v3/approveAgent", params)
+        return await self._post_registration(account_id, "/fapi/v3/approveAgent", params, weight=50)
 
     async def approve_builder(self, account_id: str, max_fee_rate: str | None = None) -> dict:
+        rate = _validate_builder_fee_rate(
+            self._cfg.max_fee_rate if max_fee_rate is None else max_fee_rate
+        )
         params: dict = {
-            "maxFeeRate": max_fee_rate or self._cfg.max_fee_rate,
+            "maxFeeRate": rate,
         }
         if self._cfg.builder_address:
             params["builder"] = self._cfg.builder_address
-        await self._limiter.acquire_request(50)
-        return await self._post_registration(account_id, "/fapi/v3/approveBuilder", params)
+        return await self._post_registration(
+            account_id, "/fapi/v3/approveBuilder", params, weight=50
+        )

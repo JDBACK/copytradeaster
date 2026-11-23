@@ -120,7 +120,7 @@ class UserStream:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reconnect loop boundary
-                log.warning("user stream error: %s: %s", type(exc).__name__, exc, exc_info=True)
+                log.warning("user stream error: %s", type(exc).__name__)
             finally:
                 if connected and not disconnected_notified and not stop.is_set():
                     await self._safe_on_disconnected()
@@ -175,7 +175,7 @@ class UserStream:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - transport-level failure
-                    log.warning("recv failed: %s", exc)
+                    log.warning("recv failed: %s", type(exc).__name__)
                     return
                 if isinstance(message, bytes):
                     message = message.decode()
@@ -206,13 +206,13 @@ class UserStream:
                 await self._client.keepalive_listen_key(self._account_id)
                 log.debug("listenKey keepalive sent")
             except Exception as exc:  # noqa: BLE001 - keepalive must not kill session
-                log.warning("listenKey keepalive failed: %s", exc)
+                log.warning("listenKey keepalive failed: %s", type(exc).__name__)
 
     async def _safe_on_reconnect(self) -> None:
         try:
             await self._on_reconnect()
         except Exception as exc:  # noqa: BLE001
-            log.error("on_reconnect handler failed: %s", exc)
+            log.error("on_reconnect handler failed: %s", type(exc).__name__)
 
     async def _safe_on_disconnected(self) -> None:
         if self._on_disconnected is None:
@@ -220,4 +220,4 @@ class UserStream:
         try:
             await self._on_disconnected()
         except Exception as exc:  # noqa: BLE001
-            log.error("on_disconnected handler failed: %s", exc)
+            log.error("on_disconnected handler failed: %s", type(exc).__name__)

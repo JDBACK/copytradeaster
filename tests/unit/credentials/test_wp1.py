@@ -7,7 +7,7 @@ from eth_account import Account
 
 from copytradeaster.credentials import crypto
 from copytradeaster.credentials import service as service_module
-from copytradeaster.credentials.service import SqliteCredentials
+from copytradeaster.credentials.service import SqliteCredentials, credentials_aad
 from copytradeaster.domain.models import RiskPolicy
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
@@ -101,7 +101,9 @@ async def test_concurrent_direct_commits_same_enabled_account_have_one_winner(db
         account = await db.fetchone("SELECT enabled, user_address FROM accounts WHERE id='tg-200'")
         owner = await db.fetchone("SELECT chat_id FROM telegram_users WHERE telegram_user_id=200")
         blob = await db.fetchone("SELECT encrypted FROM credentials WHERE account_id='tg-200'")
-        payload = json.loads(crypto.decrypt(KEY32, bytes(blob["encrypted"])))
+        payload = json.loads(
+            crypto.decrypt(KEY32, bytes(blob["encrypted"]), aad=credentials_aad("tg-200"))
+        )
         assert account["enabled"] == 1
         assert account["user_address"] in {USER, second_user}
         assert owner["chat_id"] in {300, 301}

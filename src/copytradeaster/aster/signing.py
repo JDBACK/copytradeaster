@@ -182,19 +182,20 @@ def sign_registration(
 ) -> tuple[dict[str, str], str]:
     """Registration-context signature (ApproveAgent/ApproveBuilder).
 
-    Signed by the account's MAIN wallet; field keys are capitalized and types
-    inferred dynamically (bool->bool, int->uint256, else string). Domain chainId
+    Signed by the account's MAIN wallet; EIP-712 typed-data field keys are
+    capitalized and types inferred dynamically (bool->bool, int->uint256, else
+    string) inside :func:`registration_typed_data`, while the HTTP query string
+    retains the camelCase parameter names expected by Aster V3. Domain chainId
     is the registration chain (56 for EVM); `signatureChainId` is appended to
     the request alongside the signature.
 
     Caller pre-populates params with business fields + asterChain + user + nonce.
     Returns (params incl. signature+signatureChainId, urlencoded query string).
     """
-    capitalized = _capitalize_keys(dict(params))
     typed_data = registration_typed_data(params, primary_type, chain_id)
     signed = Account.sign_message(typed_data, main_private_key_hex)
     sig = signed.signature.hex()
-    out = {k: stringify_param_value(v) for k, v in capitalized.items()}
+    out = {str(k): stringify_param_value(v) for k, v in params.items()}
     out["signature"] = sig
     out["signatureChainId"] = str(chain_id)
     return out, build_query_string(list(out.items()))

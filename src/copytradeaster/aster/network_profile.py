@@ -19,6 +19,7 @@ Official values (see docs/ASTER_API_RESEARCH_2026-08.md):
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlsplit
 
 TESTNET_REST_HOST = "fapi.asterdex-testnet.com"
@@ -102,6 +103,11 @@ class AsterNetworkProfile:
     @property
     def is_mainnet(self) -> bool:
         return self.name == "MAINNET"
+
+    @property
+    def aster_chain(self) -> Literal["Mainnet", "Testnet"]:
+        """EIP-712 ``asterChain`` registration field for this network profile."""
+        return "Mainnet" if self.is_mainnet else "Testnet"
 
     def require_mainnet(self) -> AsterNetworkProfile:
         if not self.is_mainnet:

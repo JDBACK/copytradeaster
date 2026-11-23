@@ -47,6 +47,8 @@ log = get_logger(__name__)
 
 UNKNOWN_HTTP = {503}
 UNKNOWN_CODES = {-1000, -1006, -1007}
+PERCENT_PRICE_CODE = -4131
+PERCENT_PRICE_CLOSE_RETRY_DELAY_S = 0.5
 MAX_ATTEMPTS = 3
 BOOT_QUERY_ATTEMPTS = 3
 BOOT_QUERY_BACKOFF_S = 0.05
@@ -447,6 +449,26 @@ def _apply_attribution(
     return dataclasses.replace(req, builder=attribution.builder, fee_rate=attribution.fee_rate)
 
 
+def _check_action_dependencies(
+    action: ExecutionAction,
+    completed_by_planner_coid: dict[str, CommandResult],
+    completed_by_action_id: dict[str, CommandResult],
+) -> str | None:
+    """Verify planner COID and action-id prerequisites independently."""
+    for dep_id, completed in (
+        (action.depends_on_client_order_id, completed_by_planner_coid),
+        (action.depends_on_action_id, completed_by_action_id),
+    ):
+        if dep_id is None:
+            continue
+        dependency = completed.get(dep_id)
+        if dependency is None:
+            return f"missing dependency {dep_id}"
+        if dependency.status != "CONFIRMED":
+            return f"dependency status={dependency.status}"
+    return None
+
+
 def command_key_of(plan: ExecutionPlan, action: ExecutionAction) -> str:
     """Identity of a desired-state TRANSITION, not just the payload.
 
@@ -530,11 +552,12 @@ class Executor:
                 await self._on_confirmed(account_id, action, command_key)
             else:
                 await self._on_confirmed(account_id, action)
-        except Exception:  # noqa: BLE001 - observer/notification isolation
-            log.exception(
-                "confirmed callback failed (account_id=%s command_key=%s)",
+        except Exception as exc:  # noqa: BLE001 - observer/notification isolation
+            log.error(
+                "confirmed callback failed (account_id=%s command_key=%s error=%s)",
                 account_id,
                 command_key,
+                _safe_error_category(exc),
             )
 
     async def submit(
@@ -612,28 +635,13 @@ class Executor:
         completed_by_action_id: dict[str, CommandResult] = {}
         cached_decision: AttributionDecision | None = None
         for action in sorted(plan.actions, key=lambda a: a.priority):
-            dependency: CommandResult | None = None
-            missing = ""
-            if action.depends_on_client_order_id is not None:
-                dependency = completed_by_planner_coid.get(action.depends_on_client_order_id)
-                missing = f"missing dependency {action.depends_on_client_order_id}"
-            if dependency is None and action.depends_on_action_id is not None:
-                dependency = completed_by_action_id.get(action.depends_on_action_id)
-                missing = f"missing dependency {action.depends_on_action_id}"
-            if missing:
+            blocked_reason = _check_action_dependencies(
+                action, completed_by_planner_coid, completed_by_action_id
+            )
+            if blocked_reason is not None:
                 key = command_key_of(plan, action)
-                if dependency is None:
-                    results.append(CommandResult(key, "BLOCKED", missing))
-                    continue
-                if dependency.status != "CONFIRMED":
-                    results.append(
-                        CommandResult(
-                            key,
-                            "BLOCKED",
-                            f"dependency status={dependency.status}",
-                        )
-                    )
-                    continue
+                results.append(CommandResult(key, "BLOCKED", blocked_reason))
+                continue
             if action.kind == ActionKind.CANCEL_ORDER:
                 result = await self._submit_cancel(plan, action, client=client)
             elif action.kind == ActionKind.SET_LEVERAGE:
@@ -845,11 +853,13 @@ class Executor:
                 plan.account_id, action.payload["symbol"], int(action.payload["leverage"])
             )
         except AsterError as exc:
-            if exc.code in {-1000, -1006, -1007} or exc.http_status in {503, 504}:
-                return await self._degrade(plan, key, "leverage outcome unknown")
+            if exc.code in UNKNOWN_CODES or exc.http_status in {503, 504}:
+                return await self._mark_unresolved(plan, key, "UNKNOWN", "leverage outcome unknown")
             return await self._fail(plan, key, exc)
         except (TimeoutError, OSError):
-            return await self._degrade(plan, key, "leverage transport outcome unknown")
+            return await self._mark_unresolved(
+                plan, key, "UNKNOWN", "leverage transport outcome unknown"
+            )
         await self._commands.set_status(key, "CONFIRMED")
         await self._notify_confirmed(plan.account_id, action, key)
         return CommandResult(key, "CONFIRMED", None)
@@ -928,7 +938,13 @@ class Executor:
         key = command_key_of(plan, action)
         existing = await self._commands.get(key)
         if existing is not None and existing["status"] in ("SENDING", "UNKNOWN"):
-            return CommandResult(key, str(existing["status"]), "boot resolution required")
+            outcome = await _resolve_cancel_boot(
+                lambda _: self._client_for(plan, client), self._commands, existing
+            )
+            if outcome == "confirmed":
+                return CommandResult(key, "CONFIRMED", None)
+            if outcome != "not_applied":
+                return CommandResult(key, str(existing["status"]), "boot resolution required")
         if existing is not None and existing["status"] in ("CONFIRMED", "SUBMITTED"):
             return CommandResult(key, str(existing["status"]), None)
         if existing is None:
@@ -961,7 +977,13 @@ class Executor:
                 await self._commands.set_status(key, "CONFIRMED", last_error=safe_error)
                 await self._notify_confirmed(plan.account_id, action, key)
                 return CommandResult(key, "CONFIRMED", safe_error)
+            if _is_unknown_error(exc):
+                return await self._mark_unresolved(plan, key, "UNKNOWN", "cancel outcome unknown")
             return await self._fail(plan, key, exc)
+        except (TimeoutError, OSError):
+            return await self._mark_unresolved(
+                plan, key, "UNKNOWN", "cancel transport outcome unknown"
+            )
         await _observe_order(self._order_observer, plan.account_id, key, action.kind.value, order)
         await self._commands.set_status(key, "CONFIRMED")
         await self._notify_confirmed(plan.account_id, action, key)
@@ -1046,6 +1068,7 @@ class Executor:
         symbol = action.payload["symbol"]
         current_attribution = attribution
         builder_invalidated = False
+        percent_price_retried = False
 
         while True:
             await self._commands.set_status(
@@ -1094,6 +1117,27 @@ class Executor:
                     )
                     await self._notify_confirmed(plan.account_id, action, key)
                     return CommandResult(key, "CONFIRMED", message), builder_invalidated
+                if (
+                    exc.code == PERCENT_PRICE_CODE
+                    and action.kind == ActionKind.MARKET_CLOSE
+                    and not percent_price_retried
+                ):
+                    # -4131 (PERCENT_PRICE) is a deterministic exchange reject (never
+                    # UNKNOWN). Entries stay strictly fail-closed; only MARKET_CLOSE
+                    # gets one bounded retry after a brief pause for transient book
+                    # whipsaws while flattening risk.
+                    percent_price_retried = True
+                    await asyncio.sleep(PERCENT_PRICE_CLOSE_RETRY_DELAY_S)
+                    attempt += 1
+                    coid = "ct" + key + f"r{attempt}"
+                    req = _with_coid(req, coid)
+                    await self._commands.set_status(
+                        key,
+                        "PENDING",
+                        last_error="retry-percent-price-close",
+                        client_order_id=coid,
+                    )
+                    continue
                 if not _is_unknown_error(exc):
                     failed = await self._fail(plan, key, exc)
                     return failed, builder_invalidated
@@ -1168,7 +1212,11 @@ class Executor:
                 plan.account_id, symbol=action.symbol
             )
         except Exception as exc:  # noqa: BLE001 - preserve the original failure
-            log.warning("flat-state check failed for %s: %s", plan.account_id, exc)
+            log.warning(
+                "flat-state check failed for %s: %s",
+                plan.account_id,
+                _safe_error_category(exc),
+            )
             return False
         wanted_side = action.payload.get("positionSide", PosSide.BOTH.value)
         for position in positions:
@@ -1412,6 +1460,15 @@ async def resolve_boot_unknowns(
             else:
                 unresolved_query_error += 1
             continue
+        if not coid and kind == ActionKind.CANCEL_ORDER:
+            outcome = await _resolve_cancel_boot(clients, commands, row)
+            if outcome == "confirmed":
+                confirmed += 1
+            elif outcome == "not_applied":
+                failed_not_found += 1
+            else:
+                unresolved_query_error += 1
+            continue
         if not coid:
             await commands.set_status(key, "UNKNOWN", last_error="boot: no coid to resolve")
             unresolved_without_coid += 1
@@ -1516,7 +1573,7 @@ async def _resolve_set_leverage_boot(
                 key,
                 attempt + 1,
                 BOOT_QUERY_ATTEMPTS,
-                exc,
+                _safe_error_category(exc),
             )
             if attempt + 1 < BOOT_QUERY_ATTEMPTS:
                 await asyncio.sleep(BOOT_QUERY_BACKOFF_S * (attempt + 1))
@@ -1586,7 +1643,7 @@ async def _resolve_set_margin_type_boot(
                 key,
                 attempt + 1,
                 BOOT_QUERY_ATTEMPTS,
-                exc,
+                _safe_error_category(exc),
             )
             if attempt + 1 < BOOT_QUERY_ATTEMPTS:
                 await asyncio.sleep(BOOT_QUERY_BACKOFF_S * (attempt + 1))
@@ -1615,6 +1672,61 @@ async def _resolve_set_margin_type_boot(
         return "confirmed"
     await commands.set_status(key, "FAILED", last_error="boot-resolved:margin-type-mismatch")
     return "not_applied"
+
+
+async def _resolve_cancel_boot(
+    clients: Callable[[str], AsterClient],
+    commands: CommandRepo,
+    row: Any,
+) -> str:
+    """Resolve an ambiguous CANCEL_ORDER via authoritative order status."""
+    key = str(row["command_key"])
+    account_id = str(row["account_id"])
+    try:
+        payload = json.loads(str(row["payload"]))
+        symbol = str(payload["symbol"])
+        orig_coid = str(payload["origClientOrderId"])
+        if not symbol or not orig_coid:
+            raise ValueError("invalid cancel payload")
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        await commands.set_status(key, "UNKNOWN", last_error="boot: malformed cancel payload")
+        return "unresolved"
+    order = None
+    for attempt in range(BOOT_QUERY_ATTEMPTS):
+        try:
+            order = await clients(account_id).query_order(
+                account_id, symbol, orig_client_order_id=orig_coid
+            )
+            break
+        except (AsterError, TimeoutError, OSError) as exc:
+            log.warning(
+                "boot resolve cancel read failed for %s (%d/%d): %s",
+                key,
+                attempt + 1,
+                BOOT_QUERY_ATTEMPTS,
+                _safe_error_category(exc),
+            )
+            if attempt + 1 < BOOT_QUERY_ATTEMPTS:
+                await asyncio.sleep(BOOT_QUERY_BACKOFF_S * (attempt + 1))
+    else:
+        await commands.set_status(
+            key, str(row["status"]), last_error="boot-query-unresolved:cancel"
+        )
+        return "unresolved"
+    if order is None:
+        await commands.set_status(key, "CONFIRMED", last_error="boot-resolved:cancel-not-found")
+        return "confirmed"
+    status = str(_order_field(order, "status", "UNKNOWN")).upper()
+    if status in {"CANCELED", "EXPIRED", "FILLED", "REJECTED"}:
+        await commands.set_status(key, "CONFIRMED", last_error=f"boot-resolved:cancel-{status}")
+        return "confirmed"
+    if status in {"NEW", "PARTIALLY_FILLED"}:
+        await commands.set_status(key, "FAILED", last_error=f"boot-resolved:still-open:{status}")
+        return "not_applied"
+    await commands.set_status(
+        key, str(row["status"]), last_error=f"boot-query-unresolved:cancel-{status}"
+    )
+    return "unresolved"
 
 
 def _with_coid(req: PlaceOrderRequest, coid: str) -> PlaceOrderRequest:

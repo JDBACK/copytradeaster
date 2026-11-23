@@ -139,16 +139,32 @@ class PlaceOrderRequest:
         return params
 
 
+def _sanitized_request_target(exc: Exception) -> str:
+    """Extract only host + path from an httpx transport error (never query/secrets)."""
+    request = getattr(exc, "request", None)
+    url = getattr(request, "url", None)
+    if url is None:
+        return ""
+    host = getattr(url, "host", "") or ""
+    path = getattr(url, "path", "") or ""
+    if host or path:
+        return f" ({host}{path})"
+    return ""
+
+
 def _wrap_transport_error(exc: Exception) -> AsterError:
     """httpx transport failures -> AsterError with UNKNOWN-classified codes.
 
     The executor treats -1006/-1007 as outcome-unknown (order may or may not
     exist on the exchange), so timeouts must surface here, not as raw httpx
-    exceptions that no caller catches.
+    exceptions that no caller catches. Never embed raw ``str(exc)`` because
+    httpx includes signed query strings in transport exception text.
     """
+    kind = type(exc).__name__
+    target = _sanitized_request_target(exc)
     if isinstance(exc, httpx.TimeoutException):
-        return AsterError(-1007, f"transport timeout: {exc}", None)
-    return AsterError(-1006, f"transport error: {exc}", None)
+        return AsterError(-1007, f"transport timeout: {kind}{target}", None)
+    return AsterError(-1006, f"transport error: {kind}{target}", None)
 
 
 class AsterClient:
@@ -220,14 +236,8 @@ class AsterClient:
         await self._limiter.acquire_request(weight)
         if is_order:
             await self._limiter.acquire_order(account_id)
-        identity = self._identities.identity(account_id)
-        key = self._keys.private_key(account_id)
-        nonce = await self._nonces.next_nonce(identity.signer)
-        _, full = prepare_signed_request(params, identity, key, nonce)
-        url = self._base_url + path + "?" + full
         if self._dry_run and method != "GET":
-            # The signed URL contains user/signer/nonce/signature query
-            # material.  Keep the action trace, never the URL or parameters.
+            # Check dry_run BEFORE burning a durable SQLite nonce or signing.
             log.info(
                 "DRY-RUN signed request method=%s path=%s account_id=%s",
                 method,
@@ -235,6 +245,11 @@ class AsterClient:
                 account_id,
             )
             return {}
+        identity = self._identities.identity(account_id)
+        key = self._keys.private_key(account_id)
+        nonce = await self._nonces.next_nonce(identity.signer)
+        _, full = prepare_signed_request(params, identity, key, nonce)
+        url = self._base_url + path + "?" + full
         try:
             resp = await self._http.request(method, url, content=b"")
         except httpx.TransportError as exc:

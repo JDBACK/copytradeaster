@@ -53,23 +53,31 @@ class TestApproveAgent:
         )
         assert body == APPROVE_OK
         sent = query_of(route.calls[0])
-        # capitalized business fields
-        assert sent["AgentName"] == "copytradeaster"
-        assert sent["AgentAddress"] == SIGNER
-        assert sent["CanPerpTrade"] == "true"
-        assert sent["CanSpotTrade"] == "false"
-        assert sent["CanWithdraw"] == "false"
-        assert sent["Expired"] == "1893456000000"
-        assert sent["AsterChain"] == "Testnet"
-        assert sent["User"] == USER
-        assert "Nonce" in sent
+        # camelCase query parameters on the wire (B2 fix)
+        assert sent["agentName"] == "copytradeaster"
+        assert sent["agentAddress"] == SIGNER
+        assert sent["canPerpTrade"] == "true"
+        assert sent["canSpotTrade"] == "false"
+        assert sent["canWithdraw"] == "false"
+        assert sent["expired"] == "1893456000000"
+        assert sent["asterChain"] == "Testnet"
+        assert sent["user"] == USER
+        assert "nonce" in sent
         assert sent["signatureChainId"] == "56"
         # builder fields included when configured
-        assert sent["Builder"].lower() == "0x" + "bb" * 20
-        assert sent["MaxFeeRate"] == "0.0001"
-        assert sent["BuilderName"] == "copytradeaster"
-        # signature recovers main wallet over capitalized message
-        msg = {k: v for k, v in sent.items() if k not in ("signature", "signatureChainId")}
+        assert sent["builder"].lower() == "0x" + "bb" * 20
+        assert sent["maxFeeRate"] == "0.0001"
+        assert sent["builderName"] == "copytradeaster"
+        # signature recovers main wallet over capitalized EIP-712 message
+        msg = {
+            k[0].upper() + k[1:]: (
+                int(v)
+                if k in ("expired", "nonce")
+                else (v == "true" if k in ("canSpotTrade", "canPerpTrade", "canWithdraw") else v)
+            )
+            for k, v in sent.items()
+            if k not in ("signature", "signatureChainId")
+        }
         # exact field order as built by approve_agent:
         # business fields, builder triple, asterChain, user, nonce
         types = {
@@ -108,7 +116,7 @@ class TestApproveAgent:
         client = make_client()
         await client.approve_agent("copyc1", agent_name="a", expired_ms=1, with_builder=False)
         sent = query_of(route.calls[0])
-        assert not any(k.startswith("Builder") or k == "MaxFeeRate" for k in sent)
+        assert not any(k.lower().startswith("builder") or k.lower() == "maxfeerate" for k in sent)
 
     @respx.mock
     async def test_empty_builder_address_omits_builder_fields(self):
@@ -116,7 +124,7 @@ class TestApproveAgent:
         client = make_client(builder_address="")
         await client.approve_agent("copyc1", agent_name="a", expired_ms=1)
         sent = query_of(route.calls[0])
-        assert "Builder" not in sent
+        assert "builder" not in sent
 
 
 class TestApproveBuilder:
@@ -126,9 +134,9 @@ class TestApproveBuilder:
         client = make_client()
         await client.approve_builder("copyc1", max_fee_rate="0.0005")
         sent = query_of(route.calls[0])
-        assert sent["MaxFeeRate"] == "0.0005"
+        assert sent["maxFeeRate"] == "0.0005"
         assert sent["signatureChainId"] == "56"
-        assert sent["User"] == USER
+        assert sent["user"] == USER
 
     async def test_requires_main_key(self):
         client = make_client(with_main=False)

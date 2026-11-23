@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 
@@ -86,6 +88,58 @@ def _error_category(exc: BaseException) -> str:
     if isinstance(exc, AsterError):
         return f"aster_{_safe_fragment(exc.code, 'error')}"
     return _safe_fragment(type(exc).__name__, "error")
+
+
+def _disable_core_dumps() -> None:
+    """Disable core dumps defensively so decrypted keys never land in a crash dump."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, OSError, ValueError):
+        return
+
+
+def _check_mainnet_file_hygiene(cfg: Settings) -> None:
+    """Fail closed on mainnet if secret/DB files are group/world-readable or wallet*.txt exists."""
+    violations: list[str] = []
+    if os.name == "posix":
+        db_path = Path(cfg.db_path)
+        sensitive_paths = [
+            db_path,
+            db_path.with_name(f"{db_path.name}-wal"),
+            db_path.with_name(f"{db_path.name}-shm"),
+            Path(".env"),
+            Path(cfg.telegram_bot_key_file),
+        ]
+        seen_paths: set[Path] = set()
+        for candidate in sensitive_paths:
+            if not candidate.exists():
+                continue
+            resolved = candidate.resolve()
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            mode = candidate.stat().st_mode
+            if mode & 0o077:
+                violations.append(f"insecure-mode:{candidate.name}:{oct(mode & 0o777)}")
+
+    wallet_dirs = [Path("."), Path("data"), Path(cfg.db_path).parent]
+    seen_wallets: set[Path] = set()
+    for directory in wallet_dirs:
+        if not directory.is_dir():
+            continue
+        for wallet_file in sorted(directory.glob("wallet*.txt")):
+            if not wallet_file.is_file():
+                continue
+            resolved = wallet_file.resolve()
+            if resolved in seen_wallets:
+                continue
+            seen_wallets.add(resolved)
+            violations.append(f"plaintext-wallet:{wallet_file.name}")
+
+    if violations:
+        raise RuntimeError(f"mainnet preflight file hygiene: {','.join(violations)}")
 
 
 def validate_shadow_boot(cfg: Settings, accounts) -> None:
@@ -471,9 +525,11 @@ class App:
                 raise RuntimeError(
                     f"mainnet preflight {account_id}: {','.join(report.blocked_names())}"
                 )
+        _check_mainnet_file_hygiene(cfg)
 
     async def start(self) -> None:
         cfg = self.cfg
+        _disable_core_dumps()
         self._entry_admission_ready = False
         self._stream_connected = False
         self._stream_epoch = 0

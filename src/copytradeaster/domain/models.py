@@ -35,6 +35,27 @@ def normalize_margin_type(value: str | None) -> str | None:
     return None
 
 
+def format_money(value: Decimal, *, strip_zeros: bool = True) -> str:
+    """Format a Decimal without scientific notation, normalizing zero to '0'."""
+    if value == 0:
+        return "0"
+    text = format(value, "f")
+    if strip_zeros and "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def parse_bool_flag(value: object) -> bool:
+    """Parse SQLite/config boolean flags strictly (True/1/'1'/'true'/'yes'/'on')."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().casefold() in {"1", "true", "yes", "on"}
+    return False
+
+
 class ActionKind(StrEnum):
     SET_MARGIN_TYPE = "SET_MARGIN_TYPE"
     SET_LEVERAGE = "SET_LEVERAGE"
@@ -324,4 +345,7 @@ __all__ = [
     "TargetState",
     "TradingIdentity",
     "ZeroReason",
+    "format_money",
+    "normalize_margin_type",
+    "parse_bool_flag",
 ]

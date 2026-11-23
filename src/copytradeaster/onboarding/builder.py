@@ -28,7 +28,7 @@ from copytradeaster.aster.management_api import (
     post_signed_registration,
 )
 from copytradeaster.aster.models import BuilderDTO
-from copytradeaster.aster.network_profile import is_official_combination
+from copytradeaster.aster.network_profile import MAINNET_REST_HOST, is_official_combination
 from copytradeaster.aster.signing import (
     eip712_json_payload,
     next_nonce,
@@ -206,30 +206,17 @@ class BuilderOnboardingService:
             if existing is not None:
                 if existing.state == "PREPARED":
                     if (
-                        now_ms <= existing.approval_deadline_ms
+                        not existing.pending_id.startswith(REAUTH_PENDING_PREFIX)
+                        and now_ms <= existing.approval_deadline_ms
                         and existing.user_address.lower() == user_address.lower()
+                        and self._attempt_matches_config(existing)
                     ):
                         log.info(
                             "builder onboarding returned existing prepared pending_id=%s ttl_s=%s",
                             existing.pending_id,
                             self._config.approval_ttl_s,
                         )
-                        return BuilderPrepareResult(
-                            pending_id=existing.pending_id,
-                            masked_user_address=mask_address(existing.user_address),
-                            masked_signer_address=mask_address(existing.signer_address),
-                            builder_masked=mask_address(self._config.builder_address),
-                            builder_name=self._config.builder_name,
-                            max_fee_rate=self._config.max_fee_rate,
-                            signature_plan="combined_approve_agent",
-                            can_perp_trade=True,
-                            can_withdraw=False,
-                            agent_expires_at_ms=existing.agent_expires_at_ms,
-                            approval_expires_at_ms=existing.approval_deadline_ms,
-                            eip712=eip712_json_payload(
-                                existing.params, "ApproveAgent", self._config.registration_chain_id
-                            ),
-                        )
+                        return self._prepare_result(existing)
                     await self._store.delete_builder_attempt(request.telegram_user_id)
                 elif existing.state in {"APPROVAL_SENT", "APPROVED"}:
                     log.info(
@@ -237,22 +224,7 @@ class BuilderOnboardingService:
                         existing.pending_id,
                         existing.state,
                     )
-                    return BuilderPrepareResult(
-                        pending_id=existing.pending_id,
-                        masked_user_address=mask_address(existing.user_address),
-                        masked_signer_address=mask_address(existing.signer_address),
-                        builder_masked=mask_address(self._config.builder_address),
-                        builder_name=self._config.builder_name,
-                        max_fee_rate=self._config.max_fee_rate,
-                        signature_plan="combined_approve_agent",
-                        can_perp_trade=True,
-                        can_withdraw=False,
-                        agent_expires_at_ms=existing.agent_expires_at_ms,
-                        approval_expires_at_ms=existing.approval_deadline_ms,
-                        eip712=eip712_json_payload(
-                            existing.params, "ApproveAgent", self._config.registration_chain_id
-                        ),
-                    )
+                    return self._prepare_result(existing)
 
             signer_address, signer_private_key = self._signer_factory()
             agent_expires_at_ms = now_ms + self._config.agent_expiry_days * 86_400_000
@@ -267,7 +239,7 @@ class BuilderOnboardingService:
                 "builder": self._config.builder_address,
                 "maxFeeRate": self._config.max_fee_rate,
                 "builderName": self._config.builder_name,
-                "asterChain": "Testnet",
+                "asterChain": self._config.aster_chain,
                 "user": user_address,
                 "nonce": next_nonce(),
             }
@@ -292,20 +264,7 @@ class BuilderOnboardingService:
             pending_id,
             self._config.approval_ttl_s,
         )
-        return BuilderPrepareResult(
-            pending_id=pending_id,
-            masked_user_address=mask_address(user_address),
-            masked_signer_address=mask_address(signer_address),
-            builder_masked=mask_address(self._config.builder_address),
-            builder_name=self._config.builder_name,
-            max_fee_rate=self._config.max_fee_rate,
-            signature_plan="combined_approve_agent",
-            can_perp_trade=True,
-            can_withdraw=False,
-            agent_expires_at_ms=agent_expires_at_ms,
-            approval_expires_at_ms=deadline_ms,
-            eip712=eip712_json_payload(params, "ApproveAgent", self._config.registration_chain_id),
-        )
+        return self._prepare_result(attempt)
 
     # --- submit ---------------------------------------------------------------
 
@@ -555,6 +514,38 @@ class BuilderOnboardingService:
         ):
             raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
 
+    def _attempt_matches_config(self, attempt: BuilderOnboardingAttempt) -> bool:
+        params = attempt.params
+        return (
+            str(params.get("builder", "")).strip().lower()
+            == self._config.builder_address.strip().lower()
+            and str(params.get("builderName", "")) == self._config.builder_name
+            and str(params.get("maxFeeRate", "")) == self._config.max_fee_rate
+            and str(params.get("agentName", "")) == self._config.agent_name
+            and str(params.get("asterChain", "")) == self._config.aster_chain
+        )
+
+    def _prepare_result(self, attempt: BuilderOnboardingAttempt) -> BuilderPrepareResult:
+        """Build DTO fields directly from ``attempt.params`` so UI & EIP-712 cannot diverge."""
+        params = attempt.params
+        builder_address = str(params.get("builder") or self._config.builder_address)
+        builder_name = str(params.get("builderName") or self._config.builder_name)
+        max_fee_rate = str(params.get("maxFeeRate") or self._config.max_fee_rate)
+        return BuilderPrepareResult(
+            pending_id=attempt.pending_id,
+            masked_user_address=mask_address(attempt.user_address),
+            masked_signer_address=mask_address(attempt.signer_address),
+            builder_masked=mask_address(builder_address),
+            builder_name=builder_name,
+            max_fee_rate=max_fee_rate,
+            signature_plan="combined_approve_agent",
+            can_perp_trade=bool(params.get("canPerpTrade", True)),
+            can_withdraw=bool(params.get("canWithdraw", False)),
+            agent_expires_at_ms=attempt.agent_expires_at_ms,
+            approval_expires_at_ms=attempt.approval_deadline_ms,
+            eip712=eip712_json_payload(params, "ApproveAgent", self._config.registration_chain_id),
+        )
+
     def _reauth_params(self, ctx: ReauthorizeContext, now_ms: int) -> tuple[dict, int, int]:
         agent_expires_at_ms = now_ms + self._config.agent_expiry_days * 86_400_000
         params: dict = {
@@ -567,7 +558,7 @@ class BuilderOnboardingService:
             "builder": self._config.builder_address,
             "maxFeeRate": self._config.max_fee_rate,
             "builderName": self._config.builder_name,
-            "asterChain": "Testnet",
+            "asterChain": self._config.aster_chain,
             "user": ctx.user_address,
             "nonce": next_nonce(),
         }
@@ -575,22 +566,7 @@ class BuilderOnboardingService:
         return params, agent_expires_at_ms, deadline_ms
 
     def _reauth_result(self, attempt: BuilderOnboardingAttempt) -> BuilderPrepareResult:
-        return BuilderPrepareResult(
-            pending_id=attempt.pending_id,
-            masked_user_address=mask_address(attempt.user_address),
-            masked_signer_address=mask_address(attempt.signer_address),
-            builder_masked=mask_address(self._config.builder_address),
-            builder_name=self._config.builder_name,
-            max_fee_rate=self._config.max_fee_rate,
-            signature_plan="combined_approve_agent",
-            can_perp_trade=True,
-            can_withdraw=False,
-            agent_expires_at_ms=attempt.agent_expires_at_ms,
-            approval_expires_at_ms=attempt.approval_deadline_ms,
-            eip712=eip712_json_payload(
-                attempt.params, "ApproveAgent", self._config.registration_chain_id
-            ),
-        )
+        return self._prepare_result(attempt)
 
     async def reauthorize_prepare(self, telegram_user_id: int) -> BuilderPrepareResult:
         """Build a same-signer re-approval payload for the current identity.
@@ -615,6 +591,7 @@ class BuilderOnboardingService:
                     and existing.account_id == ctx.account_id
                     and existing.user_address.lower() == ctx.user_address.lower()
                     and existing.signer_address.lower() == ctx.signer_address.lower()
+                    and self._attempt_matches_config(existing)
                 )
                 if same_target:
                     return self._reauth_result(existing)
@@ -634,20 +611,7 @@ class BuilderOnboardingService:
             )
             await self._store.save_builder_attempt(attempt)
         log.info("builder reauthorization prepared account_id=%s", ctx.account_id)
-        return BuilderPrepareResult(
-            pending_id=attempt.pending_id,
-            masked_user_address=mask_address(ctx.user_address),
-            masked_signer_address=mask_address(ctx.signer_address),
-            builder_masked=mask_address(self._config.builder_address),
-            builder_name=self._config.builder_name,
-            max_fee_rate=self._config.max_fee_rate,
-            signature_plan="combined_approve_agent",
-            can_perp_trade=True,
-            can_withdraw=False,
-            agent_expires_at_ms=agent_expires_at_ms,
-            approval_expires_at_ms=deadline_ms,
-            eip712=eip712_json_payload(params, "ApproveAgent", self._config.registration_chain_id),
-        )
+        return self._reauth_result(attempt)
 
     async def _open_runtime_client(self, account_id: str) -> SignedReadClient:
         if self._runtime_client_factory is None:
@@ -910,6 +874,10 @@ class BuilderOnboardingService:
             self._config.base_url, self._config.trading_chain_id
         ):
             raise OnboardingError(OnboardingErrorCode.TESTNET_REQUIRED)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        expected_chain = "Mainnet" if host == MAINNET_REST_HOST else "Testnet"
+        if self._config.aster_chain != expected_chain:
+            raise OnboardingError(OnboardingErrorCode.INVALID_CONFIG)
         if not self._config.builder_address:
             raise OnboardingError(OnboardingErrorCode.BUILDER_CONFIG_MISSING)
         if self._config.agent_expiry_days <= 0 or self._config.approval_ttl_s <= 0:

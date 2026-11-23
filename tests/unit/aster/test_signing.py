@@ -102,15 +102,17 @@ class TestSignRegistration:
             "nonce": 123,
         }
         out, qs = sign_registration(params, MAIN_KEY, primary_type="ApproveAgent")
-        assert out["AgentName"] == "copytradeaster"  # capitalization
+        # HTTP query params stay camelCase (B2 fix) while EIP-712 signs capitalized keys
+        assert out["agentName"] == "copytradeaster"
+        assert "AgentName" not in out
         assert out["signatureChainId"] == "56"
         assert "signature" in out
         sent = dict(parse_qsl(qs))
-        assert sent["CanPerpTrade"] == "true"  # bool -> lowercase string
-        assert sent["Nonce"] == "123"
-        assert sent["Expired"] == "1893456000000"  # int -> uint256 field
+        assert sent["canPerpTrade"] == "true"  # bool -> lowercase string
+        assert sent["nonce"] == "123"
+        assert sent["expired"] == "1893456000000"  # int -> uint256 field
         # signature recovers the MAIN wallet address over the capitalized message
-        msg = {k: v for k, v in out.items() if k not in ("signature", "signatureChainId")}
+        msg = {k[0].upper() + k[1:]: v for k, v in params.items()}
         typed = encode_typed_data(
             domain_data={**EIP712_DOMAIN_BASE, "chainId": 56},
             message_types={
@@ -140,7 +142,7 @@ class TestSignRegistration:
             "nonce": 5,
         }
         out, _ = sign_registration(params, MAIN_KEY, primary_type="ApproveBuilder")
-        assert out["Builder"] == "0xbuilder"
-        assert out["MaxFeeRate"] == "0.0001"
-        assert out["BuilderName"] == "x"
+        assert out["builder"] == "0xbuilder"
+        assert out["maxFeeRate"] == "0.0001"
+        assert out["builderName"] == "x"
         assert out["signatureChainId"] == "56"
