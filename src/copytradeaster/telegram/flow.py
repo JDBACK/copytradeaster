@@ -1,11 +1,10 @@
-"""Finite-state input flows and transport-side confirmation lifetime."""
+"""Finite-state input flows for direct testnet onboarding and risk/admin entry."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -17,11 +16,12 @@ from aiogram.types import CallbackQuery, Message
 from copytradeaster.application.models import (
     ApplicationError,
     ApplicationProtocol,
-    Confirmation,
     DirectCredentialsInput,
     OnboardingApplicationError,
     UserContext,
 )
+from copytradeaster.config import Settings
+from copytradeaster.telegram.confirmations import SingleUseConfirmationStore
 from copytradeaster.telegram.menu import (
     MenuAction,
     MenuCallback,
@@ -29,6 +29,7 @@ from copytradeaster.telegram.menu import (
     MenuSession,
     MenuView,
     _is_narrow_edit_failure,
+    render_error,
     render_onboarding_error,
     render_onboarding_expired,
     render_onboarding_intro,
@@ -37,6 +38,10 @@ from copytradeaster.telegram.menu import (
 
 logger = logging.getLogger(__name__)
 ONBOARDING_TTL_SECONDS = 15 * 60
+_MAINNET_DIRECT_DENIED = (
+    "Прямое подключение по приватному ключу доступно только в тестовой сети. "
+    "В основной сети используйте Mini App."
+)
 
 
 class OnboardingFlow(StatesGroup):
@@ -61,77 +66,6 @@ class AdminUserFlow(StatesGroup):
     telegram_user_id = State()
 
 
-class SingleUseConfirmationStore:
-    """Process-local TTL and one-shot guard for destructive callback tokens."""
-
-    def __init__(self, ttl_seconds: float = 60.0) -> None:
-        if ttl_seconds <= 0:
-            raise ValueError("confirmation TTL must be positive")
-        self.ttl_seconds = ttl_seconds
-        self._items: dict[
-            str, tuple[Confirmation, datetime, int | None, int | None, int | None]
-        ] = {}
-        self._lock = asyncio.Lock()
-
-    async def put(
-        self,
-        confirmation: Confirmation,
-        *,
-        user_id: int | None = None,
-        chat_id: int | None = None,
-        message_id: int | None = None,
-    ) -> None:
-        expires = confirmation.expires_at or (
-            datetime.now(UTC) + timedelta(seconds=self.ttl_seconds)
-        )
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=UTC)
-        async with self._lock:
-            self._items[confirmation.token] = (
-                confirmation,
-                expires,
-                user_id,
-                chat_id,
-                message_id,
-            )
-
-    async def consume(
-        self,
-        token: str,
-        *,
-        user_id: int | None = None,
-        chat_id: int | None = None,
-        message_id: int | None = None,
-    ) -> Confirmation | None:
-        now = datetime.now(UTC)
-        async with self._lock:
-            item = self._items.get(token)
-            if item is not None:
-                _, _, bound_user, bound_chat, bound_message = item
-                if bound_user is not None and (user_id, chat_id, message_id) != (
-                    bound_user,
-                    bound_chat,
-                    bound_message,
-                ):
-                    return None
-                self._items.pop(token, None)
-        if item is None:
-            return None
-        confirmation, expires, _, _, _ = item
-        if expires <= now:
-            return None
-        return confirmation
-
-    async def purge(self) -> None:
-        now = datetime.now(UTC)
-        async with self._lock:
-            expired = [
-                token for token, (_, expires, _, _, _) in self._items.items() if expires <= now
-            ]
-            for token in expired:
-                self._items.pop(token, None)
-
-
 def create_flow_router() -> Router:
     router = Router(name="telegram_onboarding")
 
@@ -145,6 +79,7 @@ def create_flow_router() -> Router:
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
+        settings: Settings,
     ) -> None:
         from copytradeaster.telegram.routers.common import _callback_scope
 
@@ -152,19 +87,24 @@ def create_flow_router() -> Router:
             if not accepted:
                 return
             await state.clear()
+            if not settings.is_testnet:
+                await _open_callback_view(
+                    menu,
+                    bot,
+                    query,
+                    user_context,
+                    render_error(_MAINNET_DIRECT_DENIED, callback_data.revision + 1),
+                    state=state,
+                )
+                return
             await state.set_state(OnboardingFlow.consent)
-            await state.update_data(started_at=time.time())
             replacing = callback_data.action is MenuAction.REPLACE
-            await state.update_data(onboarding_mode="replace" if replacing else "connect")
-            view = render_onboarding_intro(callback_data.revision + 1, replacement=replacing)
-            await _open_callback_view(
-                menu,
-                bot,
-                query,
-                user_context,
-                view,
-                state=state,
+            await state.update_data(
+                started_at=time.time(),
+                onboarding_mode="replace" if replacing else "connect",
             )
+            view = render_onboarding_intro(callback_data.revision + 1, replacement=replacing)
+            await _open_callback_view(menu, bot, query, user_context, view, state=state)
 
     @router.callback_query(MenuCallback.filter(F.action == MenuAction.ONBOARDING_RETRY))
     async def onboarding_retry(
@@ -174,6 +114,7 @@ def create_flow_router() -> Router:
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
+        settings: Settings,
     ) -> None:
         from copytradeaster.telegram.routers.common import _callback_scope
 
@@ -181,6 +122,16 @@ def create_flow_router() -> Router:
             if not accepted:
                 return
             await state.clear()
+            if not settings.is_testnet:
+                await _open_callback_view(
+                    menu,
+                    bot,
+                    query,
+                    user_context,
+                    render_error(_MAINNET_DIRECT_DENIED, callback_data.revision + 1),
+                    state=state,
+                )
+                return
             await state.set_state(OnboardingFlow.consent)
             await state.update_data(
                 started_at=time.time(),
@@ -193,12 +144,13 @@ def create_flow_router() -> Router:
                     anchor_chat_id=message.chat.id,
                     anchor_message_id=message.message_id,
                 )
-            await _open_state_transition_view(
+            await _render_fsm_anchor(
                 menu,
                 bot,
                 user_context,
                 state,
                 render_onboarding_intro(callback_data.revision + 1, replacement=replacing),
+                replace_card=True,
             )
 
     @router.callback_query(MenuCallback.filter(F.action == MenuAction.CONSENT))
@@ -209,20 +161,37 @@ def create_flow_router() -> Router:
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
+        settings: Settings,
     ) -> None:
         from copytradeaster.telegram.routers.common import _callback_scope
 
         async with _callback_scope(query, callback_data, menu, user_context) as accepted:
             if not accepted:
                 return
-            if await _expired(state):
+            if not settings.is_testnet:
                 await state.clear()
                 await _open_callback_view(
                     menu,
                     bot,
                     query,
                     user_context,
-                    await menu.dashboard(user_context.user_id, callback_data.revision + 1),
+                    render_error(_MAINNET_DIRECT_DENIED, callback_data.revision + 1),
+                    state=state,
+                )
+                return
+            if await _expired(state):
+                data = await state.get_data()
+                replacement = data.get("onboarding_mode") == "replace"
+                await state.clear()
+                await _open_callback_view(
+                    menu,
+                    bot,
+                    query,
+                    user_context,
+                    render_onboarding_expired(
+                        revision=callback_data.revision + 1,
+                        replacement=replacement,
+                    ),
                     state=state,
                 )
                 return
@@ -232,7 +201,35 @@ def create_flow_router() -> Router:
                 "тот, что выбран в верхней панели Aster testnet.",
                 callback_data.revision + 1,
             )
-            await _open_state_transition_view(menu, bot, user_context, state, view)
+            await _render_fsm_anchor(menu, bot, user_context, state, view, replace_card=True)
+
+    @router.message(StateFilter(OnboardingFlow.consent, OnboardingFlow.checking))
+    async def onboarding_early_or_busy_input(
+        message: Message,
+        state: FSMContext,
+        menu: MenuEngine,
+        bot: Bot,
+        user_context: UserContext,
+    ) -> None:
+        """Delete accidental early secret pastes during consent or checking."""
+        await _delete_onboarding_input_best_effort(message)
+        current = await state.get_state()
+        if current == OnboardingFlow.consent.state:
+            if await _expired(state):
+                await _show_expired_recovery(menu, bot, user_context, state)
+                return
+            data = await state.get_data()
+            replacing = data.get("onboarding_mode") == "replace"
+            await _render_fsm_anchor(
+                menu,
+                bot,
+                user_context,
+                state,
+                render_onboarding_intro(
+                    await _state_revision(menu, user_context, state),
+                    replacement=replacing,
+                ),
+            )
 
     @router.message(StateFilter(OnboardingFlow.user_address))
     async def user_address(
@@ -248,7 +245,7 @@ def create_flow_router() -> Router:
             return
         value = _text_value(message)
         if not value:
-            await _open_state_view(
+            await _render_fsm_anchor(
                 menu,
                 bot,
                 user_context,
@@ -262,7 +259,7 @@ def create_flow_router() -> Router:
             return
         await state.update_data(user_address=value)
         await state.set_state(OnboardingFlow.signer_address)
-        await _open_state_transition_view(
+        await _render_fsm_anchor(
             menu,
             bot,
             user_context,
@@ -272,6 +269,7 @@ def create_flow_router() -> Router:
                 "со страницы Aster API Wallet.",
                 await _state_revision(menu, user_context, state),
             ),
+            replace_card=True,
         )
 
     @router.message(StateFilter(OnboardingFlow.signer_address))
@@ -288,7 +286,7 @@ def create_flow_router() -> Router:
             return
         value = _text_value(message)
         if not value:
-            await _open_state_view(
+            await _render_fsm_anchor(
                 menu,
                 bot,
                 user_context,
@@ -301,7 +299,7 @@ def create_flow_router() -> Router:
             return
         await state.update_data(signer_address=value)
         await state.set_state(OnboardingFlow.private_key)
-        await _open_state_transition_view(
+        await _render_fsm_anchor(
             menu,
             bot,
             user_context,
@@ -311,6 +309,7 @@ def create_flow_router() -> Router:
                 "отдельным сообщением. Бот удалит его сразу после получения, до обращения к Aster.",
                 await _state_revision(menu, user_context, state),
             ),
+            replace_card=True,
         )
 
     @router.message(StateFilter(OnboardingFlow.private_key))
@@ -328,7 +327,7 @@ def create_flow_router() -> Router:
             return
         key = _text_value(message)
         if not key:
-            await _open_state_view(
+            await _render_fsm_anchor(
                 menu,
                 bot,
                 user_context,
@@ -341,7 +340,7 @@ def create_flow_router() -> Router:
             return
 
         await state.set_state(OnboardingFlow.checking)
-        await _open_state_view(
+        await _render_fsm_anchor(
             menu,
             bot,
             user_context,
@@ -365,24 +364,12 @@ def create_flow_router() -> Router:
                 await application.replace_direct(user_context.user_id, credentials)
             else:
                 await application.connect_direct(user_context.user_id, credentials)
-            revision = 0
-            anchor_message_id = data.get("anchor_message_id")
-            if isinstance(anchor_message_id, int):
-                session = await menu.sessions.get(
-                    user_context.user_id,
-                    int(data.get("anchor_chat_id", user_context.chat_id)),
-                    anchor_message_id,
-                )
-                if session is not None:
-                    revision = session.revision + 1
+            revision = await _state_revision(menu, user_context, state)
             view = await menu.dashboard(user_context.user_id, revision=revision)
-            # A successful connection is intentionally paused.  Re-render the
-            # dashboard from the application so no credential-derived data is
-            # kept in FSM context.
-            await _replace_anchor(menu, bot, user_context, state, view)
+            await _render_fsm_anchor(menu, bot, user_context, state, view)
         except OnboardingApplicationError as exc:
             revision = await _state_revision(menu, user_context, state)
-            await _open_state_view(
+            await _render_fsm_anchor(
                 menu,
                 bot,
                 user_context,
@@ -395,7 +382,21 @@ def create_flow_router() -> Router:
             )
         except ApplicationError:
             revision = await _state_revision(menu, user_context, state)
-            await _open_state_view(
+            await _render_fsm_anchor(
+                menu,
+                bot,
+                user_context,
+                state,
+                render_onboarding_error(
+                    None,
+                    revision=revision,
+                    replacement=replacement_mode,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - never leave card stuck on "Проверяем..."
+            logger.warning("direct onboarding failed unexpectedly (%s)", type(exc).__name__)
+            revision = await _state_revision(menu, user_context, state)
+            await _render_fsm_anchor(
                 menu,
                 bot,
                 user_context,
@@ -468,7 +469,7 @@ async def _show_expired_recovery(
     replacement = data.get("onboarding_mode") == "replace"
     revision = await _state_revision(menu, context, state)
     try:
-        await _open_state_view(
+        await _render_fsm_anchor(
             menu,
             bot,
             context,
@@ -535,89 +536,41 @@ async def _state_revision(menu: MenuEngine, context: UserContext, state: FSMCont
     return session.revision + 1 if session is not None else 0
 
 
-async def _open_state_view(
+async def _remember_session(
     menu: MenuEngine,
-    bot: Bot,
-    context: UserContext,
-    state: FSMContext,
+    *,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
     view: MenuView,
 ) -> None:
-    data = await state.get_data()
-    chat_id = int(data.get("anchor_chat_id", context.chat_id))
-    message_id = data.get("anchor_message_id")
-    if isinstance(message_id, int):
-        try:
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=view.text,
-                reply_markup=view.markup,
-                parse_mode=None,
-            )
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower() and not _is_narrow_edit_failure(
-                exc
-            ):
-                raise
-            if "message is not modified" in str(exc).lower():
-                await menu.sessions.remember(
-                    MenuSession(
-                        user_id=context.user_id,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        screen=view.screen,
-                        revision=view.revision,
-                        updated_at=datetime.now(UTC),
-                    )
-                )
-                return
-            await menu.sessions.invalidate(context.user_id, chat_id, message_id)
-            await _forget_anchor(state, chat_id=chat_id, message_id=message_id)
-        else:
-            await menu.sessions.remember(
-                MenuSession(
-                    user_id=context.user_id,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    screen=view.screen,
-                    revision=view.revision,
-                    updated_at=datetime.now(UTC),
-                )
-            )
-            return
-    sent = await bot.send_message(
-        chat_id=chat_id,
-        text=view.text,
-        reply_markup=view.markup,
-        parse_mode=None,
-    )
-    if isinstance(sent, Message):
-        await state.update_data(anchor_chat_id=sent.chat.id, anchor_message_id=sent.message_id)
-        await menu.sessions.remember(
-            MenuSession(
-                user_id=context.user_id,
-                chat_id=sent.chat.id,
-                message_id=sent.message_id,
-                screen=view.screen,
-                revision=view.revision,
-                updated_at=datetime.now(UTC),
-            )
+    await menu.sessions.remember(
+        MenuSession(
+            user_id=user_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            screen=view.screen,
+            revision=view.revision,
+            updated_at=datetime.now(UTC),
         )
+    )
 
 
-async def _open_state_transition_view(
+async def _render_fsm_anchor(
     menu: MenuEngine,
     bot: Bot,
     context: UserContext,
     state: FSMContext,
     view: MenuView,
+    *,
+    replace_card: bool = False,
 ) -> None:
-    """Advance onboarding on a fresh card, falling back to an in-place edit."""
+    """Update or replace the FSM anchor card through one single-anchor code path."""
     data = await state.get_data()
     chat_id = int(data.get("anchor_chat_id", context.chat_id))
     message_id = data.get("anchor_message_id")
     if isinstance(message_id, int):
-        if await _delete_onboarding_prompt_best_effort(
+        if replace_card and await _delete_onboarding_prompt_best_effort(
             bot,
             chat_id=chat_id,
             message_id=message_id,
@@ -634,22 +587,30 @@ async def _open_state_transition_view(
                     parse_mode=None,
                 )
             except TelegramBadRequest as exc:
+                lowered = str(exc).lower()
+                if "message is not modified" in lowered:
+                    await _remember_session(
+                        menu,
+                        user_id=context.user_id,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        view=view,
+                    )
+                    return
                 if not _is_narrow_edit_failure(exc):
                     raise
                 await menu.sessions.invalidate(context.user_id, chat_id, message_id)
                 await _forget_anchor(state, chat_id=chat_id, message_id=message_id)
             else:
-                await menu.sessions.remember(
-                    MenuSession(
-                        user_id=context.user_id,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        screen=view.screen,
-                        revision=view.revision,
-                        updated_at=datetime.now(UTC),
-                    )
+                await _remember_session(
+                    menu,
+                    user_id=context.user_id,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    view=view,
                 )
                 return
+
     sent = await bot.send_message(
         chat_id=chat_id,
         text=view.text,
@@ -658,84 +619,20 @@ async def _open_state_transition_view(
     )
     if isinstance(sent, Message):
         await state.update_data(anchor_chat_id=sent.chat.id, anchor_message_id=sent.message_id)
-        await menu.sessions.remember(
-            MenuSession(
-                user_id=context.user_id,
-                chat_id=sent.chat.id,
-                message_id=sent.message_id,
-                screen=view.screen,
-                revision=view.revision,
-                updated_at=datetime.now(UTC),
-            )
+        await _remember_session(
+            menu,
+            user_id=context.user_id,
+            chat_id=sent.chat.id,
+            message_id=sent.message_id,
+            view=view,
         )
 
 
-async def _replace_anchor(
-    menu: MenuEngine,
-    bot: Bot,
-    context: UserContext,
-    state: FSMContext,
-    view: MenuView,
-) -> None:
-    data = await state.get_data()
-    chat_id = int(data.get("anchor_chat_id", context.chat_id))
-    # Onboarding sends its prompt through the same single-anchor API when the
-    # original callback message is available.  If it is gone, send a fresh
-    # dashboard and let normal menu navigation continue.
-    sent: Message | None = None
-    message_id = data.get("anchor_message_id")
-    if isinstance(message_id, int):
-        try:
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=view.text,
-                reply_markup=view.markup,
-                parse_mode=None,
-            )
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower() and not _is_narrow_edit_failure(
-                exc
-            ):
-                raise
-            if "message is not modified" in str(exc).lower():
-                await menu.sessions.remember(
-                    MenuSession(
-                        user_id=context.user_id,
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        screen=view.screen,
-                        revision=view.revision,
-                        updated_at=datetime.now(UTC),
-                    )
-                )
-                return
-            await menu.sessions.invalidate(context.user_id, chat_id, message_id)
-            await _forget_anchor(state, chat_id=chat_id, message_id=message_id)
-        else:
-            await menu.sessions.remember(
-                MenuSession(
-                    user_id=context.user_id,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    screen=view.screen,
-                    revision=view.revision,
-                    updated_at=datetime.now(UTC),
-                )
-            )
-            return
-    sent = await bot.send_message(
-        chat_id=chat_id, text=view.text, reply_markup=view.markup, parse_mode=None
-    )
-    if isinstance(sent, Message):
-        await state.update_data(anchor_chat_id=sent.chat.id, anchor_message_id=sent.message_id)
-        await menu.sessions.remember(
-            MenuSession(
-                user_id=context.user_id,
-                chat_id=sent.chat.id,
-                message_id=sent.message_id,
-                screen=view.screen,
-                revision=view.revision,
-                updated_at=datetime.now(UTC),
-            )
-        )
+__all__ = [
+    "ONBOARDING_TTL_SECONDS",
+    "AdminUserFlow",
+    "OnboardingFlow",
+    "RiskFlow",
+    "SingleUseConfirmationStore",
+    "create_flow_router",
+]

@@ -11,6 +11,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import AiogramError
+from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import (
     BotCommand,
@@ -25,8 +26,9 @@ from aiogram.types import (
 
 from copytradeaster.application.models import ApplicationProtocol, UserContext
 from copytradeaster.config import Settings
-from copytradeaster.telegram.access import CaptchaChallengeStore
-from copytradeaster.telegram.flow import SingleUseConfirmationStore, create_flow_router
+from copytradeaster.telegram.access import AdminAlertThrottler, CaptchaChallengeStore
+from copytradeaster.telegram.confirmations import SingleUseConfirmationStore
+from copytradeaster.telegram.flow import create_flow_router
 from copytradeaster.telegram.menu import MenuEngine, MenuSessionStore
 from copytradeaster.telegram.middleware import (
     BoundedTaskTracker,
@@ -35,6 +37,7 @@ from copytradeaster.telegram.middleware import (
     TelegramTaskMiddleware,
 )
 from copytradeaster.telegram.routers.access import create_access_router
+from copytradeaster.telegram.routers.admin import create_admin_router
 from copytradeaster.telegram.routers.common import create_common_router
 from copytradeaster.telegram.routers.settings import create_settings_router
 
@@ -68,11 +71,10 @@ def create_dispatcher(
         MenuSessionStore(),
         admin_ids=frozenset(settings.telegram_admin_ids),
         miniapp_public_url=settings.miniapp_public_url if settings.miniapp_enabled else None,
+        direct_onboarding_enabled=settings.is_testnet,
     )
-    # Dispatcher normally installs FSM first; move it behind an update-level
-    # callback acknowledgement so a second callback cannot wait on
-    # SimpleEventIsolation before Telegram gets its mandatory answer.
     access_captcha = CaptchaChallengeStore()
+    alert_throttler = AdminAlertThrottler()
     dispatcher = Dispatcher(
         storage=MemoryStorage(),
         events_isolation=SimpleEventIsolation(),
@@ -87,15 +89,17 @@ def create_dispatcher(
     dispatcher.update.outer_middleware(CallbackAnswerMiddleware())
     dispatcher.update.outer_middleware(dispatcher.fsm)
 
-    access = create_access_router(access_captcha)
+    access = create_access_router(access_captcha, alert_throttler=alert_throttler)
     common = create_common_router()
     flow = create_flow_router()
     settings_router = create_settings_router(dispatcher.workflow_data["confirmations"])
+    admin_router = create_admin_router()
     fallback = _create_fallback_router()
     dispatcher.include_router(access)
     dispatcher.include_router(common)
     dispatcher.include_router(flow)
     dispatcher.include_router(settings_router)
+    dispatcher.include_router(admin_router)
     dispatcher.include_router(fallback)
 
     dispatcher.message.outer_middleware(TelegramTaskMiddleware(tracker))
@@ -113,24 +117,41 @@ def _create_fallback_router() -> Router:
     @router.callback_query()
     async def malformed_callback(
         query: CallbackQuery,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        """Answer malformed/unknown callback data and retire old buttons."""
+        """Answer malformed/unknown callback data, clear FSM, and retire old buttons."""
+        await state.clear()
         message = query.message if isinstance(query.message, Message) else None
-        session = (
-            await menu.sessions.get(user_context.user_id, message.chat.id, message.message_id)
-            if message is not None
-            else None
-        )
-        revision = session.revision + 1 if session is not None else 0
+        if message is not None:
+            async with menu.sessions.serialized(
+                user_context.user_id,
+                message.chat.id,
+                message.message_id,
+            ):
+                session = await menu.sessions.get(
+                    user_context.user_id,
+                    message.chat.id,
+                    message.message_id,
+                )
+                revision = session.revision + 1 if session is not None else 0
+                await menu.open(
+                    bot,
+                    user_id=user_context.user_id,
+                    chat_id=user_context.chat_id,
+                    view=await menu.dashboard(user_context.user_id, revision=revision),
+                    message=message,
+                    query=query,
+                )
+            return
         await menu.open(
             bot,
             user_id=user_context.user_id,
             chat_id=user_context.chat_id,
-            view=await menu.dashboard(user_context.user_id, revision=revision),
-            message=message,
+            view=await menu.dashboard(user_context.user_id, revision=0),
+            message=None,
             query=query,
         )
 
@@ -139,6 +160,7 @@ def _create_fallback_router() -> Router:
 
 async def _safe_error_handler(event: ErrorEvent, bot: Bot, **_: Any) -> None:
     """Root error boundary: neutral user copy, never raw exception text."""
+    del bot
     logger.error("telegram handler failed (%s)", type(event.exception).__name__)
     update = event.update
     query = update.callback_query
@@ -164,12 +186,7 @@ def normalize_webapp_url(url: str | None) -> str | None:
 
 
 async def register_commands(bot: Bot, *, web_app_url: str | None = None) -> None:
-    """Install the narrow Stage 2 command surface and private menu button.
-
-    When the Mini App is deployed (``CT_MINIAPP_PUBLIC_URL``), the private
-    menu button launches it instead of the command list — the command surface
-    stays available through ``/`` as before.
-    """
+    """Install the narrow Stage 2 command surface and private menu button."""
     await bot.set_my_commands(
         [
             BotCommand(command="start", description="Запустить бота"),
@@ -192,24 +209,20 @@ async def register_commands(bot: Bot, *, web_app_url: str | None = None) -> None
 
 
 async def install_admin_webapp_buttons(bot: Bot, settings: Settings) -> None:
-    """Install the WebApp button explicitly in every admin chat.
-
-    A stale per-chat override (for example from an earlier BotFather setup)
-    beats the bot default and would hide the Mini App for exactly the people
-    who test it first.  Best effort: failures never block startup.
-    """
-    target_url = normalize_webapp_url(settings.miniapp_public_url)
-    if not target_url:
+    """Sync admin per-chat menu buttons, resetting stale overrides when disabled."""
+    if not settings.telegram_admin_ids:
         return
+    target_url = (
+        normalize_webapp_url(settings.miniapp_public_url) if settings.miniapp_enabled else None
+    )
+    menu_button = (
+        MenuButtonWebApp(text="ASTER COPY", web_app=WebAppInfo(url=target_url))
+        if target_url
+        else MenuButtonCommands()
+    )
     for admin_id in settings.telegram_admin_ids:
         try:
-            await bot.set_chat_menu_button(
-                chat_id=admin_id,
-                menu_button=MenuButtonWebApp(
-                    text="ASTER COPY",
-                    web_app=WebAppInfo(url=target_url),
-                ),
-            )
+            await bot.set_chat_menu_button(chat_id=admin_id, menu_button=menu_button)
         except AiogramError as exc:
             logger.warning(
                 "Mini App menu button for chat %s failed (%s)", admin_id, type(exc).__name__
@@ -256,18 +269,12 @@ class TelegramRuntime:
 
     async def startup(self) -> None:
         await ensure_webhook_clean(self.bot)
-        # Each metadata call is isolated: a default-button failure must never
-        # skip the per-chat admin overrides — a stale override beats the
-        # default and serves a dead tunnel URL (quick-tunnel hostnames die
-        # with their process). All best effort; handlers work regardless.
+        web_app_url = (
+            self.settings.miniapp_public_url or None if self.settings.miniapp_enabled else None
+        )
         try:
-            await register_commands(
-                self.bot,
-                web_app_url=self.settings.miniapp_public_url or None,
-            )
+            await register_commands(self.bot, web_app_url=web_app_url)
         except AiogramError as exc:
-            # Commands/menu-button metadata is best effort; handlers remain
-            # usable when Telegram temporarily rejects configuration calls.
             logger.warning("Telegram command registration failed (%s)", type(exc).__name__)
         try:
             await install_admin_webapp_buttons(self.bot, self.settings)
@@ -280,13 +287,7 @@ class TelegramRuntime:
         *,
         close_session: bool = True,
     ) -> None:
-        """Run polling and shut down transport-owned tasks.
-
-        ``close_session`` defaults to ``True`` for standalone polling.  A
-        larger composition that shares this Bot session (for example with an
-        outbox worker) can leave it open, drain that worker, and call the
-        public :meth:`close_session` seam afterwards.
-        """
+        """Run polling and shut down transport-owned tasks."""
         polling: asyncio.Task[None] | None = None
         stop_wait: asyncio.Task[bool] | None = None
         try:
@@ -311,16 +312,12 @@ class TelegramRuntime:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if polling in done:
-                    # A polling failure/conflict is an engine-level stop
-                    # signal, not a silent Telegram-only failure.
                     stop_event.set()
                     await polling
                 else:
                     try:
                         await self.dispatcher.stop_polling()
                     except RuntimeError:
-                        # A startup race can finish before aiogram owns its
-                        # running lock; cancellation remains deterministic.
                         polling.cancel()
                         await asyncio.gather(polling, return_exceptions=True)
                     else:
@@ -336,13 +333,7 @@ class TelegramRuntime:
             await self.shutdown(close_session=close_session)
 
     async def shutdown(self, *, close_session: bool = True) -> None:
-        """Close transport admission and drain tasks, optionally close Bot session.
-
-        Transport shutdown is independent from Bot-session ownership so an
-        outbox worker can finish using the shared session before the outer
-        composition closes it.  The lock makes concurrent lifecycle calls
-        deterministic and keeps session close strictly one-shot.
-        """
+        """Close transport admission and drain tasks, optionally close Bot session."""
         async with self._shutdown_lock:
             if not self._transport_closed:
                 self._transport_closed = True

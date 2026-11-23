@@ -17,13 +17,16 @@ from copytradeaster.application.models import (
     ApplicationError,
     ApplicationProtocol,
     UserContext,
+    UserRole,
 )
+from copytradeaster.config import Settings
 from copytradeaster.telegram.access import CaptchaChallengeStore, CaptchaRateLimitedError
 from copytradeaster.telegram.menu import (
     MenuAction,
     MenuCallback,
     MenuEngine,
     MenuView,
+    Screen,
     render_access_captcha,
     render_access_pending,
     render_access_rejected,
@@ -31,6 +34,10 @@ from copytradeaster.telegram.menu import (
     render_help,
     render_prompt,
 )
+
+
+def _admin_allowed(context: UserContext, settings: Settings) -> bool:
+    return context.role is UserRole.ADMIN and context.user_id in settings.telegram_admin_ids
 
 
 def create_common_router() -> Router:
@@ -46,6 +53,7 @@ def create_common_router() -> Router:
         application: ApplicationProtocol | None,
         access_captcha: CaptchaChallengeStore,
     ) -> None:
+        del message
         await state.clear()
         if not user_context.allowed:
             if application is None:
@@ -69,31 +77,37 @@ def create_common_router() -> Router:
                     )
                 except ApplicationError:
                     view = render_access_wait("Временная ошибка. Попробуйте /start чуть позже.")
-            await _send_command_view(message, menu, bot, user_context, view)
+            await _send_command_view(menu, bot, user_context, view)
             return
         await _send_command_view(
-            message, menu, bot, user_context, await menu.dashboard(user_context.user_id)
+            menu, bot, user_context, await menu.dashboard(user_context.user_id)
         )
 
     @router.message(Command("menu"))
     async def menu_command(
         message: Message,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
+        del message
+        await state.clear()
         await _send_command_view(
-            message, menu, bot, user_context, await menu.dashboard(user_context.user_id)
+            menu, bot, user_context, await menu.dashboard(user_context.user_id)
         )
 
     @router.message(Command("help"))
     async def help_command(
         message: Message,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        await _send_command_view(message, menu, bot, user_context, render_help())
+        del message
+        await state.clear()
+        await _send_command_view(menu, bot, user_context, render_help())
 
     @router.message(Command("cancel"))
     async def cancel_command(
@@ -103,20 +117,24 @@ def create_common_router() -> Router:
         bot: Bot,
         user_context: UserContext,
     ) -> None:
+        del message
         await state.clear()
         await _send_command_view(
-            message, menu, bot, user_context, await menu.dashboard(user_context.user_id)
+            menu, bot, user_context, await menu.dashboard(user_context.user_id)
         )
 
     @router.callback_query(MenuCallback.filter(F.action.in_({MenuAction.HOME, MenuAction.BACK})))
     async def home_callback(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if not accepted:
                 return
             view = await menu.dashboard(user_context.user_id, callback_data.revision + 1)
@@ -126,11 +144,14 @@ def create_common_router() -> Router:
     async def help_callback(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -144,11 +165,14 @@ def create_common_router() -> Router:
     async def how_callback(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -161,6 +185,7 @@ def create_common_router() -> Router:
                         "Новые входы учитывают выбранный риск, а закрытия и защита "
                         "обрабатываются независимо от паузы.",
                         callback_data.revision + 1,
+                        screen=Screen.HELP,
                     ),
                 )
 
@@ -168,11 +193,14 @@ def create_common_router() -> Router:
     async def security_callback(
         query: CallbackQuery,
         callback_data: MenuCallback,
+        state: FSMContext,
         menu: MenuEngine,
         bot: Bot,
         user_context: UserContext,
     ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
+        async with _callback_scope(
+            query, callback_data, menu, user_context, state=state, clear_fsm=True
+        ) as accepted:
             if accepted:
                 await _open_callback_view(
                     menu,
@@ -198,22 +226,21 @@ async def _callback_scope(
     callback_data: MenuCallback,
     menu: MenuEngine,
     context: UserContext,
+    *,
+    state: FSMContext | None = None,
+    clear_fsm: bool = False,
 ) -> AsyncIterator[bool]:
     message = query.message
     if isinstance(message, InaccessibleMessage):
         yield False
         return
     if not isinstance(message, Message):
-        # An inline callback has no private chat anchor.  Authorization
-        # middleware normally rejects it; the explicit branch keeps direct
-        # router tests and future inline presenters deterministic.
-        yield bool(query.inline_message_id)
+        allowed = bool(query.inline_message_id)
+        if allowed and clear_fsm and state is not None:
+            await state.clear()
+        yield allowed
         return
 
-    # Telegram's callback progress indicator must be stopped before waiting
-    # behind another callback for the same anchor.  CallbackAnswerMiddleware
-    # does this before FSM event isolation; the revision check below still
-    # decides whether this callback may mutate anything.
     async with menu.sessions.serialized(context.user_id, message.chat.id, message.message_id):
         if not await menu.sessions.accept_revision(
             context.user_id,
@@ -222,6 +249,8 @@ async def _callback_scope(
             callback_data.revision,
         ):
             await menu.stale(query, already_answered=True)
+            if clear_fsm and state is not None:
+                await state.clear()
             current = await menu.sessions.get(
                 context.user_id,
                 message.chat.id,
@@ -238,11 +267,12 @@ async def _callback_scope(
             )
             yield False
             return
+        if clear_fsm and state is not None:
+            await state.clear()
         yield True
 
 
 async def _send_command_view(
-    message: Message,
     menu: MenuEngine,
     bot: Bot,
     context: UserContext,
@@ -267,3 +297,12 @@ async def _open_callback_view(
         message=message,
         query=query,
     )
+
+
+__all__ = [
+    "_admin_allowed",
+    "_callback_scope",
+    "_open_callback_view",
+    "_send_command_view",
+    "create_common_router",
+]
