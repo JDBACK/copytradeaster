@@ -145,6 +145,76 @@ def test_snapshot_store_mark_update_preserves_rest_capture_age_and_advances_revi
     assert quote.state.equity_usdt == Decimal("1020")
 
 
+def test_snapshot_store_skips_zero_qty_hedge_legs_on_mark_updates() -> None:
+    """DEF-3D-01/R1: flat HEDGE rows (qty == 0) must not emit mark-price invalidations."""
+    captured = datetime(2026, 9, 10, 3, 0, tzinfo=UTC)
+    store = FollowerSnapshotStore(clock=lambda: captured)
+    long_key = PositionKey("SOLUSDT", PosSide.LONG)
+    short_key = PositionKey("SOLUSDT", PosSide.SHORT)
+    flat_state = AccountState(
+        account_id="copyc2",
+        available_usdt=Decimal("640"),
+        equity_usdt=Decimal("640"),
+        positions={
+            long_key: PositionState(
+                key=long_key,
+                qty=Decimal("0"),
+                entry_price=Decimal("0"),
+                leverage=20,
+                mark_price=Decimal("71.0"),
+                liquidation_price=Decimal("0"),
+                unrealized_profit=Decimal("0"),
+            ),
+            short_key: PositionState(
+                key=short_key,
+                qty=Decimal("0"),
+                entry_price=Decimal("0"),
+                leverage=20,
+                mark_price=Decimal("71.0"),
+                liquidation_price=Decimal("0"),
+                unrealized_profit=Decimal("0"),
+            ),
+        },
+    )
+    first = store.publish(flat_state, captured_at=captured)
+    emitted: list[int] = []
+    store.subscribe(lambda rec: emitted.append(rec.revision))
+
+    changed = store.apply_mark_prices({"SOLUSDT": Decimal("72.5")})
+    assert changed == ()
+    assert emitted == []
+    current = store.get("copyc2")
+    assert current is not None and current.revision == first.revision
+
+    # Once a real non-zero leg opens alongside the flat opposite HEDGE leg,
+    # only the open leg updates and emits a mark-price revision bump.
+    open_state = AccountState(
+        account_id="copyc2",
+        available_usdt=Decimal("630"),
+        equity_usdt=Decimal("630"),
+        positions={
+            long_key: PositionState(
+                key=long_key,
+                qty=Decimal("2"),
+                entry_price=Decimal("72.0"),
+                leverage=20,
+                mark_price=Decimal("72.0"),
+                liquidation_price=Decimal("50.0"),
+                unrealized_profit=Decimal("0"),
+            ),
+            short_key: flat_state.positions[short_key],
+        },
+    )
+    second = store.publish(open_state, captured_at=captured)
+    (quote,) = store.apply_mark_prices({"SOLUSDT": Decimal("73.0")})
+    assert quote.revision == second.revision + 1
+    assert quote.state.positions[long_key].mark_price == Decimal("73.0")
+    assert quote.state.positions[long_key].unrealized_profit == Decimal("2.0")
+    assert quote.state.positions[short_key].mark_price == Decimal("71.0")
+    assert quote.state.positions[short_key].unrealized_profit == Decimal("0")
+    assert quote.state.equity_usdt == Decimal("632.0")
+
+
 async def test_follower_live_burst_coalesces_to_one_post_boundary_rest_refresh() -> None:
     import asyncio
     from types import SimpleNamespace

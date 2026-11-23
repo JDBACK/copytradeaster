@@ -1134,6 +1134,53 @@ describe('HomeScreen loading lifecycle', () => {
     expect(dashboardSpy.mock.calls[1]?.slice(0, 2)).toEqual([AUTH, true])
     await waitFor(() => expect(resources.mutationState('pause-resume')).toBeNull())
   })
+
+  it('cold-start mark-price ticks stay weak while live health is reconnecting (DEF-3D-01)', async () => {
+    const resources = new MiniAppResources(AUTH, 'home-cold-start-mark-ticks')
+    const live = {
+      health: 'reconnecting' as const,
+      revision: 0,
+      lastUpdatedAt: 0,
+      retrying: true,
+    }
+    vi.spyOn(resources, 'getLiveSnapshot').mockImplementation(() => live)
+    const dashboardSpy = vi
+      .spyOn(api, 'dashboard')
+      .mockImplementation(async () =>
+        dashboard({
+          open_positions: 1,
+          snapshot_captured_at: '2026-09-10T06:02:48.000000+00:00',
+        }),
+      )
+
+    render(<HomeScreen auth={AUTH} resources={resources} onNotConnected={noop} />)
+    await waitFor(() => expect(dashboardSpy).toHaveBeenCalledTimes(1))
+    expect(dashboardSpy.mock.calls[0]?.slice(0, 2)).toEqual([AUTH, true])
+    expect(resources.getSnapshot('dashboard').strength).toBe('strong')
+
+    for (const rev of [1, 2, 3]) {
+      act(() => {
+        applyLiveUpdate(resources, {
+          resources: ['dashboard', 'positions'],
+          revision: rev,
+          source: 'mark-price',
+          capturedAt: '2026-09-10T06:02:48.000000+00:00',
+        })
+      })
+      await waitFor(() => expect(dashboardSpy).toHaveBeenCalledTimes(1 + rev))
+    }
+
+    // Only the initial load used refresh=true; all 3 quote ticks stayed weak (refresh=false).
+    expect(dashboardSpy.mock.calls.map((call) => call[1])).toEqual([true, false, false, false])
+    expect(resources.getSnapshot('dashboard').strength).toBe('strong')
+
+    // A genuine state invalidation (non-quote) still upgrades to strong when not live.
+    act(() => {
+      resources.invalidate(['dashboard'])
+    })
+    await waitFor(() => expect(dashboardSpy).toHaveBeenCalledTimes(5))
+    expect(dashboardSpy.mock.calls[4]?.slice(0, 2)).toEqual([AUTH, true])
+  })
 })
 
 describe('Part 2A: shell warmup and activation revalidation', () => {

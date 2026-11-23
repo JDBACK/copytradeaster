@@ -189,6 +189,10 @@ def _notice(value: str | None) -> str | None:
     return _NOTICE_TRANSLATIONS.get(value, value)
 
 
+def _unique_notices(*raw: str | None) -> list[str]:
+    return list(dict.fromkeys(notice for notice in raw if notice))
+
+
 def _tri_state(value: bool | None) -> str:
     if value is True:
         return "да"
@@ -306,9 +310,9 @@ def render_dashboard(
         else:
             builder.adjust(1, 2, 2, 2)
 
-    notices = [_notice(dto.message), _notice(dto.permission.warning)]
-    if any(notice for notice in notices):
-        text += "\n\n" + "\n".join(notice for notice in notices if notice)
+    notices = _unique_notices(_notice(dto.message), _notice(dto.permission.warning))
+    if notices:
+        text += "\n\n" + "\n".join(notices)
 
     return MenuView(Screen.HOME, text, builder.as_markup(), revision)
 
@@ -331,13 +335,13 @@ def render_status(dto: StatusDTO, revision: int = 0) -> MenuView:
         f"Позиции: {dto.positions_count if dto.positions_count is not None else '—'}\n"
         f"Последняя проверка: {_when(dto.last_check_at)}"
     )
-    notices = [
+    notices = _unique_notices(
         _status_reason_notice(dto.reason),
         _status_remediation_notice(dto.remediation),
         _notice(permission.warning),
-    ]
-    if any(notice for notice in notices):
-        text += "\n\n" + "\n".join(notice for notice in notices if notice)
+    )
+    if notices:
+        text += "\n\n" + "\n".join(notices)
     builder.button(text="↻ Обновить", callback_data=_cb(MenuAction.STATUS_REFRESH, revision))
     builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
     builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))

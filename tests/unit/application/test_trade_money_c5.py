@@ -396,3 +396,66 @@ async def test_trade_hides_foreign_money_ref(money_env) -> None:
     assert (await service.trades(OTHER_ID, period="all")).items == ()
     with pytest.raises(TradeUnavailableError):
         await service.trade(OTHER_ID, stored.episode.public_ref)
+
+
+async def test_mixed_batch_keeps_settled_episode_net_complete_when_newer_close_lacks_income(
+    money_env,
+) -> None:
+    """DEF-3D-02: a brand-new un-synced close must not regress historical settled episodes."""
+    from copytradeaster.history.accounting import load_episode_money
+
+    db, _, service = money_env
+    scope = HistoryScope("h1", "testnet")
+    t0 = BASE_MS - 2 * DAY
+    t_old_close = t0 + 3_600_000
+    t_new_open = t0 + 2 * 3_600_000
+    t_new_close = t0 + 3 * 3_600_000
+    rows = [
+        _fill(1, "BUY", "1", "100", "0", t=t0),
+        _fill(2, "SELL", "1", "110", "10", t=t_old_close),
+        _fill(3, "BUY", "1", "100", "0", t=t_new_open),
+        _fill(4, "SELL", "1", "105", "5", t=t_new_close),
+    ]
+    old_ep, new_ep = project_episodes(
+        rows,
+        symbol="BTCUSDT",
+        seeds={PosSide.BOTH: PositionSeed(D(0))},
+        reference=lambda f, d: f"ep-{f.trade_id}-{d}",
+    )
+    old_stored, new_stored = await _publish(db, [old_ep, new_ep], scope)
+    old_ref = old_stored.episode.public_ref
+    new_ref = new_stored.episode.public_ref
+    # Fills cover both episodes; income only covers through t_old_close (before new_ep).
+    await _commit_fills(db, rows, Window(t0 - 1_000, t_new_close + 1_000), scope)
+    await _commit_income(
+        db,
+        [_flow(1, "1", "-0.1", t=t0), _flow(2, "2", "-0.1", t=t_old_close)],
+        Window(t0 - 1_000, t_old_close + 1_000),
+        scope,
+    )
+
+    page = await service.trades(USER_ID, period="all")
+    by_ref = {item.trade_ref: item for item in page.items}
+    assert set(by_ref) == {old_ref, new_ref}
+
+    old_view = by_ref[old_ref]
+    assert old_view.result_state == "net_complete"
+    assert old_view.net_pnl_usdt == "9.8"
+    assert old_view.money is not None and old_view.money.issues == ()
+
+    new_view = by_ref[new_ref]
+    assert new_view.result_state == "gross_only"
+    assert new_view.net_pnl_usdt is None
+    assert new_view.money is not None and "income_incomplete" in new_view.money.issues
+
+    batch = await load_episode_money(
+        scope,
+        (old_ref, new_ref),
+        history_repo=HistoryRepository(db),
+        episodes_repo=EpisodeRepository(db),
+    )
+    assert batch.proof.income_complete is False
+    assert batch.money[old_ref].net == D("9.8")
+    assert batch.money[old_ref].issues == ()
+    assert batch.money[new_ref].net is None
+    assert "income_incomplete" in batch.money[new_ref].issues

@@ -47,11 +47,14 @@ class HistoryWorker:
         self._task: asyncio.Task | None = None
         self._last_job: HistoryJob | None = None
         self._failures: dict[HistoryJob, tuple[int, int]] = {}
-        # Import dirt (new fills/income/repair) and projection dirt (a
-        # capture is due) are tracked separately: a finished fills job
-        # never clears the capture hint, and fills that actually changed
-        # re-arm the capture of the same scope in the next fair slot.
+        # Import dirt (new fills), income dirt (account-wide cashflows), and
+        # projection dirt (capture due) are tracked separately with explicit
+        # priority ordering: fills (0) -> income (1) -> capture (2) -> idle (3).
+        # That ensures sync_income covers newly closed fills before capture
+        # publishes POSITION_CLOSED to Telegram/Mini App, while failed income
+        # backs off without deadlocking capture.
         self._dirty_import: set[tuple[str, str, str]] = set()
+        self._dirty_income: set[tuple[str, str]] = set()
         self._dirty_capture: set[tuple[str, str, str]] = set()
         self._sync_requests = 0
         self._snapshot_requests = 0
@@ -79,8 +82,10 @@ class HistoryWorker:
         prioritized capture attempt.
         """
         if symbol:
-            key = (scope.account_id, scope.environment, symbol)
+            scope_key = (scope.account_id, scope.environment)
+            key = (*scope_key, symbol)
             self._dirty_import.add(key)
+            self._dirty_income.add(scope_key)
             self._dirty_capture.add(key)
 
     async def start(self) -> None:
@@ -100,22 +105,25 @@ class HistoryWorker:
         known = {(job.scope.account_id, job.scope.environment) for job in jobs}
         self._failures = {job: value for job, value in self._failures.items() if job in current}
         self._dirty_import = {key for key in self._dirty_import if key[:2] in known}
+        self._dirty_income = {key for key in self._dirty_income if key in known}
         self._dirty_capture = {key for key in self._dirty_capture if key[:2] in known}
         if self._last_job in jobs:
             index = jobs.index(self._last_job) + 1
             jobs = jobs[index:] + jobs[:index]
-        jobs = sorted(
-            jobs,
-            key=lambda job: (
-                0
-                if (
-                    job.symbol is not None
-                    and (job.scope.account_id, job.scope.environment, job.symbol)
-                    in (self._dirty_capture if job.capture else self._dirty_import)
-                )
-                else 1,
-            ),
-        )
+
+        def _priority(job: HistoryJob) -> int:
+            scope_key = (job.scope.account_id, job.scope.environment)
+            if job.capture:
+                if job.symbol is not None and (*scope_key, job.symbol) in self._dirty_capture:
+                    return 2
+                return 3
+            if job.repair:
+                return 3
+            if job.symbol is None:
+                return 1 if scope_key in self._dirty_income else 3
+            return 0 if (*scope_key, job.symbol) in self._dirty_import else 3
+
+        jobs = sorted(jobs, key=_priority)
         now = self._clock()
         attempts = 0
         for job in jobs:
@@ -126,7 +134,8 @@ class HistoryWorker:
             if attempts > len(jobs):
                 return
             self._last_job = job
-            key = (job.scope.account_id, job.scope.environment, job.symbol or "")
+            scope_key = (job.scope.account_id, job.scope.environment)
+            key = (*scope_key, job.symbol or "")
             try:
                 if job.capture:
                     if self._capture is None:
@@ -146,7 +155,10 @@ class HistoryWorker:
                     if job.repair:
                         await sync.repair_order(job.scope)
                     elif job.symbol is None:
+                        was_dirty_income = scope_key in self._dirty_income
                         await sync.sync_income(job.scope, window, request_budget=1)
+                        if was_dirty_income:
+                            self._publish_change(job.scope)
                     else:
                         delta = await sync.sync_fills(
                             job.scope, job.symbol, window, request_budget=1
@@ -154,10 +166,11 @@ class HistoryWorker:
                         if isinstance(delta, ImportDelta):
                             self._sync_requests += delta.requests
                             if delta.inserted_count > 0 or delta.coverage_changed:
-                                # Fresh facts re-arm the capture of the same
-                                # scope in the next fair slot; other accounts
-                                # keep theirs. Mock synchronizers in tests do
-                                # not chain.
+                                # Fresh facts prioritize account income (tier 1)
+                                # before re-armed capture (tier 2) so newly
+                                # closed episodes carry proven net PnL on first
+                                # notification. Mock synchronizers do not chain.
+                                self._dirty_income.add(scope_key)
                                 self._dirty_capture.add(key)
                                 self._publish_change(job.scope)
             except Exception as exc:
@@ -177,7 +190,10 @@ class HistoryWorker:
             else:
                 self._failures.pop(job, None)
                 if not job.capture:
-                    self._dirty_import.discard(key)
+                    if job.symbol is None and not job.repair:
+                        self._dirty_income.discard(scope_key)
+                    elif job.symbol is not None:
+                        self._dirty_import.discard(key)
             return  # One real job per tick; skips and backoffs fall through.
 
     def _publish_change(self, scope: HistoryScope) -> None:

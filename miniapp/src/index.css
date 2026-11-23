@@ -307,6 +307,25 @@ body {
   border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
 }
 
+.btn-ghost {
+  background: transparent;
+  color: var(--champagne);
+  border: 1px solid var(--border);
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--champagne) 40%, var(--border));
+}
+
+.btn-ghost:active:not(:disabled) {
+  background: var(--surface-2);
+}
+
 .btn-stack {
   display: flex;
   flex-direction: column;
@@ -1593,7 +1612,7 @@ button.summary-row:hover, .summary-status:hover { color: var(--champagne); }
 .history-search input { display: block; width: 100%; min-width: 0; min-height: 44px; margin-top: 6px; padding: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px; font: inherit; }
 .trade-event { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); font-size: 14px; overflow-wrap: anywhere; }
 .trade-event p { margin: 5px 0; }
-.trade-event .btn { min-height: 44px; padding-left: 0; justify-content: flex-start; }
+.trade-event .btn { min-height: 44px; width: auto; margin-top: 6px; padding: 0 14px; justify-content: flex-start; }
 .fill-details { padding: 12px; font-size: 14px; }
 .fill-details summary { min-height: 44px; cursor: pointer; }
 .money-issues { padding-left: 20px; color: var(--text-muted); font-size: 14px; }

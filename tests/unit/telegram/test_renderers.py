@@ -102,7 +102,35 @@ def test_status_renders_permissions_as_tri_state_and_surfaces_safe_notices() -> 
     assert "вывод средств нет" in view.text
     assert "ограничение по IP неизвестно" in view.text
     assert "Проверка прав устарела." in view.text
+    assert view.text.count("Проверка прав устарела.") == 1
     assert "Нажмите «Обновить» для повторной проверки." in view.text
+
+
+def test_status_and_dashboard_deduplicate_permission_unavailable_notice() -> None:
+    """DEF-3D-04: identical reason + warning copy must render at most once."""
+    status_view = render_status(
+        StatusDTO(
+            state=StatusState.STALE,
+            system_state=SystemState.READY,
+            copy_state=CopyState.ACTIVE,
+            aster_state=AsterState.OK,
+            permissions_state=PermissionsState.UNAVAILABLE,
+            permissions=PermissionSummary(warning="permission_check_unavailable"),
+            reason=StatusReason.PERMISSION_UNAVAILABLE,
+            remediation=StatusRemediation.REFRESH,
+        )
+    )
+    assert status_view.text.count("Права подключения пока не проверены.") == 1
+    assert "Нажмите «Обновить» для повторной проверки." in status_view.text
+
+    dash_view = render_dashboard(
+        DashboardDTO(
+            copy_state=CopyState.ACTIVE,
+            message="permission_check_unavailable",
+            permission=PermissionSummary(warning="permission_check_unavailable"),
+        )
+    )
+    assert dash_view.text.count("Права подключения пока не проверены.") == 1
 
 
 def test_status_blocked_for_invalid_permissions_points_back_to_bot() -> None:

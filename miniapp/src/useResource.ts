@@ -94,11 +94,19 @@ export function useResource<K extends ResourceKey>(args: {
       snapshot.error === null &&
       (snapshot.stale || strengthMissing || age >= ttlMs)
     const needsRead = needsInitial || retryFailed || needsActiveRefresh
-    if (!needsRead || (snapshot.inflight && strength === 'weak')) return
+    const needsStrongRead =
+      needsInitial ||
+      retryFailed ||
+      strengthMissing ||
+      age >= ttlMs ||
+      (snapshot.stale && !snapshot.quoteStale)
+    const effectiveStrength: ReadStrength =
+      strength === 'strong' && !needsStrongRead ? 'weak' : strength
+    if (!needsRead || (snapshot.inflight && effectiveStrength === 'weak')) return
     if (retryFailed) lastFailedRetryAt.current = Date.now()
     // Shared owner keeps the flight alive through StrictMode's synthetic
     // cleanup/setup. A second setup joins it instead of suppressing the retry.
-    void resources.ensure(key, { strength, maxAgeMs: ttlMs }).catch(() => {})
+    void resources.ensure(key, { strength: effectiveStrength, maxAgeMs: ttlMs }).catch(() => {})
   }, [
     resources,
     key,
@@ -110,6 +118,7 @@ export function useResource<K extends ResourceKey>(args: {
     snapshot.data,
     snapshot.error,
     snapshot.stale,
+    snapshot.quoteStale,
     snapshot.inflight,
     snapshot.receivedAt,
     snapshot.strength,

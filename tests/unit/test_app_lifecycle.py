@@ -725,3 +725,97 @@ async def test_master_recovery_loop_emits_critical_notification_on_critical_fail
     assert len(notifications) == 1
     assert notifications[0]["kind"] == "engine.critical_recovery"
     assert notifications[0]["severity"] is NotificationSeverity.CRITICAL
+
+
+@pytest.mark.asyncio
+async def test_establish_master_boundary_drains_active_executor_mutation_and_still_fails_closed():
+    """R3: wait for active executor lock before failing; orphaned unsettled still raises."""
+    from copytradeaster.trading.reconciler import ReconcileReport
+
+    class _FakeExecutor:
+        def __init__(self) -> None:
+            self._locks: dict[str, asyncio.Lock] = {"copyc1": asyncio.Lock()}
+
+        async def wait_until_idle(self, account_id: str) -> None:
+            async with self._locks.setdefault(account_id, asyncio.Lock()):
+                return
+
+    class _Projector:
+        state = object()
+        generation = 0
+        dirty_symbols: frozenset[str] = frozenset()
+
+        def mark_dirty(self, *symbols: str) -> None:
+            self.dirty_symbols = frozenset(symbols)
+
+        async def rebuild_full(self, _client, _account_id: str) -> None:
+            self.generation += 1
+            self.dirty_symbols = frozenset()
+
+    class _Reconciler:
+        async def reconcile(self, _state, reason: str = ""):
+            del reason
+            return ReconcileReport(per_account={"copyc1": 0})
+
+    class _Settings:
+        async def set_flag(self, _key: str, _value: str) -> None:
+            return None
+
+        async def clear_degraded(self) -> None:
+            return None
+
+    def _make_app(executor: _FakeExecutor, in_flight: list[dict[str, str]]) -> App:
+        app = App.__new__(App)
+        app.master_client = object()
+        app.projector = _Projector()
+        app.reconciler = _Reconciler()
+        app.executor = executor
+        app.settings = _Settings()
+        app._stream_connected = True
+        app._stream_epoch = 1
+        app._master_event_seq = 0
+        app._entry_admission_ready = False
+        app._stream_ready = asyncio.Event()
+        app._ready = False
+        app._master_boundary_active = False
+        app._master_boundary_lock = asyncio.Lock()
+        app._master_recovery_requested = asyncio.Event()
+        app._notification_token = "r3-test"
+
+        async def _no_failures(_report):
+            return []
+
+        async def _unsettled(account_ids: set[str]):
+            return [row for row in in_flight if row["account_id"] in account_ids]
+
+        async def _converged(_report):
+            return None
+
+        async def _noop_notify(**_kwargs):
+            return None
+
+        app._record_sweep_failures = _no_failures
+        app._unsettled_for = _unsettled
+        app._sweep_hold_reason = _converged
+        app._emit_notification = _noop_notify
+        return app
+
+    # Case 1: live concurrent PLACE_STOP holds executor lock and confirms 20ms later.
+    live_in_flight = [{"account_id": "copyc1", "status": "SENDING"}]
+    live_exec = _FakeExecutor()
+    live_app = _make_app(live_exec, live_in_flight)
+
+    async def _finish_stop() -> None:
+        async with live_exec._locks["copyc1"]:
+            await asyncio.sleep(0.02)
+            live_in_flight.clear()
+
+    holder = asyncio.create_task(_finish_stop())
+    await asyncio.sleep(0)  # let holder acquire the executor lock
+    assert await live_app._establish_master_boundary("periodic-snapshot") is True
+    await holder
+
+    # Case 2: orphaned SENDING row (no active lock) still fails closed immediately.
+    orphan_app = _make_app(_FakeExecutor(), [{"account_id": "copyc1", "status": "SENDING"}])
+    with pytest.raises(RuntimeError, match="close-only follower reconciliation incomplete"):
+        await orphan_app._establish_master_boundary("periodic-snapshot")

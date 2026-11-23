@@ -45,6 +45,7 @@ def account_episodes(
     cashflows: Sequence[IncomeDTO],
     *,
     proof: AccountingProof,
+    income_complete_by_ref: Mapping[str, bool] | None = None,
     attributed_flows: Mapping[CashKey, str] | None = None,
     builder_income_types: frozenset[str] = frozenset(),
 ) -> dict[str, EpisodeMoney]:
@@ -84,7 +85,12 @@ def account_episodes(
         own = set()
         if episode.quality != "complete":
             own.add("partial_history")
-        if not proof.income_complete:
+        episode_income_complete = (
+            income_complete_by_ref.get(episode.public_ref, proof.income_complete)
+            if income_complete_by_ref is not None
+            else proof.income_complete
+        )
+        if not episode_income_complete:
             own.add("income_incomplete")
         if proof.builder_policy == "unknown" or (
             proof.builder_policy == "separate" and not proof.builder_complete
@@ -351,8 +357,13 @@ async def load_episode_money(
     policy: Literal["unknown", "included_in_commission", "separate"] = (
         policy_raw if policy_raw in ("unknown", "included_in_commission", "separate") else "unknown"
     )
+    merged_income = _merge_complete_windows(income_rows)
+    income_complete_by_ref = {
+        episode.public_ref: _episode_income_covered(merged_income, episode)
+        for episode in all_episodes
+    }
     proof = AccountingProof(
-        income_complete=_income_covers_all(income_rows, all_episodes),
+        income_complete=bool(merged_income) and all(income_complete_by_ref.values()),
         builder_policy=policy,
         builder_complete=False,
     )
@@ -381,6 +392,7 @@ async def load_episode_money(
         fills,
         cashflows,
         proof=proof,
+        income_complete_by_ref=income_complete_by_ref,
         attributed_flows=attributed,
         builder_income_types=builder_income_types,
     )
@@ -455,14 +467,8 @@ def _merge_spans(
     return (lo, hi)
 
 
-def _income_covers_all(rows: Sequence[Any], episodes: Sequence[Episode]) -> bool:
-    """Durable income completeness over every episode interval.
-
-    A non-empty income response never means complete: only ``complete``
-    windows count, and every episode must be closed with both bounds inside
-    the proven union. Open or partial episodes keep ``income_complete``
-    False so their net stays null with a concrete gap.
-    """
+def _merge_complete_windows(rows: Sequence[Any]) -> list[tuple[int, int]]:
+    """Merge durable ``complete`` income windows into sorted disjoint intervals."""
     complete: list[tuple[int, int]] = []
     for row in rows:
         try:
@@ -475,7 +481,7 @@ def _income_covers_all(rows: Sequence[Any], episodes: Sequence[Episode]) -> bool
             continue
         complete.append((start, end))
     if not complete:
-        return False
+        return []
     complete.sort()
     merged: list[list[int]] = []
     for start, end in complete:
@@ -483,27 +489,43 @@ def _income_covers_all(rows: Sequence[Any], episodes: Sequence[Episode]) -> bool
             merged[-1][1] = max(merged[-1][1], end)
         else:
             merged.append([start, end])
-    for episode in episodes:
-        if episode.opened_at is None or episode.closed_at is None:
-            return False
-        start = int(episode.opened_at)
-        end = int(episode.closed_at)
-        reach: int | None = None
-        for cover_start, cover_end in merged:
-            if cover_start > end:
-                break
-            if cover_end < start:
-                continue
-            if reach is None:
-                if cover_start > start:
-                    return False
-                reach = cover_end
-            elif cover_start > reach + 1:
+    return [(interval[0], interval[1]) for interval in merged]
+
+
+def _episode_income_covered(merged: Sequence[tuple[int, int]], episode: Episode) -> bool:
+    """Whether merged complete income windows continuously cover one episode."""
+    if not merged or episode.opened_at is None or episode.closed_at is None:
+        return False
+    start = int(episode.opened_at)
+    end = int(episode.closed_at)
+    reach: int | None = None
+    for cover_start, cover_end in merged:
+        if cover_start > end:
+            break
+        if cover_end < start:
+            continue
+        if reach is None:
+            if cover_start > start:
                 return False
-            else:
-                reach = max(reach, cover_end)
-            if reach >= end:
-                break
-        if reach is None or reach < end:
+            reach = cover_end
+        elif cover_start > reach + 1:
             return False
-    return True
+        else:
+            reach = max(reach, cover_end)
+        if reach >= end:
+            return True
+    return reach is not None and reach >= end
+
+
+def _income_covers_all(rows: Sequence[Any], episodes: Sequence[Episode]) -> bool:
+    """Durable income completeness over every episode interval.
+
+    A non-empty income response never means complete: only ``complete``
+    windows count, and every episode must be closed with both bounds inside
+    the proven union. Open or partial episodes keep ``income_complete``
+    False so their net stays null with a concrete gap.
+    """
+    merged = _merge_complete_windows(rows)
+    if not merged:
+        return False
+    return all(_episode_income_covered(merged, episode) for episode in episodes)

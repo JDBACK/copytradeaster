@@ -300,10 +300,51 @@ def reachable_followers(report: Any) -> set[str]:
     return {aid for aid, n in per_account.items() if n >= 0 and aid not in failures}
 
 
+UNSETTLED_DRAIN_TIMEOUT_S = 10.0
+
+
 async def unsettled_for(app: Any, account_ids: set[str]) -> list:
     if not account_ids:
         return []
     return [row for row in await app.commands.in_flight() if str(row["account_id"]) in account_ids]
+
+
+async def _has_unsettled(app: Any, account_ids: set[str]) -> bool:
+    """Return True if any reachable account still has an unsettled command.
+
+    If a concurrent in-process mutation (e.g. a post-fill recompute or
+    overlapping delta fan-out) currently holds the executor lock for an
+    unsettled account, wait up to ``UNSETTLED_DRAIN_TIMEOUT_S`` for that
+    active mutation to finish before re-checking. Orphaned/unresolved rows
+    (no active lock, or still unsettled after draining) fail closed.
+    """
+    unsettled = await app._unsettled_for(account_ids)
+    if not unsettled:
+        return False
+    executor = getattr(app, "executor", None) or getattr(
+        getattr(app, "coordinator", None), "_executor", None
+    )
+    wait_until_idle = getattr(executor, "wait_until_idle", None)
+    if not callable(wait_until_idle):
+        return True
+    active_ids = sorted(
+        {str(row["account_id"]) for row in unsettled if row["account_id"] is not None}
+    )
+    if not active_ids:
+        return True
+    locks = getattr(executor, "_locks", None)
+    if isinstance(locks, dict):
+        busy_ids = [aid for aid in active_ids if (lk := locks.get(aid)) is not None and lk.locked()]
+    else:
+        busy_ids = active_ids
+    if not busy_ids:
+        return True
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(
+            asyncio.gather(*(wait_until_idle(aid) for aid in busy_ids), return_exceptions=True),
+            timeout=UNSETTLED_DRAIN_TIMEOUT_S,
+        )
+    return bool(await app._unsettled_for(account_ids))
 
 
 async def establish_master_boundary(app: Any, reason: str, *, max_passes: int) -> bool:
@@ -341,7 +382,7 @@ async def establish_master_boundary(app: Any, reason: str, *, max_passes: int) -
                         "boundary tolerating faulted followers: %s",
                         ",".join(sorted(safe_fragment(a) for a in faulted)),
                     )
-                if await app._unsettled_for(reachable):
+                if await _has_unsettled(app, reachable):
                     raise RuntimeError("close-only follower reconciliation incomplete")
                 if not app._stream_connected or getattr(app, "_stream_epoch", 0) != stream_epoch:
                     return False
@@ -373,7 +414,7 @@ async def establish_master_boundary(app: Any, reason: str, *, max_passes: int) -
                 )
                 app._entry_admission_ready = False
                 await app._record_sweep_failures(entry)
-                if await app._unsettled_for(reachable_followers(entry)):
+                if await _has_unsettled(app, reachable_followers(entry)):
                     raise RuntimeError("entry follower reconciliation incomplete")
                 if (
                     not app._stream_connected

@@ -91,6 +91,8 @@ class FollowerSnapshotStore:
             equity_delta = Decimal(0)
             any_changed = False
             for key, position in previous.state.positions.items():
+                if position.qty == 0:
+                    continue
                 mark = normalized.get(key.symbol.upper())
                 if mark is None or mark == position.mark_price:
                     continue

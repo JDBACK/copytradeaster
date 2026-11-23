@@ -106,6 +106,10 @@ export interface ResourceSnapshot<T> {
   data: T | null
   receivedAt: number
   stale: boolean
+  /** True when staleness comes only from presentation mark-price ticks (no
+   * state boundary since the cached read), so screens never escalate it to a
+   * strong REST refresh that collides with refresh_cooldown_s. */
+  quoteStale: boolean
   inflight: boolean
   error: string | null
   revision: number
@@ -137,6 +141,7 @@ interface Entry<T> {
    * slower than the quote cadence still converges on fresh marks. */
   stateInvalidationRevision: number
   dataInvalidationRevision: number
+  dataStateInvalidationRevision: number
   generation: number
   barrierGeneration: number
   /** Latest non-live fence. A matching REST live publication may cover its
@@ -158,6 +163,7 @@ function emptyEntry<T>(): Entry<T> {
     data: null,
     receivedAt: 0,
     stale: true,
+    quoteStale: false,
     inflight: false,
     error: null,
     revision: 0,
@@ -169,6 +175,7 @@ function emptyEntry<T>(): Entry<T> {
     invalidationRevision: 0,
     stateInvalidationRevision: 0,
     dataInvalidationRevision: -1,
+    dataStateInvalidationRevision: -1,
     generation: 0,
     barrierGeneration: 0,
     hardBarrierGeneration: 0,
@@ -317,6 +324,7 @@ export class MiniAppResources {
       // synchronously before the request starts.
       entry.invalidationRevision += 1
       entry.stateInvalidationRevision += 1
+      entry.dataStateInvalidationRevision = -1
       entry.barrierGeneration = ++entry.generation
       entry.hardBarrierGeneration = entry.barrierGeneration
       entry.latestLiveBoundary = null
@@ -397,6 +405,7 @@ export class MiniAppResources {
       const entry = this.entry(key)
       entry.invalidationRevision += 1
       entry.stateInvalidationRevision += 1
+      entry.dataStateInvalidationRevision = -1
       entry.barrierGeneration = ++entry.generation
       entry.hardBarrierGeneration = entry.barrierGeneration
       entry.latestLiveBoundary = null
@@ -416,6 +425,7 @@ export class MiniAppResources {
     entry.publishedGeneration = generation
     entry.latestLiveBoundary = null
     entry.dataInvalidationRevision = entry.invalidationRevision
+    entry.dataStateInvalidationRevision = entry.stateInvalidationRevision
     entry.data = data
     entry.receivedAt = Date.now()
     entry.error = null
@@ -524,6 +534,7 @@ export class MiniAppResources {
       entry.strength = null
       entry.invalidationRevision += 1
       entry.stateInvalidationRevision += 1
+      entry.dataStateInvalidationRevision = -1
       entry.barrierGeneration = ++entry.generation
       entry.hardBarrierGeneration = entry.barrierGeneration
       entry.latestLiveBoundary = null
@@ -593,8 +604,13 @@ export class MiniAppResources {
     }
 
     if (!fenced && !superseded && !invalidationBlocksPublication && data !== null) {
+      const preservesStrongState =
+        flight.strength === 'weak' &&
+        entry.strength === 'strong' &&
+        entry.dataStateInvalidationRevision === entry.stateInvalidationRevision &&
+        flight.stateInvalidationAtStart === entry.stateInvalidationRevision
       entry.data = data
-      entry.receivedAt = Date.now()
+      entry.receivedAt = preservesStrongState ? entry.receivedAt : Date.now()
       // Stamp flight.invalidationAtStart unless a strong read explicitly proved
       // it covers the latest live boundary: if a quote tick arrived during this
       // flight, the entry publishes immediately (no starvation) while staying
@@ -602,9 +618,10 @@ export class MiniAppResources {
       entry.dataInvalidationRevision = liveCovered
         ? entry.invalidationRevision
         : flight.invalidationAtStart
+      entry.dataStateInvalidationRevision = entry.stateInvalidationRevision
       entry.publishedGeneration = flight.token
       entry.error = null
-      entry.strength = flight.strength
+      entry.strength = preservesStrongState ? 'strong' : flight.strength
     }
     this.publishSnapshot(entry)
 
@@ -629,10 +646,16 @@ export class MiniAppResources {
 
   private publishSnapshot<T>(entry: Entry<T>): void {
     entry.revision += 1
+    const stale = entry.data === null || entry.dataInvalidationRevision !== entry.invalidationRevision
+    const quoteStale =
+      stale &&
+      entry.data !== null &&
+      entry.dataStateInvalidationRevision === entry.stateInvalidationRevision
     entry.snapshot = {
       data: entry.data,
       receivedAt: entry.receivedAt,
-      stale: entry.data === null || entry.dataInvalidationRevision !== entry.invalidationRevision,
+      stale,
+      quoteStale,
       inflight: entry.weak !== null || entry.strong !== null,
       error: entry.error,
       revision: entry.revision,

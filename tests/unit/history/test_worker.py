@@ -202,3 +202,122 @@ async def test_capture_job_without_wiring_fails_closed():
     )
     await worker.run_once()
     assert worker._failures != {}
+
+
+async def test_dirty_hint_prioritizes_fills_then_income_before_capture():
+    """DEF-3D-02: mark_dirty runs fills (tier 0) -> income (tier 1) -> capture (tier 2)."""
+    from copytradeaster.history.models import ImportDelta
+
+    other = HistoryScope("other", "testnet")
+    target = HistoryScope("copyc2", "testnet")
+    order: list[str] = []
+    published_scopes: list[str] = []
+
+    class RecordingSync:
+        def __init__(self, scope: HistoryScope) -> None:
+            self._scope = scope
+
+        async def sync_fills(self, scope, symbol, window, *, request_budget=1):
+            order.append(f"fills:{scope.account_id}:{symbol}")
+            return ImportDelta(
+                inserted_count=1 if scope == target else 0,
+                changed_from_ms=10 if scope == target else None,
+                coverage_changed=scope == target,
+                coverage_changed_from_ms=10 if scope == target else None,
+                verified_through_ms=100,
+                facts_revision=2,
+                requests=1,
+            )
+
+        async def sync_income(self, scope, window, *, request_budget=1):
+            order.append(f"income:{scope.account_id}")
+
+    async def capture(scope, symbol):
+        order.append(f"capture:{scope.account_id}:{symbol}")
+        return True
+
+    discover = AsyncMock(
+        return_value=[
+            HistoryJob(target, "SOLUSDT", capture=True),
+            HistoryJob(other, "BTCUSDT"),
+            HistoryJob(target, None),
+            HistoryJob(target, "SOLUSDT"),
+        ]
+    )
+    worker = HistoryWorker(
+        discover,
+        lambda scope: RecordingSync(scope),
+        capture,
+        on_change=lambda scope: published_scopes.append(scope.account_id),
+        clock_ms=lambda: 1000,
+    )
+    worker.mark_dirty(target, "SOLUSDT")
+
+    for _ in range(4):
+        await worker.run_once()
+
+    assert order == [
+        "fills:copyc2:SOLUSDT",
+        "income:copyc2",
+        "capture:copyc2:SOLUSDT",
+        "fills:other:BTCUSDT",
+    ]
+    assert published_scopes == ["copyc2", "copyc2", "copyc2"]
+    assert worker._dirty_import == set()
+    assert worker._dirty_income == set()
+    assert worker._dirty_capture == set()
+
+
+async def test_fills_change_arms_income_before_capture_and_income_failure_does_not_block_capture():
+    """Fresh fills prioritize sync_income before capture; backed-off income falls through."""
+    from copytradeaster.history.models import ImportDelta
+
+    scope = HistoryScope("copyc2", "testnet")
+    order: list[str] = []
+    changed = ImportDelta(
+        inserted_count=1,
+        changed_from_ms=10,
+        coverage_changed=True,
+        coverage_changed_from_ms=10,
+        verified_through_ms=100,
+        facts_revision=2,
+        requests=1,
+    )
+    sync = AsyncMock()
+
+    async def sync_fills(_scope, symbol, _window, *, request_budget=1):
+        order.append(f"fills:{symbol}")
+        return changed
+
+    async def sync_income(_scope, _window, *, request_budget=1):
+        order.append("income:fail")
+        raise RuntimeError("income unavailable")
+
+    async def capture(_scope, symbol):
+        order.append(f"capture:{symbol}")
+        return True
+
+    sync.sync_fills.side_effect = sync_fills
+    sync.sync_income.side_effect = sync_income
+
+    worker = HistoryWorker(
+        AsyncMock(
+            return_value=[
+                HistoryJob(scope, "SOLUSDT"),
+                HistoryJob(scope, "SOLUSDT", capture=True),
+                HistoryJob(scope, None),
+            ]
+        ),
+        Mock(return_value=sync),
+        capture,
+        clock_ms=lambda: 1000,
+    )
+
+    # Tick 1: fills imports new close -> arms income (tier 1) + capture (tier 2).
+    await worker.run_once()
+    # Tick 2: income runs BEFORE capture, fails and enters backoff.
+    await worker.run_once()
+    # Tick 3: backed-off income is skipped; capture runs cleanly without deadlocking.
+    await worker.run_once()
+
+    assert order == ["fills:SOLUSDT", "income:fail", "capture:SOLUSDT"]
