@@ -35,6 +35,7 @@ from pathlib import Path
 import httpx
 import pytest
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 pytestmark = [
     pytest.mark.testnet,
@@ -98,7 +99,8 @@ async def test_live_channel_coalesces_and_recovers(live_instance):
     ticket = await _ticket(client, headers)
     url = _ws_url()
 
-    async with connect(f"{url}/miniapp/api/live?ticket={ticket}") as socket:
+    async with connect(f"{url}/miniapp/api/live") as socket:
+        await socket.send(json.dumps({"type": "auth", "ticket": ticket}))
         hello = json.loads(await asyncio.wait_for(socket.recv(), timeout=10.0))
         assert hello["type"] == "hello", hello
         assert isinstance(hello["revision"], int)
@@ -156,12 +158,15 @@ async def test_live_channel_coalesces_and_recovers(live_instance):
         waiter = await asyncio.wait_for(socket.ping(), timeout=5.0)
         await asyncio.wait_for(waiter, timeout=5.0)
 
-    # A consumed ticket cannot open a second channel.
+    # A consumed ticket cannot open a second channel, and ?ticket= query auth is refused.
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=httpx.Timeout(10.0)) as probe:
         fresh = await probe.post("/miniapp/api/live-ticket", headers=headers, json={})
         assert fresh.status_code == 200, fresh.text
         assert fresh.json()["ticket"] != ticket
-        with pytest.raises(Exception) as refused:
-            async with connect(f"{url}/miniapp/api/live?ticket={ticket}"):
-                pass
-        assert "handshake" in str(refused.value).lower() or "401" in str(refused.value)
+        query_rejected = await probe.get("/miniapp/api/live", params={"ticket": ticket})
+        assert query_rejected.status_code == 400, query_rejected.text
+        async with connect(f"{url}/miniapp/api/live") as replay_socket:
+            await replay_socket.send(json.dumps({"type": "auth", "ticket": ticket}))
+            with pytest.raises(ConnectionClosed) as refused:
+                await asyncio.wait_for(replay_socket.recv(), timeout=5.0)
+        assert refused.value.rcvd is not None and refused.value.rcvd.code == 4001

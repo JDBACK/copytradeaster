@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -22,14 +21,6 @@ _SUPPORTED_ALGOS: frozenset[str] = frozenset({_ALGO_V1, _ALGO_V2})
 def _attempt_aad(telegram_user_id: int, pending_id: str) -> bytes:
     """Canonical AES-GCM associated data binding one attempt to its owner/id."""
     return f"copytradeaster:builder_attempt:v2:{int(telegram_user_id)}:{pending_id}".encode()
-
-
-def _crypto_supports_aad() -> bool:
-    """Detect whether the active crypto module accepts the ``aad`` keyword (Seam A)."""
-    try:
-        return "aad" in inspect.signature(crypto.encrypt).parameters
-    except (TypeError, ValueError):
-        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,13 +152,9 @@ class BuilderOnboardingAttemptsRepo:
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        if _crypto_supports_aad():
-            aad = _attempt_aad(attempt.telegram_user_id, attempt.pending_id)
-            encrypted = crypto.encrypt(self._key, payload, aad=aad)  # type: ignore[call-arg]
-            algo = _ALGO_V2
-        else:
-            encrypted = crypto.encrypt(self._key, payload)
-            algo = _ALGO_V1
+        aad = _attempt_aad(attempt.telegram_user_id, attempt.pending_id)
+        encrypted = crypto.encrypt(self._key, payload, aad=aad)
+        algo = _ALGO_V2
         now = _now_iso()
         created_at = _as_iso(attempt.created_at) if attempt.created_at else now
         updated_at = now
@@ -214,10 +201,8 @@ class BuilderOnboardingAttemptsRepo:
             raise ValueError(f"unsupported onboarding attempt encryption algorithm: {algo!r}")
         blob = bytes(row["encrypted_payload"])
         if algo == _ALGO_V2:
-            if not _crypto_supports_aad():
-                raise ValueError("AESGCM-v2 decryption requires AAD-capable crypto")
             aad = _attempt_aad(int(row["telegram_user_id"]), str(row["pending_id"]))
-            decrypted_bytes = crypto.decrypt(self._key, blob, aad=aad)  # type: ignore[call-arg]
+            decrypted_bytes = crypto.decrypt(self._key, blob, aad=aad)
         else:
             decrypted_bytes = crypto.decrypt(self._key, blob)
         payload = json.loads(decrypted_bytes.decode("utf-8"))

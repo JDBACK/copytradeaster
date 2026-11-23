@@ -59,6 +59,7 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
 from copytradeaster.aster.models import UserTradeDTO
+from copytradeaster.domain.models import format_money
 from copytradeaster.history.models import (
     LIVE_ELIGIBLE_MS,
     Episode,
@@ -432,8 +433,7 @@ def _require_fill(fills: Mapping[int, UserTradeDTO], trade_id: int, symbol: str)
 
 
 def _money(value: Decimal) -> str:
-    text = format(value, "f")
-    return "0" if value == 0 else text
+    return format_money(value, strip_zeros=False)
 
 
 def _maybe_money(value: Decimal | None) -> str | None:

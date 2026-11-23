@@ -10,11 +10,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
 
 import aiosqlite
 
 from copytradeaster.aster.models import IncomeDTO, OrderDTO, UserTradeDTO
+from copytradeaster.domain.models import format_money as _decimal_text
 from copytradeaster.history.models import ImportDelta
 from copytradeaster.history.reader import Span, Window, WindowRead
 from copytradeaster.storage.database import Database
@@ -877,13 +877,6 @@ def _bound_overlap(
     if end_ms is not None:
         clauses.append("start_ms<=?")
         params.append(int(end_ms))
-
-
-def _decimal_text(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if value == 0 else text
 
 
 async def _complete_intervals(

@@ -907,6 +907,19 @@ class NotificationOutboxRepo:
         rowcount, _ = await self.db.execute_write(sql, params)
         return rowcount == 1
 
+    async def cancel_pending_for_account(
+        self, account_id: str, *, reason: str = "account_disconnected"
+    ) -> int:
+        """Fail all queued notifications for a disconnected account (SEC-02)."""
+        now = _now_iso()
+        rowcount, _ = await self.db.execute_write(
+            "UPDATE notification_outbox SET status='FAILED', last_error=?, "
+            "lease_until=NULL, claimed_by=NULL, updated_at=? "
+            "WHERE account_id=? AND status='PENDING'",
+            (str(reason), now, str(account_id)),
+        )
+        return rowcount
+
     async def pending(self, limit: int = 100) -> list[Row]:
         return await self.db.fetchall(
             f"{self._SELECT_COLUMNS} WHERE status='PENDING' ORDER BY available_at, id LIMIT ?",

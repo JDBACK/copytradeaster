@@ -276,6 +276,14 @@ class SqliteCredentials:
                 "DELETE FROM agent_validations WHERE account_id=?",
                 (account_id,),
             )
+            await _conn_execute(
+                conn,
+                "UPDATE notification_outbox SET status='FAILED', "
+                "last_error='account_disconnected', lease_until=NULL, "
+                "claimed_by=NULL, updated_at=? "
+                "WHERE account_id=? AND status='PENDING'",
+                (_now_iso(), account_id),
+            )
         self.remove_cache(account_id)
         return True
 

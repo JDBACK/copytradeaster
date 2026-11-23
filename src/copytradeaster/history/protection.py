@@ -62,6 +62,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from copytradeaster.domain.models import PosSide
+from copytradeaster.domain.models import format_money as _money
 from copytradeaster.storage.events import EventDraft
 from copytradeaster.storage.history import HistoryRepository, HistoryScope
 
@@ -459,10 +460,3 @@ def _decimal(value: object) -> Decimal | None:
     if not price.is_finite() or price <= 0:
         return None
     return price
-
-
-def _money(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if value == 0 else text

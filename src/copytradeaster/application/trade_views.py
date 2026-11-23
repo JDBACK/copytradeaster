@@ -33,6 +33,7 @@ from copytradeaster.application.models import (
     TradeListItem,
     TradeState,
 )
+from copytradeaster.domain.models import format_money as _money
 from copytradeaster.history.accounting import EpisodeMoney
 from copytradeaster.history.models import Episode, TradeResolutionDTO
 from copytradeaster.notifications.trade_cards import format_user_event
@@ -378,10 +379,3 @@ def risk_budget_steps(
         steps.append(RiskPreviewStep(percent, available * percent))
         percent += step
     return tuple(steps)
-
-
-def _money(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if value == 0 else text

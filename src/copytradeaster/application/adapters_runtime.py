@@ -135,15 +135,9 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
         }
         return {symbol: assets.get(symbol) for symbol in unique}
 
-    async def _drain_master_deltas(self) -> None:
-        """Seam E: drain queued master deltas when App exposes DeltaDispatcher."""
-        drain = getattr(self.app, "drain_master_deltas", None)
-        if drain is not None:
-            await drain()
-
     async def pause_account(self, account_id: str) -> None:
         await self.app.coordinator.close_generation_admission()
-        await self._drain_master_deltas()
+        await self.app.drain_master_deltas()
         # Closing drains the current generation.  Reopen before the targeted
         # reconcile so reduction actions can be admitted while the durable
         # account policy remains paused and therefore cannot create entries.
@@ -153,10 +147,8 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
     async def pause_global(self, timeout_s: float = 5.0) -> None:
         """Close global entry admission and drain pending master deltas (Seam E)."""
         await self.app.coordinator.close_generation_admission()
-        await self._drain_master_deltas()
-        pause_entries = getattr(self.app, "pause_entries", None)
-        if pause_entries is not None:
-            await pause_entries(timeout_s=timeout_s)
+        await self.app.drain_master_deltas()
+        await self.app.pause_entries(timeout_s=timeout_s)
 
     async def resume_account(self, account_id: str) -> None:
         await prepare_follower_leverage(self.app, account_id)
@@ -170,7 +162,7 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
 
     async def pause_entries(self, timeout_s: float = 5.0) -> None:
         await self.app.pause_entries(timeout_s=timeout_s)
-        await self._drain_master_deltas()
+        await self.app.drain_master_deltas()
 
     async def resume_entries(self) -> None:
         await self.app.resume_entries()

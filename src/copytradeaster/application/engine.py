@@ -109,37 +109,6 @@ def _build_telegram(settings: Settings, application: ApplicationProtocol) -> Tel
     return TelegramRuntime.build(settings, application)
 
 
-_CLOSED_CARD_RESULT_PREFIXES = (
-    "PnL до комиссий",
-    "Итог сделки",
-    "Итог уточняется",
-    "Результат уточняется",
-)
-
-
-def _fallback_rewrite_closed_card_with_net(stored_text: str, money: Any) -> str | None:
-    """Wave 1 fallback matching notifications.trade_cards.rewrite_closed_card_with_net."""
-    if money is None or getattr(money, "result_state", None) != "net_complete":
-        return None
-    net_text = trade_cards._num(getattr(money, "net", None))
-    if net_text is None:
-        return None
-    lines = [
-        line
-        for line in stored_text.splitlines()
-        if not line.startswith(_CLOSED_CARD_RESULT_PREFIXES)
-    ]
-    if not lines:
-        return None
-    result_line = f"Итог сделки: {net_text} USDT"
-    for idx, line in enumerate(lines):
-        if line.startswith("В позиции:"):
-            lines.insert(idx, result_line)
-            return "\n".join(lines)
-    lines.append(result_line)
-    return "\n".join(lines)
-
-
 def build_user_event_renderer(db: Database, *, environment: str | None = None) -> UserEventRenderer:
     """Re-render one durable user-event row right before its Telegram send.
 
@@ -184,11 +153,8 @@ def build_user_event_renderer(db: Database, *, environment: str | None = None) -
         )
         if money is None or money.result_state != "net_complete" or money.net is None:
             return None
-        rewrite = getattr(trade_cards, "rewrite_closed_card_with_net", None)
-        if callable(rewrite):
-            rewritten = rewrite(stored_text, money)
-            return rewritten if isinstance(rewritten, str) else None
-        return _fallback_rewrite_closed_card_with_net(stored_text, money)
+        rewritten = trade_cards.rewrite_closed_card_with_net(stored_text, money)
+        return rewritten if isinstance(rewritten, str) else None
 
     return render
 
@@ -494,8 +460,8 @@ class Stage2Process:
                 bind_hooks = getattr(self.application, "set_revocation_hooks", None)
                 if callable(bind_hooks):
                     bind_hooks(
-                        on_access_revoked=getattr(self.miniapp_live, "evict_user", None),
-                        on_account_disconnected=getattr(self.miniapp_live, "evict_account", None),
+                        on_access_revoked=self.miniapp_live.evict_user,
+                        on_account_disconnected=self.miniapp_live.evict_account,
                     )
             self.history_worker = self._history_factory(self.app)
             await self.history_worker.start()

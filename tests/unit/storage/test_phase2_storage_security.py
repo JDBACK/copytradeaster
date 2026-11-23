@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -193,11 +194,10 @@ async def test_sec14_access_request_queue_cap_allows_duplicate_blocks_overflow(
 
 
 async def test_seam_a_onboarding_attempts_algo_validation_and_aad_forward_compat(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    """Seam A (SEC-08): reject unknown algo fail-closed; auto-bind AAD when crypto supports it."""
+    """Seam A (SEC-08): AESGCM-v2 with AAD binding, v1 read fallback, fail-closed checks."""
     from cryptography.exceptions import InvalidTag
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     from copytradeaster.credentials import crypto as crypto_mod
 
@@ -218,29 +218,8 @@ async def test_seam_a_onboarding_attempts_algo_validation_and_aad_forward_compat
     async with Database(tmp_path / "seam_a.sqlite3") as db:
         await db.migrate()
         repo = BuilderOnboardingAttemptsRepo(db, key)
-        # Wave 1 write (legacy v1)
-        await repo.save(attempt)
-        loaded_v1 = await repo.get_by_user_id(77)
-        assert loaded_v1 is not None and loaded_v1.signer_private_key == attempt.signer_private_key
 
-        # Unknown algo fails closed.
-        await db.execute_write(
-            "UPDATE builder_onboarding_attempts SET algo='PLAINTEXT' WHERE telegram_user_id=77"
-        )
-        with pytest.raises(ValueError, match="unsupported"):
-            await repo.get_by_user_id(77)
-
-        # Simulate Wave 2 crypto.py exposing aad= kwarg.
-        def enc_aad(k: bytes, pt: bytes, *, aad: bytes | None = None) -> bytes:
-            nonce = os.urandom(12)
-            return nonce + AESGCM(k).encrypt(nonce, pt, aad)
-
-        def dec_aad(k: bytes, blob: bytes, *, aad: bytes | None = None) -> bytes:
-            return AESGCM(k).decrypt(blob[:12], blob[12:], aad)
-
-        monkeypatch.setattr(crypto_mod, "encrypt", enc_aad)
-        monkeypatch.setattr(crypto_mod, "decrypt", dec_aad)
-
+        # Direct AESGCM-v2 write with AAD using real credentials.crypto.
         await repo.save(attempt)
         raw = await db.fetchone(
             "SELECT algo, encrypted_payload FROM builder_onboarding_attempts "
@@ -249,14 +228,56 @@ async def test_seam_a_onboarding_attempts_algo_validation_and_aad_forward_compat
         assert raw is not None and raw["algo"] == "AESGCM-v2"
         loaded_v2 = await repo.get_by_user_id(77)
         assert loaded_v2 is not None and loaded_v2.pending_id == "pid-aad-1"
+        assert loaded_v2.signer_private_key == attempt.signer_private_key
 
-        # Tampering pending_id breaks AAD authentication tag!
+        # Tampering pending_id breaks AAD authentication tag.
         await db.execute_write(
             "UPDATE builder_onboarding_attempts SET pending_id='pid-swapped' "
             "WHERE telegram_user_id=77"
         )
         with pytest.raises(InvalidTag):
             await repo.get_by_user_id(77)
+
+        # Tampering telegram_user_id breaks AAD authentication tag.
+        await repo.save(attempt)
+        await db.execute_write(
+            "UPDATE builder_onboarding_attempts SET telegram_user_id=78 WHERE telegram_user_id=77"
+        )
+        with pytest.raises(InvalidTag):
+            await repo.get_by_user_id(78)
+
+        # Unknown algo fails closed.
+        await db.execute_write("DELETE FROM builder_onboarding_attempts")
+        await repo.save(attempt)
+        await db.execute_write(
+            "UPDATE builder_onboarding_attempts SET algo='PLAINTEXT' WHERE telegram_user_id=77"
+        )
+        with pytest.raises(ValueError, match="unsupported"):
+            await repo.get_by_user_id(77)
+
+        # Truncated ciphertext (<28B) fails closed.
+        await db.execute_write(
+            "UPDATE builder_onboarding_attempts SET algo='AESGCM-v2', encrypted_payload=? "
+            "WHERE telegram_user_id=77",
+            (b"\x00" * 16,),
+        )
+        with pytest.raises(ValueError, match="truncated"):
+            await repo.get_by_user_id(77)
+
+        # Legacy AESGCM-v1 row (no AAD) still decrypts via transition fallback.
+        legacy_blob = crypto_mod.encrypt(
+            key,
+            json.dumps(
+                {"signer_private_key": attempt.signer_private_key, "params": attempt.params}
+            ).encode("utf-8"),
+        )
+        await db.execute_write(
+            "UPDATE builder_onboarding_attempts SET algo='AESGCM-v1', encrypted_payload=? "
+            "WHERE telegram_user_id=77",
+            (legacy_blob,),
+        )
+        loaded_v1 = await repo.get_by_user_id(77)
+        assert loaded_v1 is not None and loaded_v1.signer_private_key == attempt.signer_private_key
 
 
 async def test_coverage_complete_and_reset_account(tmp_path: Path) -> None:

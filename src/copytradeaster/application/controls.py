@@ -577,7 +577,10 @@ class ControlsMixin:
             if result is False:
                 raise ServiceUnavailableError("disconnect commit was not completed")
             await self._call_required(lifecycle, "unpublish_after_commit")
-        # SEC-02 (Seam B): evict live presentation sessions for the disconnected account.
+        # SEC-02 (Seam B): fail any remaining queued notifications and evict live WS sessions.
+        cancel_pending = getattr(self._outbox, "cancel_pending_for_account", None)
+        if callable(cancel_pending):
+            await _maybe_await(cancel_pending(account_id))
         await self._notify_account_disconnected(account_id)
         return await self.dashboard(context.user_id)
 

@@ -30,6 +30,7 @@ from copytradeaster.application.models import (
 )
 from copytradeaster.application.trade_views import as_utc_datetime
 from copytradeaster.aster.trading_api import AsterError
+from copytradeaster.domain.models import parse_bool_flag as _is_true
 from copytradeaster.logging_utils import get_logger, log_control_audit, log_onboarding_audit
 from copytradeaster.onboarding.errors import OnboardingError
 from copytradeaster.onboarding.models import stable_account_id
@@ -136,10 +137,6 @@ def _row_value(row: Any, key: str, default: Any = None) -> Any:
         return row[key]
     except (KeyError, IndexError, TypeError):
         return getattr(row, key, default)
-
-
-def _is_true(value: Any) -> bool:
-    return value is True or str(value).casefold() in {"1", "true", "yes", "on"}
 
 
 def _is_false(value: Any) -> bool:

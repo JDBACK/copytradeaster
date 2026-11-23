@@ -134,6 +134,9 @@ class _App:
     async def pause_entries(self, *, timeout_s: float) -> None:
         self.coordinator.events.append(f"pause_entries:{timeout_s}")
 
+    async def drain_master_deltas(self) -> None:
+        self.drain_calls = getattr(self, "drain_calls", 0) + 1
+
     async def resume_entries(self) -> None:
         self.coordinator.events.append("resume_entries")
 

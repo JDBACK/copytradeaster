@@ -30,7 +30,7 @@ from copytradeaster.history.reader import Span, Window
 from copytradeaster.history.reconcile import HistoryReconciliationError
 from copytradeaster.history.snapshot import PositionBoundary, infer_starting_seeds
 from copytradeaster.history.sync import HistorySynchronizer
-from copytradeaster.logging_utils import get_logger
+from copytradeaster.logging_utils import get_logger, safe_fragment
 from copytradeaster.storage.episodes import EpisodeRepository, StoredEpisode
 from copytradeaster.storage.events import EventRepository
 from copytradeaster.storage.history import HistoryRepository, HistoryScope
@@ -430,5 +430,4 @@ class HistoryCapture:
 
 def _safe_category(exc: BaseException) -> str:
     """Exception type name only; messages may carry secrets or URLs."""
-    text = "".join(char if char.isalnum() else "_" for char in type(exc).__name__)
-    return (text.strip("_") or "error")[:64]
+    return safe_fragment(type(exc).__name__, "error", limit=64)

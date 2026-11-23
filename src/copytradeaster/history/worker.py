@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from copytradeaster.history.models import ImportDelta
 from copytradeaster.history.reader import Window
 from copytradeaster.history.sync import HistorySynchronizer
-from copytradeaster.logging_utils import get_logger
+from copytradeaster.logging_utils import get_logger, safe_fragment
 from copytradeaster.storage.history import HistoryScope
 
 log = get_logger(__name__)
@@ -214,5 +214,4 @@ def _safe_failure_reason(exc: BaseException) -> str:
     for needle, code in _RECONCILE_REASONS:
         if needle in raw:
             return code
-    name = "".join(ch if ch.isalnum() else "_" for ch in type(exc).__name__).strip("_")
-    return (name or "error")[:64]
+    return safe_fragment(type(exc).__name__, "error", limit=64)
