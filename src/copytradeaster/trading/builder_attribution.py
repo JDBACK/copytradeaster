@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Protocol
 
+from copytradeaster.domain.models import parse_bool_flag
 from copytradeaster.logging_utils import get_logger
 
 log = get_logger(__name__)
@@ -84,14 +85,7 @@ def _val(row: Any, key: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
-def _is_true(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value == 1
-    if isinstance(value, str):
-        return value.strip() in {"1", "true", "True"}
-    return bool(value)
+_is_true = parse_bool_flag
 
 
 def _parse_perm(value: Any) -> bool | None:

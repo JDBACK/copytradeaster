@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from copytradeaster.aster.trading_api import AsterError
-from copytradeaster.logging_utils import get_logger
+from copytradeaster.logging_utils import error_category, get_logger
 
 log = get_logger(__name__)
 
@@ -54,9 +54,9 @@ UNKNOWN_HTTP_STATUSES = {503, 504}
 
 
 def _error_category(exc: BaseException) -> str:
-    if isinstance(exc, AsterError):
-        return f"aster:{exc.code}" if exc.code else "aster"
-    return type(exc).__name__
+    if isinstance(exc, AsterError) and not exc.code:
+        return "aster"
+    return error_category(exc, separator=":")
 
 
 def _is_unknown_outcome(exc: BaseException) -> bool:

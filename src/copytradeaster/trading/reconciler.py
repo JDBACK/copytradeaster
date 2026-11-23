@@ -20,12 +20,11 @@ zero means an evaluated empty plan, not an unchanged journal row count.
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
-from copytradeaster.logging_utils import get_logger
+from copytradeaster.logging_utils import error_category, get_logger, safe_fragment
 from copytradeaster.master.projector import MasterDelta, MasterState
 from copytradeaster.trading.coordinator import Coordinator
 
@@ -36,21 +35,8 @@ log = get_logger(__name__)
 # the shared RateLimits limiter (not a local lock) stays the backpressure
 # point instead of connection exhaustion.
 RECOMPUTE_CONCURRENCY = 16
-_SAFE_FRAGMENT = re.compile(r"[^A-Za-z0-9_.:-]+")
-
-
-def _safe_fragment(value: object, fallback: str = "unknown") -> str:
-    """Bounded identifier for user-facing keys; details stay in local logs."""
-    text = _SAFE_FRAGMENT.sub("_", str(value or ""))[:80].strip("_")
-    return text or fallback
-
-
-def _error_category(exc: BaseException) -> str:
-    """Secret-safe failure class: exchange code or exception type name only."""
-    code = getattr(exc, "code", None)
-    if code is not None:
-        return f"aster_{_safe_fragment(code, 'error')}"
-    return _safe_fragment(type(exc).__name__, "error")
+_safe_fragment = safe_fragment
+_error_category = error_category
 
 
 def build_snapshot_scope(
