@@ -318,7 +318,7 @@ async def test_telegram_user_list_is_safe_and_block_unblock_is_idempotent(env, c
     assert "chat_id=900" in output
     assert "role=USER" in output
     assert "account=-" in output
-    assert "access=on" in output
+    assert "access=off" in output
     assert "notifications=off" in output
     assert "blocked=yes" in output
     assert "private-key-value" not in output
@@ -332,5 +332,6 @@ async def test_telegram_user_list_is_safe_and_block_unblock_is_idempotent(env, c
     row = await TelegramUserRepo(db).get(900)
     await db.close()
     assert row is not None
+    assert row["access_enabled"] == 1
     assert row["notifications_enabled"] == 1
     assert row["blocked_at"] is None
