@@ -1,7 +1,7 @@
 # Карта документации
 
 Что где лежит, что из этого живое, а что история, и что читать в каком порядке.
-Обновляется при перемещении/добавлении документов. Последняя перестройка: 2026-11-23 (Phase 2 декомпозиция модулей, hardening Mini App/WS/Telegram/Storage и карта scale-скриптов).
+Обновляется при перемещении/добавлении документов. Последняя перестройка: 2026-11-23 (Phase 1–4 предмайнетный аудит, рефакторинг, hardening, 30-REAL-follower live E2E и отчёт кампании).
 
 ## Быстрый старт (что читать в новом сеансе)
 
@@ -113,6 +113,7 @@ Handoff и сохранённые промпты — контекст своей
 | `PRE_MAINNET_HARDENING_PROGRESS_2026-09.md` | Append-only исторический журнал pre-mainnet hardening: Packages A–G, corrective qualification, signed REAL Aster Testnet и load evidence; текущий disposition — в финальной секции и `ENGINE_TEST_STATUS_2026-08.md` |
 | `PRE_MAINNET_HARDENING_HANDOFF_2026-09.md` | Исторический handoff от 2026-09-04 с исходными требованиями REAL Aster Testnet; закрытые «следующие пакеты» не запускать по этому файлу |
 | `POST_HIATUS_VERIFICATION_2026-11.md` | Фактическое восстановление и проверка стека после ~2 месяцев простоя: expired-агенты всех 5 аккаунтов, рецепт delAgent→approveAgent→faucet→swap-creds, live copy-циклы, Mini App в Telegram WebView, диагноз непроходимого сока (PERCENT_PRICE -4131 на больной книге) и открытые хвосты |
+| `PRE_MAINNET_AUDIT_REFACTOR_E2E_2026-11.md` | **Предмайнетная кампания 2026-11 (Phases 1–4):** аудит и вердикт по Bend (`DO NOT adopt`), `SEC-01..18`, багфиксы `B1..B8`/`P0-*`, масштаб `S1..S6`, таблица декомпозиции god-files, live-фиксы `phase3-fix1..fix5`, 30-REAL-follower soak + 10-follower fault-injection (`SIGKILL`), живой Chrome WebView + Telegram Bot E2E и финальный независимый `FLAT-ALL` аудит |
 | `acceptance-p27/` | Owner Telegram WebView acceptance P2.7: 9/9 PASS, 12 current-HEAD скриншотов всех табов и Pause/Resume (2026-09-03) |
 | `acceptance-s3/` | S3 browser evidence: 20 скриншотов production bundle, включая Home, history alias/split/partial, nested screens и risk states; итог — S3 progress §§19–26 |
 | `assets/stage3-mini-app/` | 18 файлов: `reference-templates/` (8 screen-эталонов `01–08` + 8 `.prompt.txt`) и `current-head-a9d67a6/` (2 current-HEAD скрина: recovery + wallet) |

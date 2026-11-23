@@ -4,6 +4,36 @@
 кампания зафиксирована в `feature/frontend`; ветка Stage 3 части 2
 `codex/stage-3-mini-app-part2` смержена ранее.
 
+> **Предмайнетный аудит, рефакторинг, hardening и live Testnet E2E (2026-11-23, `main` поверх `67acb50` → `1b1f59d` + Phase 4 docs):**
+> выполнен полный 4-фазный цикл (аудит + вердикт по Bend: `DO NOT adopt` из-за `u24`/`f24` vs `_DecimalStrict`),
+> закрыты все `SEC-01..SEC-18` (secret-safe formatter, отзыв доступа/WS `4003`, `AsterNetworkProfile.aster_chain`,
+> loopback-only dev-auth + запрет `VITE_DEV_USER_ID` в build, CSP/HSTS/`no-store`, first-frame WS auth,
+> rate limits/bounded stores, `AESGCM-v2` AAD, WYSIWYS EIP-712, `0700`/`0600` права, `RLIMIT_CORE=0`),
+> функциональные баги (`B1..B8`, `P0-TG-FSM`, `P0-NET-PNL`, `P0-FE-HELLO`, `P0-FE-LOCK`, `P1-LIVE-FALLBACK`,
+> `P1-FE-CONTRACT`, `P1-NOTIF-DB`), масштабирование `S1..S6` и декомпозиция 17 god-files (`service.py` 5217→456,
+> `repositories.py` 2011→61, `coordinator.py` 2219→1087, `server.py` 874→184, `telegram/menu/` и др.).
+> В ходе живых прогонов на Aster Testnet найдены и закрыты 5 волн производственных дефектов (`phase3-fix1..fix5`:
+> `9f911ed` `approveBuilder` EIP-712, `f84ad74` ContextVar `snapshot_symbols`/reconcile `master_fresh`/first-resume,
+> `92171e1` `ACCOUNT_UPDATE`-before-`TRADE` 7ms race + async `on_master_critical`, `56d32d5` `persist_refs`
+> `preserve_master_ref`, `1b1f59d` flat-HEDGE `qty==0` mark storm + cold-start `429` + `HistoryWorker`
+> `fills→income→capture` + per-episode `income_complete` + `.btn-ghost` + `📊 Статус` dedup + `_has_unsettled` active-lock drain).
+> **Офлайн и статические гейты (`main`)**: backend **1789 passed / 2 skipped / 96 deselected**, coverage **88%**;
+> shadow scale (`CT_LOAD=1`) **2 passed** (`30×100` & `100×20`); `ruff check`/`format --check` (401 файл) чисто;
+> frontend Mini App **37 файлов / 437 passed**, Oxlint **0/0**, `tsc -b && vite build` PASS (**0** `.map` файлов);
+> `check_doc_links.py`, `check_doc_budgets.py`, `check_doc_facts.py` — все PASS.
+> **Live Aster Testnet E2E (`CT_ALLOW_MAINNET=false`)**:
+> провижининг **30 REAL** финансируемых фолловеров (`0` ошибок); 60-мин сок на 30 REAL фолловерах (`soak5`, `SOLUSDT`, 5 полных циклов, **1 978 / 1 978 CONFIRMED**, `weight=2106/2400`, `ingest_dropped=0`);
+> fault-injection сок на 10 REAL фолловерах (**EXIT 0**, **252 / 252 CONFIRMED**, `forced-reconnect` + `graceful-restart` + реальный `SIGKILL -9`);
+> `HistoryWorker` (`0` warnings/deadlocks, `net_complete` на USDT и честный `gross_only` на ASTER);
+> подписанные live-тесты `test_live_mark_partial_acceptance.py` / `test_live_stream_health_acceptance.py` (`2 passed, 1 skipped`) и `test_live_channel_cadence_acceptance.py` (PASS на `1b1f59d`);
+> `check_mark_stream.py` (`STREAMING`, exit 0); HTTP/WS security-пробы local+tunnel 100% PASS;
+> Chromium CDP **8/8 режимов PASS**; живой Chrome Telegram WebView + Telegram Bot E2E **4/4 реверификация PASS** на `1b1f59d`
+> (включая живое закрытие `SOLUSDT` → Telegram `Итог сделки: -0,19411755 USDT` с 8-знаковым паритетом в Mini App и `0` регрессий истории).
+> **Stage 3E независимый signed REST аудит**: **34 / 34** уникальных REAL Testnet аккаунтов **FLAT-ALL** (`0` позиций, `0` открытых ордеров), QA-стек остановлен, `.env` восстановлен (`0600`), прод-БД `data/copytrade.sqlite3` не затронута.
+> Полный отчёт кампании и остаточные P2/P3 наблюдения (`R2`, `DEF-3D-05`, тестнет-книга `BTCUSDT`, локальный `wallet.txt`):
+> `docs/reports/PRE_MAINNET_AUDIT_REFACTOR_E2E_2026-11.md`.
+> **Вердикт: PRE-MAINNET HARDENING & LIVE TESTNET E2E COMPLETE. Mainnet-торговля этим вердиктом НЕ разрешается (`CT_ALLOW_MAINNET=false` сохранён; переключение — только явным решением владельца).**
+
 > **P1 #3 upgrade-continuity corrective (2026-09-13, accepted):** второй
 > reviewer принял 5/6 P1, но воспроизвёл re-entry для pre-#61 protective fill
 > после обновления с `e6f0d0f`. Добавлена data migration #62: active episode

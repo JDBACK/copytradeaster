@@ -953,13 +953,15 @@ Agent/Builder остаётся отдельным security use case; экран 
 открытии перепроверяет права сам — в том числе когда доказательство просто старше
 TTL проверки, а не помечено невалидным.
 
-L4 — один shared presentation-стрим котировок на процесс. На Aster **testnet**
-кластер mark-price поток молчит и через raw path, и через SUBSCRIBE-ack (кадров
-нет; `aggTrade` на том же endpoint стримит), поэтому liveness объявляется только
-после первого реального кадра, а котировки добирает bounded unsigned
-`GET /fapi/v3/premiumIndex` (weight 10, Decimal, whitelist). Fallback простаивает,
-пока стрим отдаёт кадры, и не обновляет REST `captured_at`: mark-тики влияют
-только на presentation PnL, никогда на trading state.
+L4 — один shared presentation-стрим котировок на процесс. Liveness объявляется только
+после первого реального кадра (не по SUBSCRIBE-ack), а при молчании любого символа
+котировки добирает bounded unsigned `GET /fapi/v3/premiumIndex` (weight 10, Decimal,
+whitelist). Fallback простаивает, пока стрим отдаёт кадры, и не обновляет REST
+`captured_at`: mark-тики влияют только на presentation PnL, никогда на trading state.
+`FollowerSnapshotStore.apply_mark_prices` пропускает flat-строки (`qty == 0`, включая
+пустые HEDGE-ноги), не создавая ложных WS-инвалидаций, а клиентский `quoteStale`
+удерживает quote-обновления в weak-режиме (`refresh=false`) даже на холодном старте
+(`health !== 'live'`), не сталкиваясь с `refresh_cooldown_s`.
 
 Freshness, fallback и health считаются **по символу**: кадр по BTCUSDT не делает
 живым молчащий ETHUSDT, REST-запрос уходит только за молчащими символами, а
