@@ -274,14 +274,18 @@ class MiniAppLiveRuntime:
         }
         active_accounts = self.hub.active_accounts()
 
-        # 1. Stop streams whose runtime disappeared/changed, or whose idle TTL elapsed.
+        # 1. Evict removed accounts (`4003`), restart replaced/mode-changed streams
+        #    without closing active WS sessions, and detach streams past idle TTL.
         for account_id, handle in tuple(self._followers.items()):
             current = registry_by_id.get(account_id)
+            if current is None:
+                await self.evict_account(account_id, close_code=4003)
+                continue
             if (
                 current is not handle.runtime
                 or getattr(current, "execution_mode", "REAL") != "REAL"
             ):
-                await self.evict_account(account_id, close_code=4003)
+                await self._stop_follower(account_id, drop_hub=False)
                 continue
             if account_id in active_accounts:
                 self._idle_since.pop(account_id, None)

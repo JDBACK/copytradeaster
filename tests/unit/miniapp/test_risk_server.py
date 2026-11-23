@@ -75,7 +75,12 @@ class FakeRiskApplication:
 
 
 def _settings() -> Settings:
-    return Settings(encryption_key="00" * 32, telegram_bot_token=BOT_TOKEN, miniapp_enabled=True)
+    return Settings(
+        _env_file=None,
+        encryption_key="00" * 32,
+        telegram_bot_token=BOT_TOKEN,
+        miniapp_enabled=True,
+    )
 
 
 @pytest.fixture

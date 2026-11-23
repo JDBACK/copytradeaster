@@ -106,11 +106,11 @@ def build_write_handlers(
         )
         if raw_confirmation is not None and confirmation is None:
             return _json_error(400, "invalid_input", MSG_BAD_BODY)
-        if (
-            confirmation is not None
-            and confirmation.action in FORBIDDEN_MINIAPP_CONFIRMATION_ACTIONS
-        ):
-            return _json_error(403, "forbidden", MSG_FORBIDDEN)
+        if confirmation is not None:
+            if confirmation.action in FORBIDDEN_MINIAPP_CONFIRMATION_ACTIONS:
+                return _json_error(403, "forbidden", MSG_FORBIDDEN)
+            if confirmation.action != ConfirmationAction.RESUME:
+                return _json_error(400, "invalid_input", MSG_BAD_BODY)
         return _json_dto(await application.resume(user_id, confirmation))
 
     async def confirmation_begin(request: web.Request, user_id: int) -> web.Response:

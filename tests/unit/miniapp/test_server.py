@@ -271,6 +271,7 @@ class FakeApplication:
 
 def _settings(**overrides) -> Settings:
     return Settings(
+        _env_file=None,
         encryption_key="00" * 32,
         telegram_bot_token=BOT_TOKEN,
         miniapp_enabled=True,

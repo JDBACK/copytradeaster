@@ -126,7 +126,10 @@ async def feed_env(tmp_path: Any) -> Any:
         testnet_check=True,
     )
     settings = Settings(
-        encryption_key="00" * 32, telegram_bot_token=BOT_TOKEN, miniapp_enabled=True
+        _env_file=None,
+        encryption_key="00" * 32,
+        telegram_bot_token=BOT_TOKEN,
+        miniapp_enabled=True,
     )
     app = create_miniapp_app(settings, service)  # type: ignore[arg-type]
     server = TestServer(app)

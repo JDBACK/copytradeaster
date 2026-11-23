@@ -186,21 +186,49 @@ def has_proxy_headers(request: web.Request) -> bool:
     return any(header in request.headers for header in PROXY_HEADERS)
 
 
-def _strip_host_port(host_header: str) -> str:
+def _parse_port(port_str: str) -> int | None:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return None
+    if len(port_str) > 5 or (len(port_str) > 1 and port_str.startswith("0")):
+        return None
+    port = int(port_str)
+    return port if 1 <= port <= 65535 else None
+
+
+def _parse_host_header(host_header: str) -> tuple[str, int | None] | None:
+    """Parse an RFC 9110 Host header strictly into ``(host_lower, port_or_None)``."""
     raw = (host_header or "").strip().lower()
-    if not raw:
-        return ""
+    if not raw or any(ch.isspace() or ch in "/\\@" for ch in raw):
+        return None
     if raw.startswith("["):
         end = raw.find("]")
-        if end == -1:
-            return ""
-        return raw[: end + 1]
-    host, _, _port = raw.partition(":")
-    return host
+        if end <= 1:
+            return None
+        inner = raw[1:end]
+        if not all(ch in "0123456789abcdef:." for ch in inner):
+            return None
+        host = raw[: end + 1]
+        rest = raw[end + 1 :]
+        if not rest:
+            return host, None
+        if not rest.startswith(":"):
+            return None
+        port = _parse_port(rest[1:])
+        return (host, port) if port is not None else None
+    if ":" in raw:
+        if raw.count(":") != 1:
+            return None
+        host, _, port_str = raw.partition(":")
+        if not host:
+            return None
+        port = _parse_port(port_str)
+        return (host, port) if port is not None else None
+    return raw, None
 
 
 def is_loopback_host(host_header: str) -> bool:
-    return _strip_host_port(host_header) in LOOPBACK_HOSTS
+    parsed = _parse_host_header(host_header)
+    return parsed is not None and parsed[0] in LOOPBACK_HOSTS
 
 
 def normalize_origin(origin: str) -> str | None:
@@ -227,17 +255,19 @@ def normalize_origin(origin: str) -> str | None:
 
 def host_matches_allowlist(host_header: str, settings: Settings) -> bool:
     """Allow loopback hosts, configured bind host, or configured public host."""
-    raw = (host_header or "").strip().lower()
-    if not raw or any(ch.isspace() or ch in "/\\@" for ch in raw):
+    parsed_host = _parse_host_header(host_header)
+    if parsed_host is None:
         return False
-    hostname = _strip_host_port(raw)
-    if not hostname:
-        return False
+    hostname, port = parsed_host
     if hostname in LOOPBACK_HOSTS:
         return True
     bind_host = (settings.miniapp_bind_host or "").strip().lower()
-    if bind_host and bind_host not in {"0.0.0.0", "::"} and hostname == bind_host:
-        return True
+    if bind_host and bind_host not in {"0.0.0.0", "::"}:
+        bind_norm = (
+            f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host
+        )
+        if hostname == bind_norm:
+            return True
     if settings.miniapp_public_url:
         parsed = urlsplit(settings.miniapp_public_url)
         pub_host = (parsed.hostname or "").lower()
@@ -246,8 +276,8 @@ def host_matches_allowlist(host_header: str, settings: Settings) -> bool:
                 pub_host = f"[{pub_host}]"
             if hostname == pub_host:
                 if parsed.port is None:
-                    return raw in {pub_host, f"{pub_host}:443", f"{pub_host}:80"}
-                return raw == f"{pub_host}:{parsed.port}"
+                    return port in {None, 80, 443}
+                return port == parsed.port
     return False
 
 

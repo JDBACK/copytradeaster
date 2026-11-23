@@ -35,7 +35,13 @@ from copytradeaster.miniapp.live import (
     MiniAppLiveRuntime,
 )
 from copytradeaster.miniapp.server import APP_KEEPALIVE_TIMEOUT_S, create_miniapp_app
-from copytradeaster.miniapp.transport import RateLimitConfig, client_ip, resolve_identity
+from copytradeaster.miniapp.transport import (
+    RateLimitConfig,
+    client_ip,
+    host_matches_allowlist,
+    is_loopback_host,
+    resolve_identity,
+)
 from copytradeaster.miniapp.ws import build_ws_handlers
 
 BOT_TOKEN = "123456:TEST-TOKEN"
@@ -87,6 +93,7 @@ class _AppDouble:
     positions_calls: list[tuple[int, bool]] = field(default_factory=list)
     begin_calls: list[tuple[int, ConfirmationAction]] = field(default_factory=list)
     confirm_calls: list[tuple[int, Confirmation]] = field(default_factory=list)
+    resume_calls: list[tuple[int, Confirmation | None]] = field(default_factory=list)
 
     async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
         return UserContext(
@@ -112,6 +119,10 @@ class _AppDouble:
 
     async def confirm_action(self, user_id: int, confirmation: Confirmation) -> DashboardDTO:
         self.confirm_calls.append((user_id, confirmation))
+        return DashboardDTO(account_id="acct-1")
+
+    async def resume(self, user_id: int, confirmation: Confirmation | None = None) -> DashboardDTO:
+        self.resume_calls.append((user_id, confirmation))
         return DashboardDTO(account_id="acct-1")
 
 
@@ -298,23 +309,46 @@ async def test_sec05_and_sec15_headers_on_errors_redirects_hsts_dotfiles_and_hos
             assert dot_resp.status == 404, dot_path
             assert dot_resp.headers["X-Content-Type-Options"] == "nosniff"
 
-        # SEC-15: unknown Host rejected 400
-        bad_host = await client.post(
-            "/miniapp/api/dashboard",
-            json={},
-            headers={**_auth(), "Host": "evil.attacker.invalid"},
-        )
-        assert bad_host.status == 400
-        assert (await bad_host.json())["error"] == "invalid_host"
-        assert bad_host.headers["X-Content-Type-Options"] == "nosniff"
+        # SEC-15: unknown or malformed Host:port rejected 400
+        for bad_host_val in (
+            "evil.attacker.invalid",
+            "127.0.0.1:evil.com",
+            "[::1]evil.com",
+            "[::1]:abc",
+            "127.0.0.1:99999",
+            "127.0.0.1:0",
+            "127.0.0.1:",
+            "mini.example.com:8443",
+        ):
+            assert not is_loopback_host(bad_host_val), bad_host_val
+            assert not host_matches_allowlist(bad_host_val, cfg), bad_host_val
+            bad_host = await client.post(
+                "/miniapp/api/dashboard",
+                json={},
+                headers={**_auth(), "Host": bad_host_val},
+            )
+            assert bad_host.status == 400, bad_host_val
+            assert (await bad_host.json())["error"] == "invalid_host"
+            assert bad_host.headers["X-Content-Type-Options"] == "nosniff"
 
-        # Configured public host accepted
-        pub_host = await client.post(
-            "/miniapp/api/dashboard",
-            json={},
-            headers={**_auth(), "Host": "mini.example.com"},
-        )
-        assert pub_host.status == 200
+        for good_loopback in (
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "localhost:5173",
+            "[::1]",
+            "[::1]:8080",
+        ):
+            assert is_loopback_host(good_loopback), good_loopback
+            assert host_matches_allowlist(good_loopback, cfg), good_loopback
+
+        # Configured public host accepted (with or without standard TLS port)
+        for good_pub in ("mini.example.com", "mini.example.com:443"):
+            pub_host = await client.post(
+                "/miniapp/api/dashboard",
+                json={},
+                headers={**_auth(), "Host": good_pub},
+            )
+            assert pub_host.status == 200, good_pub
     finally:
         await client.close()
 
@@ -600,7 +634,11 @@ async def test_sec07_tiered_rate_limits_and_refresh_cooldown() -> None:
 
 async def test_sec11_strict_init_data_and_follower_only_confirmations() -> None:
     app_double = _AppDouble()
-    client = await _start_client(_settings(), app_double)
+    client = await _start_client(
+        _settings(),
+        app_double,
+        rate_limits=RateLimitConfig(mutation_burst=30),
+    )
     try:
         # Duplicate key in initData -> 401
         dup = _make_init_data(BOT_TOKEN, 777, extra_pairs=[("auth_date", "1")])
@@ -661,6 +699,30 @@ async def test_sec11_strict_init_data_and_follower_only_confirmations() -> None:
                 headers=_auth(777),
             )
             assert r_ok.status == 200
+
+        # /miniapp/api/resume rejects forbidden actions (403) and wrong follower action (400)
+        for forbidden_action in ("emergency", "global_pause", "global_resume", "global_emergency"):
+            r_forb = await client.post(
+                "/miniapp/api/resume",
+                json={"confirmation": {"token": "tok-1", "action": forbidden_action}},
+                headers=_auth(777),
+            )
+            assert r_forb.status == 403
+        r_wrong = await client.post(
+            "/miniapp/api/resume",
+            json={"confirmation": {"token": "tok-1", "action": "disconnect"}},
+            headers=_auth(777),
+        )
+        assert r_wrong.status == 400
+        assert app_double.resume_calls == []
+
+        r_resume_ok = await client.post(
+            "/miniapp/api/resume",
+            json={"confirmation": {"token": "tok-1", "action": "resume"}},
+            headers=_auth(777),
+        )
+        assert r_resume_ok.status == 200
+        assert len(app_double.resume_calls) == 1
     finally:
         await client.close()
 
@@ -788,6 +850,103 @@ async def test_s6_on_demand_private_stream_attaches_on_subscribe_and_detaches_af
     assert "f-real" not in live.hub._revisions
     assert "f-real" not in live.hub._health
     assert q_evict.get_nowait()["type"] in {"update", "_evict"}
+
+
+async def test_runtime_replacement_keeps_ws_open_and_unpublish_evicts_4003() -> None:
+    started_clients: list[object] = []
+    closed_clients: list[str] = []
+
+    class FakeStream:
+        def __init__(self, **kwargs: Any) -> None:
+            self.client = kwargs["client"]
+
+        async def run(self, stop: asyncio.Event) -> None:
+            started_clients.append(self.client)
+            await stop.wait()
+
+    class FakeClient:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        async def close_listen_key(self, _account_id: str) -> None:
+            closed_clients.append(self.label)
+
+    class FakeSocket:
+        def __init__(self) -> None:
+            self.closed = False
+            self.close_calls: list[tuple[int, bytes]] = []
+
+        async def close(self, *, code: int = 1000, message: bytes = b"") -> None:
+            self.closed = True
+            self.close_calls.append((code, message))
+
+    rt_v1 = SimpleNamespace(account_id="f-1", execution_mode="REAL", client=FakeClient("v1"))
+    rt_v2 = SimpleNamespace(account_id="f-1", execution_mode="REAL", client=FakeClient("v2"))
+
+    class Registry:
+        def __init__(self) -> None:
+            self.items: dict[str, Any] = {"f-1": rt_v1}
+
+        def snapshot(self):
+            return tuple(self.items.values())
+
+        def get(self, account_id: str):
+            return self.items.get(account_id)
+
+    registry = Registry()
+    app = SimpleNamespace(
+        db=object(),
+        cfg=SimpleNamespace(
+            ws_user_base="wss://example.invalid/ws",
+            listenkey_keepalive_min=50,
+            symbol_whitelist=["btcusdt"],
+        ),
+        follower_registry=registry,
+        follower_snapshots=SimpleNamespace(subscribe=lambda _cb: lambda: None),
+        coordinator=SimpleNamespace(snapshot_follower=lambda _rt: asyncio.sleep(0)),
+    )
+    live = MiniAppLiveRuntime(
+        app,  # type: ignore[arg-type]
+        user_stream_factory=FakeStream,  # type: ignore[arg-type]
+        follower_idle_ttl_s=60.0,
+    )
+    live._quotes_live = True
+
+    sock = FakeSocket()
+    registered = await live.hub.register_socket(1, "f-1", sock)
+    assert registered is not None
+    queue, _ = registered
+
+    await live._sync_followers_once()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert started_clients == [rt_v1.client]
+
+    # publish_replacement() swaps FollowerRuntime in place: WS MUST stay open (no 4003),
+    # old private stream stops & closes listenKey, new stream starts on replacement runtime.
+    registry.items["f-1"] = rt_v2
+    await live._sync_followers_once()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not sock.closed
+    assert sock.close_calls == []
+    assert live.hub.has_subscribers("f-1")
+    assert closed_clients == ["v1"]
+    assert started_clients == [rt_v1.client, rt_v2.client]
+    assert live._followers["f-1"].runtime is rt_v2
+    while not queue.empty():
+        evt = queue.get_nowait()
+        assert evt.get("type") != "_evict"
+
+    # Unpublishing the account (current is None) DOES evict the active WS with 4003.
+    registry.items.pop("f-1")
+    await live._sync_followers_once()
+    assert sock.closed
+    assert sock.close_calls == [(4003, b"account_disconnected")]
+    assert not live.hub.has_subscribers("f-1")
+    assert "f-1" not in live._followers
+    assert "f-1" not in live.hub._revisions
+    assert closed_clients == ["v1", "v2"]
 
 
 async def test_sec06_ws_max_msg_size_rejects_oversized_frame() -> None:
