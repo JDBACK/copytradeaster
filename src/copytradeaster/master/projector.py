@@ -146,6 +146,12 @@ class MasterProjector:
         self._generation = 0
         self._authoritative_cutoff_ms = 0
         self._dirty_symbols: set[str] = set()
+        # ACCOUNT_UPDATE-only position drift (e.g. AU arriving ~7ms before its
+        # matching ORDER_TRADE_UPDATE x=TRADE). Included in `dirty_symbols` so
+        # F3 brownout fail-closed admission & sweep healing stay intact if TRADE
+        # is truly dropped, while allowing the matching TRADE/STOP/TP frames to
+        # apply and auto-heal without panicking into dirty-master-event.
+        self._au_drift: dict[PositionKey, Decimal] = {}
         self._state_lock = asyncio.Lock()
         self._last_emitted_state: MasterState | None = None
 
@@ -155,7 +161,9 @@ class MasterProjector:
 
     @property
     def dirty_symbols(self) -> frozenset[str]:
-        return frozenset(self._dirty_symbols)
+        if "*" in self._dirty_symbols:
+            return frozenset({"*"})
+        return frozenset(self._dirty_symbols | {key.symbol for key in self._au_drift if key.symbol})
 
     def mark_dirty(self, *symbols: str) -> None:
         normalized = {symbol for symbol in symbols if symbol}
@@ -361,6 +369,7 @@ class MasterProjector:
             self._authoritative_cutoff_ms = completed_at_ms
             self._last_event_time = completed_at_ms
             self._dirty_symbols.clear()
+            self._au_drift.clear()
             return self.state
 
     async def refresh_mark_prices(
@@ -582,6 +591,9 @@ class MasterProjector:
                         abs(old_qty) * current.entry_price + last_qty * fill_price
                     ) / total
             # reductions keep the entry price: exits do not re-average it
+        expected_au = self._au_drift.get(key)
+        if expected_au is not None and new_qty == expected_au:
+            self._au_drift.pop(key, None)
         realized = str(o.get("rp", ""))
         if realized:
             log.debug("fill rp=%s", realized)
@@ -652,18 +664,20 @@ class MasterProjector:
             if projected != qty:
                 log.warning(
                     "master position drift %s/%s: stream=%s exchange=%s "
-                    "(marked dirty; sweep boundary will heal)",
+                    "(marked au_drift; matching TRADE or sweep boundary will heal)",
                     symbol,
                     key.pos_side.value,
                     projected,
                     qty,
                 )
-                # F3 brownout hole: without this mark the drift healed only via
-                # reconnect or the every-Nth-sweep boundary. Dirty symbols
-                # already trigger the authoritative boundary in the sweep, so
-                # this only shortens healing latency — no new paths.
+                # F3 brownout hole: recorded in _au_drift (exposed via dirty_symbols)
+                # so entry admission stays fail-closed and periodic sweep heals if
+                # the TRADE frame was genuinely dropped, without discarding a
+                # normal TRADE frame that arrives milliseconds after ACCOUNT_UPDATE.
                 if symbol:
-                    self.mark_dirty(symbol)
+                    self._au_drift[key] = qty
+            else:
+                self._au_drift.pop(key, None)
         await self._events.mark_processed(event_id)
 
     async def _on_config_update(self, body: dict, event_id: int) -> frozenset[str]:

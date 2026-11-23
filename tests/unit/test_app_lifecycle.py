@@ -1,7 +1,7 @@
 """WP4 application lifecycle and REAL/SHADOW routing boundaries."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -598,3 +598,130 @@ async def test_observe_history_order_uses_network_profile_scope():
     app, order, params, observed = _observe_app(network_name="MAINNET")
     await app._observe_history_order(order=order, **params)
     assert observed["scope"].environment == "mainnet"
+
+
+@pytest.mark.asyncio
+async def test_on_master_critical_does_not_block_ingest_loop_and_recovers_asynchronously():
+    """on_master_critical returns immediately off ingest_loop so queued frames are never starved."""
+    from copytradeaster.trading.master_boundary import (
+        MasterIngestEnvelope,
+        ensure_master_recovery_task,
+        ingest_loop,
+        master_recovery_loop,
+        on_master_critical,
+    )
+
+    boundary_started = asyncio.Event()
+    release_boundary = asyncio.Event()
+    boundary_reasons: list[str] = []
+    consumed_events: list[str] = []
+
+    class _Projector:
+        def __init__(self) -> None:
+            self.dirty_symbols: frozenset[str] = frozenset()
+
+        def mark_dirty(self, *symbols: str) -> None:
+            self.dirty_symbols = frozenset(symbols or ("*",))
+
+    app = App.__new__(App)
+    app.stop_event = asyncio.Event()
+    app._ingest_queue = asyncio.Queue(maxsize=16)
+    app._pending_generations = {}
+    app._entry_admission_ready = True
+    app._ready = True
+    app._stream_ready = asyncio.Event()
+    app._stream_ready.set()
+    app._master_boundary_active = False
+    app._master_recovery_requested = asyncio.Event()
+    app._master_recovery_reason = ""
+    app._master_recovery_task = None
+    app.projector = _Projector()
+
+    async def _consume(envelope: MasterIngestEnvelope) -> None:
+        event_type = str(envelope.raw.get("e", ""))
+        consumed_events.append(event_type)
+        if event_type == "MARGIN_CALL":
+            await on_master_critical(app, "margin_call")
+
+    async def _establish_master_boundary(reason: str) -> bool:
+        boundary_reasons.append(reason)
+        boundary_started.set()
+        await release_boundary.wait()
+        app.projector.dirty_symbols = frozenset()
+        app._entry_admission_ready = True
+        app._ready = True
+        app._stream_ready.set()
+        return True
+
+    app._consume = _consume
+    app._establish_master_boundary = _establish_master_boundary
+    app._ensure_master_recovery_task = lambda: ensure_master_recovery_task(app)
+    app._master_recovery_loop = lambda: master_recovery_loop(app)
+
+    app._ingest_queue.put_nowait(
+        MasterIngestEnvelope(raw={"e": "MARGIN_CALL", "E": 1}, generation=1, received_at=1.0)
+    )
+    app._ingest_queue.put_nowait(
+        MasterIngestEnvelope(raw={"e": "ORDER_TRADE_UPDATE", "E": 2}, generation=1, received_at=1.0)
+    )
+
+    ingest_task = asyncio.create_task(ingest_loop(app))
+    try:
+        # Both envelopes drain immediately even while establish_master_boundary is still blocked!
+        await asyncio.wait_for(app._ingest_queue.join(), timeout=1.0)
+        assert consumed_events == ["MARGIN_CALL", "ORDER_TRADE_UPDATE"]
+        assert app._ingest_queue.empty() is True
+        # Fail-closed took effect immediately before boundary finished.
+        assert app._ready is False
+        assert app._entry_admission_ready is False
+        assert app._stream_ready.is_set() is False
+        assert app.projector.dirty_symbols == frozenset({"*"})
+
+        await asyncio.wait_for(boundary_started.wait(), timeout=1.0)
+        assert boundary_reasons == ["critical:margin_call"]
+        release_boundary.set()
+        assert app._master_recovery_task is not None
+        await asyncio.wait_for(app._master_recovery_task, timeout=1.0)
+        assert app._ready is True
+        assert app.projector.dirty_symbols == frozenset()
+    finally:
+        app.stop_event.set()
+        ingest_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await ingest_task
+
+
+@pytest.mark.asyncio
+async def test_master_recovery_loop_emits_critical_notification_on_critical_failure():
+    from copytradeaster.notifications.models import NotificationSeverity
+    from copytradeaster.trading.master_boundary import master_recovery_loop
+
+    not_ready_reasons: list[str] = []
+    notifications: list[dict] = []
+
+    app = App.__new__(App)
+    app.stop_event = asyncio.Event()
+    app._master_recovery_requested = asyncio.Event()
+    app._master_recovery_requested.set()
+    app._master_recovery_reason = "critical:margin_call"
+    app._notification_token = "tok-1"
+
+    async def _fail_boundary(_reason: str) -> bool:
+        raise TimeoutError("exchange timeout")
+
+    async def _set_not_ready(reason: str) -> None:
+        not_ready_reasons.append(reason)
+
+    async def _emit_notification(**kwargs) -> None:
+        notifications.append(kwargs)
+
+    app._establish_master_boundary = _fail_boundary
+    app._set_master_not_ready = _set_not_ready
+    app._emit_notification = _emit_notification
+
+    await master_recovery_loop(app)
+    assert len(not_ready_reasons) == 1
+    assert not_ready_reasons[0].startswith("critical-resnapshot:margin_call:")
+    assert len(notifications) == 1
+    assert notifications[0]["kind"] == "engine.critical_recovery"
+    assert notifications[0]["severity"] is NotificationSeverity.CRITICAL

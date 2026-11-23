@@ -914,3 +914,126 @@ class TestHedgeLegFills:
         )
         assert projector.state.positions[key].qty == 0
         assert await CopyTradeRepo(db).active_trade("BTCUSDT", "SHORT") is None
+
+
+class TestAccountUpdateBeforeTradeRace:
+    """Live Aster WS ordering: ACCOUNT_UPDATE often precedes ORDER_TRADE_UPDATE(TRADE) by ~7ms."""
+
+    async def test_au_before_trade_same_timestamp_heals_without_critical_dirty_event(self, deps):
+        from copytradeaster.domain.models import PositionKey, PosSide
+        from copytradeaster.master.projector import MasterProjector
+        from copytradeaster.storage.repositories import (
+            MasterEventRepo,
+            OrderLinkRepo,
+            SettingsRepo,
+        )
+
+        _, _, db = deps
+        deltas = []
+        critical_reasons: list[str] = []
+
+        async def _on_delta(delta):
+            deltas.append(delta)
+
+        async def _on_critical(reason: str):
+            critical_reasons.append(reason)
+
+        projector = MasterProjector(
+            MasterEventRepo(db),
+            CopyTradeRepo(db),
+            OrderLinkRepo(db),
+            SettingsRepo(db),
+            _on_delta,
+            on_critical=_on_critical,
+        )
+        ts = 1_795_417_971_665
+
+        # 1. ORDER_TRADE_UPDATE x=NEW
+        await projector.apply_raw(
+            order_trade(
+                E=ts,
+                s="SOLUSDT",
+                i=101,
+                c="soak-open-1",
+                x="NEW",
+                X="NEW",
+                S="BUY",
+                o="MARKET",
+                ot="MARKET",
+                l="0",
+                z="0",
+                ap="0",
+                L="0",
+                q="0.36",
+                ps="LONG",
+                t=0,
+            )
+        )
+        assert projector.dirty_symbols == frozenset()
+
+        # 2. ACCOUNT_UPDATE pa=0.36 arrives 7ms BEFORE matching TRADE (same E)
+        await projector.apply_raw(
+            account_update(
+                E=ts,
+                P=[position_payload(symbol="SOLUSDT", pa="0.36", ep="72.0", ps="LONG")],
+            )
+        )
+        # Fail-closed F3 brownout protection: dirty_symbols exposes SOLUSDT while TRADE is pending.
+        assert projector.dirty_symbols == frozenset({"SOLUSDT"})
+        assert critical_reasons == []
+
+        # 3. Matching ORDER_TRADE_UPDATE x=TRADE arrives 7ms later -> auto-heals _au_drift!
+        await projector.apply_raw(
+            order_trade(
+                E=ts,
+                s="SOLUSDT",
+                i=101,
+                c="soak-open-1",
+                x="TRADE",
+                X="FILLED",
+                S="BUY",
+                o="MARKET",
+                ot="MARKET",
+                l="0.36",
+                z="0.36",
+                ap="72.0",
+                L="72.0",
+                q="0.36",
+                ps="LONG",
+                t=9001,
+            )
+        )
+        assert critical_reasons == []
+        assert projector.dirty_symbols == frozenset()
+        key = PositionKey("SOLUSDT", PosSide.LONG)
+        assert projector.state.positions[key].qty == D("0.36")
+        assert len(deltas) == 1
+        assert deltas[0].changed_symbols == frozenset({"SOLUSDT"})
+
+    async def test_au_drift_stays_dirty_fail_closed_when_trade_is_dropped(self, deps):
+        projector, deltas, _ = deps
+        await projector.apply_raw(
+            account_update(
+                E=5_000,
+                P=[position_payload(symbol="SOLUSDT", pa="0.36", ep="72.0", ps="LONG")],
+            )
+        )
+        # No TRADE ever arrives (brownout): dirty_symbols stays fail-closed until rebuild_full().
+        assert projector.dirty_symbols == frozenset({"SOLUSDT"})
+        assert deltas == []
+
+        class _Client:
+            async def server_time(self):
+                return 6_000
+
+            async def balance(self, _aid):
+                return []
+
+            async def position_risk(self, _aid, symbol=None):
+                return []
+
+            async def open_orders(self, _aid, symbol=None):
+                return []
+
+        await projector.rebuild_full(_Client(), "main")  # type: ignore[arg-type]
+        assert projector.dirty_symbols == frozenset()

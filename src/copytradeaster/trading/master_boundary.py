@@ -185,7 +185,13 @@ def mark_master_dirty(app: Any, raw: dict, reason: str) -> None:
     app._entry_admission_ready = False
     app._ready = False
     app._stream_ready.clear()
-    app._master_recovery_reason = reason
+    existing_reason = str(getattr(app, "_master_recovery_reason", "") or "")
+    if not (
+        app._master_recovery_requested.is_set()
+        and existing_reason.startswith("critical:")
+        and not reason.startswith("critical:")
+    ):
+        app._master_recovery_reason = reason
     app._master_recovery_requested.set()
     if getattr(app, "_master_boundary_active", False):
         return
@@ -204,13 +210,31 @@ def ensure_master_recovery_task(app: Any) -> None:
 async def master_recovery_loop(app: Any) -> None:
     while app._master_recovery_requested.is_set() and not app.stop_event.is_set():
         app._master_recovery_requested.clear()
-        reason = app._master_recovery_reason
+        reason = str(getattr(app, "_master_recovery_reason", "master-dirty") or "master-dirty")
         try:
             await app._establish_master_boundary(reason)
         except Exception as exc:  # noqa: BLE001 - periodic/reconnect retries
             category = error_category(exc)
-            log.error("dirty master recovery failed (%s): %s", reason, category)
-            await app._set_master_not_ready(f"master-recovery:{reason}:{category}")
+            if reason.startswith("critical:"):
+                raw_reason = reason.removeprefix("critical:")
+                safe_reason = safe_fragment(raw_reason)
+                log.error("critical master resnapshot failed (%s): %s", raw_reason, category)
+                await app._set_master_not_ready(f"critical-resnapshot:{safe_reason}:{category}")
+                await app._emit_notification(
+                    event_key=(
+                        f"critical:master-resnapshot:{app._notification_token}:"
+                        f"{safe_reason}:{category}"
+                    ),
+                    kind="engine.critical_recovery",
+                    severity=NotificationSeverity.CRITICAL,
+                    text=(
+                        "Критическое восстановление master не выполнено "
+                        f"(событие: {safe_reason}, категория: {category})."
+                    ),
+                )
+            else:
+                log.error("dirty master recovery failed (%s): %s", reason, category)
+                await app._set_master_not_ready(f"master-recovery:{reason}:{category}")
             return
 
 
@@ -428,26 +452,23 @@ async def on_delta(app: Any, delta: Any) -> None:
 
 
 async def on_master_critical(app: Any, reason: str) -> None:
-    """Authoritative recovery for margin/liquidation/autoclose signals."""
-    try:
-        app.projector.mark_dirty("*")
-        await app._establish_master_boundary(f"critical:{reason}")
-    except Exception as exc:  # noqa: BLE001 - keep stream alive, retry on sweep
-        category = error_category(exc)
-        log.error("critical master resnapshot failed (%s): %s", reason, category)
-        safe_reason = safe_fragment(reason)
-        await app.settings.set_flag("degraded", f"critical-resnapshot:{safe_reason}:{category}")
-        await app._emit_notification(
-            event_key=(
-                f"critical:master-resnapshot:{app._notification_token}:{safe_reason}:{category}"
-            ),
-            kind="engine.critical_recovery",
-            severity=NotificationSeverity.CRITICAL,
-            text=(
-                "Критическое восстановление master не выполнено "
-                f"(событие: {safe_reason}, категория: {category})."
-            ),
-        )
+    """Fail closed immediately and schedule critical recovery off ingest_loop."""
+    app.projector.mark_dirty("*")
+    app._entry_admission_ready = False
+    app._ready = False
+    stream_ready = getattr(app, "_stream_ready", None)
+    if stream_ready is not None:
+        stream_ready.clear()
+    critical_reason = reason if reason.startswith("critical:") else f"critical:{reason}"
+    app._master_recovery_reason = critical_reason
+    recovery_requested = getattr(app, "_master_recovery_requested", None)
+    if recovery_requested is None:
+        recovery_requested = asyncio.Event()
+        app._master_recovery_requested = recovery_requested
+    recovery_requested.set()
+    if getattr(app, "_master_boundary_active", False):
+        return
+    app._ensure_master_recovery_task()
 
 
 async def sweep_snapshot_scope(app: Any) -> set[str] | None:
