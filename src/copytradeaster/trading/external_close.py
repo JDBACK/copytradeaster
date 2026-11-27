@@ -218,55 +218,24 @@ def _expected_closing_side(
     return None
 
 
-def _order_matches_leg_close(
-    order: Any,
-    key: PositionKey,
-    *,
-    closing_side: Side | None,
-    min_order_id: int,
-    min_epoch_ms: int | None,
-    ack_evidence: set[str],
-) -> bool:
-    if not _is_liquidation_or_adl_order(order):
-        return False
+def _order_id_int(order: Any) -> int:
+    raw = _field(order, "order_id", "orderId")
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        return 0
 
-    symbol = str(_field(order, "symbol") or "").strip().upper()
-    if symbol and symbol != key.symbol:
-        return False
 
-    raw_pos_side = _field(order, "position_side", "positionSide")
-    if raw_pos_side is not None:
-        order_ps = (
-            raw_pos_side.value
-            if isinstance(raw_pos_side, PosSide)
-            else str(raw_pos_side).strip().upper()
-        )
-        if order_ps != key.pos_side.value:
-            return False
+def _order_update_ms(order: Any) -> int:
+    raw = _field(order, "update_time", "updateTime", "time")
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        return 0
 
-    status = str(_field(order, "status") or "").strip().upper()
-    executed_qty = _safe_decimal(_field(order, "executed_qty", "executedQty"))
-    filled = status == "FILLED" or (
-        status in {"EXPIRED", "CANCELED", "PARTIALLY_FILLED"}
-        and executed_qty is not None
-        and executed_qty > 0
-    )
-    if not filled:
-        return False
 
-    if closing_side is not None:
-        raw_side = _field(order, "side")
-        if raw_side is not None:
-            order_side = (
-                raw_side.value if isinstance(raw_side, Side) else str(raw_side).strip().upper()
-            )
-            if order_side != closing_side.value:
-                return False
-
-    evidence = _order_evidence_id(order)
-    if evidence in ack_evidence:
-        return False
-    coid = str(
+def _order_coid(order: Any) -> str:
+    return str(
         _field(
             order,
             "client_order_id",
@@ -276,25 +245,103 @@ def _order_matches_leg_close(
         )
         or ""
     ).strip()
-    if coid and f"coid:{coid}" in ack_evidence:
-        return False
 
-    raw_oid = _field(order, "order_id", "orderId")
-    try:
-        order_id = int(raw_oid) if raw_oid is not None else 0
-    except (TypeError, ValueError):
-        order_id = 0
-    if order_id > 0 and min_order_id > 0 and order_id <= min_order_id:
-        return False
 
-    raw_update_time = _field(order, "update_time", "updateTime", "time")
-    try:
-        update_ms = int(raw_update_time) if raw_update_time is not None else 0
-    except (TypeError, ValueError):
-        update_ms = 0
-    return not (
-        min_epoch_ms is not None and update_ms >= EPOCH_MS_FLOOR and update_ms < min_epoch_ms
-    )
+def _is_order_acknowledged(order: Any, ack_evidence: set[str]) -> bool:
+    if _order_evidence_id(order) in ack_evidence:
+        return True
+    coid = _order_coid(order)
+    return bool(coid and (coid in ack_evidence or f"coid:{coid}" in ack_evidence))
+
+
+def _order_in_episode_window(
+    order: Any,
+    *,
+    min_order_id: int,
+    min_epoch_ms: int | None,
+) -> bool:
+    oid = _order_id_int(order)
+    update_ms = _order_update_ms(order)
+    if min_order_id > 0:
+        if oid > 0:
+            if oid <= min_order_id:
+                return False
+        elif not (
+            min_epoch_ms is not None and update_ms >= EPOCH_MS_FLOOR and update_ms >= min_epoch_ms
+        ):
+            return False
+        return not (
+            min_epoch_ms is not None and update_ms >= EPOCH_MS_FLOOR and update_ms < min_epoch_ms
+        )
+    # No bot MARKET_OPEN anchor in the returned history window: fail closed unless
+    # a real epoch-millisecond update_time proves this order belongs to this episode.
+    return min_epoch_ms is not None and update_ms >= EPOCH_MS_FLOOR and update_ms >= min_epoch_ms
+
+
+def _is_order_strictly_older(older: Any, newer: Any) -> bool:
+    o_oid, n_oid = _order_id_int(older), _order_id_int(newer)
+    o_ms, n_ms = _order_update_ms(older), _order_update_ms(newer)
+    if o_oid > 0 and n_oid > 0:
+        if o_oid != n_oid:
+            return o_oid < n_oid
+        if o_ms > 0 and n_ms > 0:
+            return o_ms < n_ms
+        return False
+    if o_ms >= EPOCH_MS_FLOOR and n_ms >= EPOCH_MS_FLOOR:
+        return o_ms < n_ms
+    return False
+
+
+def _order_executed_close_qty(
+    order: Any,
+    key: PositionKey,
+    *,
+    closing_side: Side | None,
+    open_coids: set[str],
+    min_order_id: int,
+    min_epoch_ms: int | None,
+) -> Decimal | None:
+    """Return positive executed qty if ``order`` is a filled/partial close on ``key`` in-episode."""
+    coid = _order_coid(order)
+    if coid and coid in open_coids:
+        return None
+
+    symbol = str(_field(order, "symbol") or "").strip().upper()
+    if symbol and symbol != key.symbol:
+        return None
+
+    raw_pos_side = _field(order, "position_side", "positionSide")
+    if raw_pos_side is not None:
+        order_ps = (
+            raw_pos_side.value
+            if isinstance(raw_pos_side, PosSide)
+            else str(raw_pos_side).strip().upper()
+        )
+        if order_ps != key.pos_side.value:
+            return None
+
+    status = str(_field(order, "status") or "").strip().upper()
+    executed_qty = _safe_decimal(_field(order, "executed_qty", "executedQty"))
+    if (
+        status not in {"FILLED", "EXPIRED", "CANCELED", "PARTIALLY_FILLED"}
+        or executed_qty is None
+        or executed_qty <= 0
+    ):
+        return None
+
+    if closing_side is not None:
+        raw_side = _field(order, "side")
+        if raw_side is not None:
+            order_side = (
+                raw_side.value if isinstance(raw_side, Side) else str(raw_side).strip().upper()
+            )
+            if order_side != closing_side.value:
+                return None
+
+    if not _order_in_episode_window(order, min_order_id=min_order_id, min_epoch_ms=min_epoch_ms):
+        return None
+
+    return executed_qty
 
 
 async def _find_liquidation_or_adl_order(
@@ -395,29 +442,73 @@ async def _find_liquidation_or_adl_order(
                 orders.append(order)
 
     min_order_id = 0
+    inferred_closing_side = closing_side
     if open_coids:
         for candidate in orders:
-            coid = str(_field(candidate, "client_order_id", "clientOrderId") or "")
+            coid = _order_coid(candidate)
             if coid in open_coids:
-                raw_oid = _field(candidate, "order_id", "orderId")
-                try:
-                    oid_int = int(raw_oid) if raw_oid is not None else 0
-                except (TypeError, ValueError):
-                    oid_int = 0
+                oid_int = _order_id_int(candidate)
                 if oid_int > min_order_id:
                     min_order_id = oid_int
+                if inferred_closing_side is None:
+                    raw_open_side = _field(candidate, "side")
+                    if raw_open_side is not None:
+                        open_side_str = (
+                            raw_open_side.value
+                            if isinstance(raw_open_side, Side)
+                            else str(raw_open_side).strip().upper()
+                        )
+                        if open_side_str == Side.BUY.value:
+                            inferred_closing_side = Side.SELL
+                        elif open_side_str == Side.SELL.value:
+                            inferred_closing_side = Side.BUY
 
+    unack_liq_closes: list[tuple[Any, Decimal]] = []
+    non_liq_closes: list[Any] = []
     for order in orders:
-        if _order_matches_leg_close(
+        exec_qty = _order_executed_close_qty(
             order,
             key,
-            closing_side=closing_side,
+            closing_side=inferred_closing_side,
+            open_coids=open_coids,
             min_order_id=min_order_id,
             min_epoch_ms=min_epoch_ms,
-            ack_evidence=ack_evidence,
-        ):
-            return order
-    return None
+        )
+        if exec_qty is None:
+            continue
+        if _is_liquidation_or_adl_order(order):
+            if not _is_order_acknowledged(order, ack_evidence):
+                unack_liq_closes.append((order, exec_qty))
+        else:
+            non_liq_closes.append(order)
+
+    if not unack_liq_closes:
+        return None
+
+    latest_liq, _ = max(
+        unack_liq_closes,
+        key=lambda item: (_order_id_int(item[0]), _order_update_ms(item[0])),
+    )
+    # Fail closed if any non-liquidation closing order is newer than (or not
+    # provably older than) the latest liquidation/ADL close.
+    for other in non_liq_closes:
+        if not _is_order_strictly_older(other, latest_liq):
+            return None
+
+    contributing_liqs = [
+        (order, qty)
+        for order, qty in unack_liq_closes
+        if all(_is_order_strictly_older(other, order) for other in non_liq_closes)
+    ]
+    if not contributing_liqs:
+        return None
+
+    if previous_qty is not None and abs(previous_qty) > 0:
+        covered_qty = sum((qty for _order, qty in contributing_liqs), Decimal(0))
+        if covered_qty < abs(previous_qty):
+            return None
+
+    return latest_liq
 
 
 async def classify_external_close_cause(

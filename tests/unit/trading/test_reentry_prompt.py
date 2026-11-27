@@ -695,3 +695,136 @@ async def test_prior_episode_liquidation_does_not_misclassify_later_manual_close
         assert classification.trade_id == t2
     finally:
         await stack.db.close()
+
+
+async def test_partial_liquidation_then_manual_close_stays_manual_with_zero_prompt(tmp_path):
+    """P0 regression: partial liquidation (0.01) followed by user manual close (0.09)
+    must classify as MANUAL_EXTERNAL_CLOSE and NEVER emit a Re-Entry Prompt."""
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc(stop=None, tp=None, deposit_share="0.20")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("8000"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.100")
+
+        # Partial liquidation closes 0.01, leaving 0.09 open.
+        stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] = D("0.090")
+        stack.fake._seq += 1
+        stack.fake.orders["copyc1|autoclose-partial"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type="LIQUIDATION",
+            orig_qty=D("0.010"),
+            executed_qty=D("0.010"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id="autoclose-partial",
+            order_id=stack.fake._seq,
+            update_seq=stack.fake._seq,
+        )
+        await stack.basis.observe_episode_qty(
+            "copyc1", "BTCUSDT", "BOTH", trade_id, D("0.090"), None
+        )
+
+        # Even before manual order appears, partial liq (0.01) cannot cover previous_qty (0.09).
+        under_covered = await classify_external_close_cause(
+            "copyc1",
+            pos.key,
+            basis=stack.basis,
+            trades=stack.trades,
+            links=stack.links,
+            client_lookup=lambda _aid: stack.fake,
+            previous_qty=D("0.090"),
+        )
+        assert under_covered.category is ExternalCloseCategory.MANUAL_EXTERNAL_CLOSE
+        assert under_covered.cause is ExternalCloseCause.MANUAL
+
+        # User manually market-closes the remaining 0.09 on AsterDex.
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake.entry_prices.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake._seq += 1
+        stack.fake.orders["copyc1|manual-close-rem"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type="MARKET",
+            orig_qty=D("0.090"),
+            executed_qty=D("0.090"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id="manual-close-rem",
+            order_id=stack.fake._seq,
+            update_seq=stack.fake._seq,
+        )
+
+        for sweep in range(3):
+            await stack.reconciler.reconcile(master, reason=f"partial-liq-manual-{sweep}")
+
+        row = await stack.basis.get("copyc1", "BTCUSDT", "BOTH")
+        assert row is not None
+        assert int(row["external_close_blocked"]) == 1
+        assert int(row["own_protective_filled"]) == 0
+        assert [e for e in stack.events if e.kind == "REENTRY_PROMPT"] == []
+    finally:
+        await stack.db.close()
+
+
+async def test_missing_open_anchor_with_zero_update_time_fails_closed_to_manual(tmp_path):
+    """P1 regression: when min_order_id == 0 (no MARKET_OPEN in all_orders window),
+    a liquidation order with update_time == 0 must fail closed to MANUAL_EXTERNAL_CLOSE."""
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc(stop=None, tp=None, deposit_share="0.20")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        await stack.basis.observe_episode_qty(
+            "copyc1", "BTCUSDT", "BOTH", trade_id, D("0.100"), None
+        )
+
+        # No bot MARKET_OPEN order exists in all_orders (min_order_id == 0),
+        # and the liquidation order carries update_time == 0.
+        stack.fake._seq += 1
+        stack.fake.orders["copyc1|autoclose-zero-ts"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type="LIQUIDATION",
+            orig_qty=D("0.100"),
+            executed_qty=D("0.100"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id="autoclose-zero-ts",
+            order_id=stack.fake._seq,
+            update_time=0,
+            update_seq=stack.fake._seq,
+        )
+
+        stale_ts_result = await classify_external_close_cause(
+            "copyc1",
+            pos.key,
+            basis=stack.basis,
+            trades=stack.trades,
+            links=stack.links,
+            client_lookup=lambda _aid: stack.fake,
+            previous_qty=D("0.100"),
+        )
+        assert stale_ts_result.category is ExternalCloseCategory.MANUAL_EXTERNAL_CLOSE
+        assert stale_ts_result.cause is ExternalCloseCause.MANUAL
+
+        # With a valid real epoch-ms update_time >= episode opened_at, provenance succeeds!
+        now_ms = int(datetime.now(UTC).timestamp() * 1000) + 1_000
+        stack.fake.orders["copyc1|autoclose-zero-ts"].update_time = now_ms
+        valid_ts_result = await classify_external_close_cause(
+            "copyc1",
+            pos.key,
+            basis=stack.basis,
+            trades=stack.trades,
+            links=stack.links,
+            client_lookup=lambda _aid: stack.fake,
+            previous_qty=D("0.100"),
+        )
+        assert valid_ts_result.category is ExternalCloseCategory.OWN_PROTECTIVE_OR_LIQ_CLOSE
+        assert valid_ts_result.cause is ExternalCloseCause.LIQUIDATION
+    finally:
+        await stack.db.close()
