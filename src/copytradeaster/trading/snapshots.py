@@ -50,6 +50,17 @@ class FollowerSnapshotStore:
     def get(self, account_id: str) -> SnapshotPublication | None:
         return self._entries.get(account_id)
 
+    def active_symbols(self) -> set[str]:
+        """Return uppercase symbols of all non-zero follower positions currently cached."""
+        symbols: set[str] = set()
+        for record in self._entries.values():
+            for key, position in record.state.positions.items():
+                if position.qty != 0 and key.symbol:
+                    sym = str(key.symbol).strip().upper()
+                    if sym and sym != "*":
+                        symbols.add(sym)
+        return symbols
+
     def publish(
         self,
         state: AccountState,

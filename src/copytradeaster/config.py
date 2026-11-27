@@ -87,6 +87,20 @@ class Settings(BaseSettings):
     operator_max_leverage: int | None = None
     max_total_risk_pct: Decimal = Decimal("0.10")
 
+    # Signal Bridge, 1:1 Deposit Share Boost Mode & Dynamic Symbols (opt-in)
+    master_source: str = "aster_ws"  # aster_ws | signal_bridge
+    sizing_mode: str = "stop_risk"  # stop_risk | deposit_share
+    allow_naked_positions: bool = False
+    allow_dynamic_symbols: bool = False
+    deposit_share_margin_cap: Decimal = Decimal("0.95")
+    margin_sync_min_delta_usdt: Decimal = Decimal("1.0")
+    bridge_enabled: bool = False
+    bridge_bind_host: str = "127.0.0.1"
+    bridge_port: int = 8091
+    bridge_token: SecretStr | None = None
+    bridge_stale_seconds: int = 45
+    reentry_prompt_enabled: bool = False
+
     # Stage 2 Telegram transport.  The token is optional for Stage 1 CLI/core
     # processes; Telegram runtime raises a clear error if it is not configured.
     # Prefer CT_TELEGRAM_BOT_TOKEN.  For local compatibility only, a file with
@@ -123,7 +137,7 @@ class Settings(BaseSettings):
             raise ValueError("CT_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR or CRITICAL")
         return normalized
 
-    @field_validator("telegram_bot_token", mode="before")
+    @field_validator("telegram_bot_token", "bridge_token", mode="before")
     @classmethod
     def _normalize_bot_token(cls, value: SecretStr | str | None) -> SecretStr | None:
         if value is None:
@@ -131,6 +145,22 @@ class Settings(BaseSettings):
         raw = value.get_secret_value() if isinstance(value, SecretStr) else str(value)
         raw = raw.strip()
         return SecretStr(raw) if raw else None
+
+    @field_validator("master_source")
+    @classmethod
+    def _validate_master_source(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in {"aster_ws", "signal_bridge"}:
+            raise ValueError("CT_MASTER_SOURCE must be aster_ws or signal_bridge")
+        return normalized
+
+    @field_validator("sizing_mode")
+    @classmethod
+    def _validate_sizing_mode(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in {"stop_risk", "deposit_share"}:
+            raise ValueError("CT_SIZING_MODE must be stop_risk or deposit_share")
+        return normalized
 
     @field_validator("telegram_admin_ids", mode="before")
     @classmethod
@@ -322,13 +352,31 @@ class Settings(BaseSettings):
             "telegram_polling_timeout_s": self.telegram_polling_timeout_s,
             "telegram_tasks_concurrency_limit": self.telegram_tasks_concurrency_limit,
             "log_max_bytes": self.log_max_bytes,
+            "bridge_stale_seconds": self.bridge_stale_seconds,
         }
         invalid = [name for name, value in positive.items() if value <= 0]
         if invalid:
             raise ValueError(f"settings must be positive: {', '.join(invalid)}")
+        if not 1 <= self.bridge_port <= 65535:
+            raise ValueError("CT_BRIDGE_PORT must be between 1 and 65535")
+        if not self.bridge_bind_host.strip():
+            raise ValueError("CT_BRIDGE_BIND_HOST must not be empty")
+        if not self.deposit_share_margin_cap.is_finite() or not Decimal(
+            0
+        ) < self.deposit_share_margin_cap <= Decimal(1):
+            raise ValueError("CT_DEPOSIT_SHARE_MARGIN_CAP must be in (0, 1]")
+        if (
+            not self.margin_sync_min_delta_usdt.is_finite()
+            or self.margin_sync_min_delta_usdt <= Decimal(0)
+        ):
+            raise ValueError("CT_MARGIN_SYNC_MIN_DELTA_USDT must be positive")
+        if self.bridge_enabled and (
+            self.bridge_token is None or not self.bridge_token.get_secret_value().strip()
+        ):
+            raise ValueError("CT_BRIDGE_ENABLED requires a non-empty CT_BRIDGE_TOKEN")
         if not Decimal(0) <= self.fee_buffer_pct < Decimal(1):
             raise ValueError("CT_FEE_BUFFER_PCT must be in [0, 1)")
-        if not self.symbol_whitelist:
+        if not self.symbol_whitelist and not self.allow_dynamic_symbols:
             raise ValueError("CT_SYMBOL_WHITELIST must not be empty")
         if self.telegram_outbox_poll_interval_s <= 0:
             raise ValueError("CT_TELEGRAM_OUTBOX_POLL_INTERVAL_S must be positive")
@@ -398,6 +446,16 @@ class Settings(BaseSettings):
             self.registration_chain_id,
         )
 
+    @property
+    def dynamic_symbols_enabled(self) -> bool:
+        """Whether any active TRADING exchangeInfo symbol is accepted."""
+        return self.allow_dynamic_symbols or "*" in self.symbol_whitelist
+
+    def bridge_token_value(self) -> str:
+        if self.bridge_token is None:
+            raise ValueError("Signal Bridge token is not configured; set CT_BRIDGE_TOKEN")
+        return self.bridge_token.get_secret_value()
+
     def telegram_token_value(self) -> str:
         if self.telegram_bot_token is None:
             raise ValueError(
@@ -411,6 +469,7 @@ class Settings(BaseSettings):
         data = self.model_dump()
         data["encryption_key"] = "***"
         data["telegram_bot_token"] = "***" if self.telegram_bot_token else None
+        data["bridge_token"] = "***" if self.bridge_token else None
         return data
 
 

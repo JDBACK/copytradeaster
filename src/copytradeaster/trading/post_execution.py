@@ -32,21 +32,27 @@ from copytradeaster.storage.repositories import (
 )
 from copytradeaster.trading.executor import Executor, command_key_of
 from copytradeaster.trading.planner import build_plan
+from copytradeaster.trading.target_builder import symbol_allowed
 
 
 def canonical_target(t: TargetPosition) -> str:
+    payload: dict[str, Any] = {
+        "qty": str(t.qty),
+        "stop_price": None if t.stop_price is None else str(t.stop_price),
+        "tp_price": None if t.tp_price is None else str(t.tp_price),
+        "stop_type": t.stop_type,
+        "tp_type": t.tp_type,
+        "leverage": t.leverage,
+        "margin_type": t.margin_type,
+        "hold_flat_until_episode_end": t.hold_flat_until_episode_end,
+        "zero_reason": None if t.zero_reason is None else t.zero_reason.value,
+    }
+    if t.target_isolated_margin is not None:
+        payload["target_isolated_margin"] = str(t.target_isolated_margin)
+    if t.allow_naked:
+        payload["allow_naked"] = True
     return json.dumps(
-        {
-            "qty": str(t.qty),
-            "stop_price": None if t.stop_price is None else str(t.stop_price),
-            "tp_price": None if t.tp_price is None else str(t.tp_price),
-            "stop_type": t.stop_type,
-            "tp_type": t.tp_type,
-            "leverage": t.leverage,
-            "margin_type": t.margin_type,
-            "hold_flat_until_episode_end": t.hold_flat_until_episode_end,
-            "zero_reason": None if t.zero_reason is None else t.zero_reason.value,
-        },
+        payload,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -73,6 +79,20 @@ def action_actual_drifted(
         return actual.symbol_margin_types.get(action.symbol) != target.margin_type
     if kind == ActionKind.SET_LEVERAGE:
         return position is None or position.leverage != target.leverage
+    if kind == ActionKind.ADJUST_MARGIN:
+        if (
+            position is None
+            or position.isolated_margin is None
+            or target.target_isolated_margin is None
+        ):
+            return False
+        wanted_delta = Decimal(action.payload.get("amount", "0"))
+        if wanted_delta <= 0:
+            return False
+        is_add = str(action.payload.get("type", "1")) == "1"
+        if is_add:
+            return target.target_isolated_margin - position.isolated_margin >= wanted_delta
+        return position.isolated_margin - target.target_isolated_margin >= wanted_delta
     if kind == ActionKind.MARKET_OPEN:
         return position is None or abs(position.qty) < abs(target.qty)
     if kind == ActionKind.MARKET_CLOSE:
@@ -272,6 +292,9 @@ async def post_execution_converge(
     fee_buffer: Decimal,
     whitelist: set[str],
     working_type: str,
+    allow_naked_positions: bool = False,
+    allow_dynamic_symbols: bool = False,
+    sizing_mode: str = "stop_risk",
 ) -> list:
     """Synchronously protect the authoritative post-fill remainder or flatten unsafe entries."""
     actual = await snapshot_fn()
@@ -331,13 +354,22 @@ async def post_execution_converge(
         key: ZeroReason.SAFETY_UNPROTECTED_ENTRY for key in (opened_keys & unresolved_stop_keys)
     }
     target_by_key = {target.key: target for target in targets}
+    filters_by_symbol = filters_provider()
     for key, pos in verified.positions.items():
-        if pos.qty == 0 or key.symbol not in whitelist:
+        if pos.qty == 0 or not symbol_allowed(
+            key.symbol,
+            whitelist,
+            filters_by_symbol,
+            allow_dynamic_symbols=allow_dynamic_symbols,
+        ):
             continue
         mpos = master.positions.get(key)
         if mpos is None or mpos.qty == 0:
             continue
         desired_mode = target_by_key.get(key)
+        leg_allow_naked = allow_naked_positions or (
+            desired_mode is not None and desired_mode.allow_naked
+        )
         if (
             key in opened_keys
             and desired_mode is not None
@@ -347,23 +379,33 @@ async def post_execution_converge(
             continue
         master_stop = mpos.stop.stop_price if mpos.stop else None
         if not stop_usable_fn(mpos, master_stop) and pos.stop is None:
-            safety_reasons.setdefault(key, ZeroReason.SAFETY_NAKED)
+            if not leg_allow_naked:
+                safety_reasons.setdefault(key, ZeroReason.SAFETY_NAKED)
             continue
         effective = (
             master_stop
             if stop_usable_fn(mpos, master_stop)
             else (pos.stop.stop_price if pos.stop is not None else None)
         )
-        if effective is not None and liquidation_violated_fn(pos, effective):
-            safety_reasons.setdefault(key, ZeroReason.LIQUIDATION_VIOLATION)
-        if key in opened_keys and pos.margin_type == "ISOLATED":
-            required = (
-                Decimal(2) * abs(pos.qty) * abs(pos.entry_price - effective) * (1 + fee_buffer)
-                if effective is not None
-                else None
-            )
-            if required is None or pos.isolated_margin is None or pos.isolated_margin < required:
-                safety_reasons.setdefault(key, ZeroReason.ISOLATED_MARGIN_SHORTFALL)
+        if sizing_mode != "deposit_share":
+            if effective is not None and liquidation_violated_fn(pos, effective):
+                safety_reasons.setdefault(key, ZeroReason.LIQUIDATION_VIOLATION)
+            if (
+                key in opened_keys
+                and pos.margin_type == "ISOLATED"
+                and (effective is not None or not leg_allow_naked)
+            ):
+                required = (
+                    Decimal(2) * abs(pos.qty) * abs(pos.entry_price - effective) * (1 + fee_buffer)
+                    if effective is not None
+                    else None
+                )
+                if (
+                    required is None
+                    or pos.isolated_margin is None
+                    or pos.isolated_margin < required
+                ):
+                    safety_reasons.setdefault(key, ZeroReason.ISOLATED_MARGIN_SHORTFALL)
     if not safety_reasons:
         return results
 

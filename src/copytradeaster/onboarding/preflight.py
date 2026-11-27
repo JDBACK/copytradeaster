@@ -117,7 +117,7 @@ async def _read_preflight_open_orders(
     whitelist: list[str],
     positions: list,
 ) -> list:
-    scope = {str(s).strip().upper() for s in whitelist if str(s).strip()} | {
+    scope = {sym for s in whitelist if (sym := str(s).strip().upper()) and sym != "*"} | {
         str(p.symbol).strip().upper() for p in positions if p.position_amt != 0
     }
     if scope and len(scope) < 40 and _supports_symbol_arg(reads.open_orders):
@@ -291,10 +291,16 @@ async def run_mainnet_preflight(
         )
 
     # 9. exchangeInfo readable with tradable symbols.
+    tradable_names: list[str] = []
     try:
         info = await reads.exchange_info()
         symbols = list(getattr(info, "symbols", []) or [])
         tradable = [s for s in symbols if getattr(s, "status", "") == "TRADING"]
+        tradable_names = [
+            str(getattr(s, "symbol", "")).strip().upper()
+            for s in tradable
+            if str(getattr(s, "symbol", "")).strip()
+        ]
     except Exception:
         log.warning("preflight exchangeInfo read failed")
         checks.append(_block("exchange_info", "exchangeInfo unreadable"))
@@ -307,18 +313,32 @@ async def run_mainnet_preflight(
     # 10. leverage prep: bracket readable for the first whitelisted symbol.
     # Warn-only: the control-plane worker retries and the executor P0 gate
     # fails closed per order, so an unreadable bracket must not block boot.
-    whitelist = list(settings.symbol_whitelist or [])
-    if not whitelist:
+    whitelist = [
+        sym
+        for s in (settings.symbol_whitelist or [])
+        if (sym := str(s).strip().upper()) and sym != "*"
+    ]
+    probe_symbol: str | None = whitelist[0] if whitelist else None
+    if probe_symbol is None and (
+        getattr(settings, "allow_dynamic_symbols", False)
+        or "*" in (settings.symbol_whitelist or ())
+    ):
+        probe_symbol = (
+            "BTCUSDT"
+            if "BTCUSDT" in tradable_names
+            else (sorted(tradable_names)[0] if tradable_names else None)
+        )
+    if probe_symbol is None:
         checks.append(_block("leverage_prep", "symbol whitelist is empty"))
     else:
         try:
-            bracket = await reads.leverage_bracket(account_id, whitelist[0])
+            bracket = await reads.leverage_bracket(account_id, probe_symbol)
             count = len(getattr(bracket, "brackets", []) or [])
         except Exception:
             log.warning("preflight leverage bracket read failed")
-            checks.append(_warn("leverage_prep", f"bracket unreadable for {whitelist[0]}"))
+            checks.append(_warn("leverage_prep", f"bracket unreadable for {probe_symbol}"))
         else:
-            checks.append(_pass("leverage_prep", f"{whitelist[0]} brackets={count}"))
+            checks.append(_pass("leverage_prep", f"{probe_symbol} brackets={count}"))
 
     # 11. no unresolved SENDING/UNKNOWN: any in-flight row blocks readiness.
     try:

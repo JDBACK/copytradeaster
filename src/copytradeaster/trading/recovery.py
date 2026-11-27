@@ -568,11 +568,108 @@ async def resolve_cancel_boot(
     return "unresolved"
 
 
+async def resolve_adjust_margin_boot(
+    clients: Callable[[str], AsterClient],
+    commands: CommandRepo,
+    row: Any,
+) -> str:
+    """Resolve an ambiguous ADJUST_MARGIN via isolatedMargin delta vs pre-send context."""
+    key = str(row["command_key"])
+    account_id = str(row["account_id"])
+    try:
+        payload = json.loads(str(row["payload"]))
+        symbol = str(payload["symbol"])
+        amount = Decimal(str(payload["amount"]))
+        if not symbol or not amount.is_finite() or amount <= 0:
+            raise ValueError("invalid adjust-margin payload")
+        pos_side = PosSide(str(payload.get("positionSide", PosSide.BOTH.value)))
+    except (KeyError, TypeError, ValueError, InvalidOperation, json.JSONDecodeError):
+        await commands.set_status(
+            key, "UNKNOWN", last_error="boot: malformed adjust-margin payload"
+        )
+        return "unresolved"
+
+    raw_ctx = row["recovery_context"]
+    pre_margin: Decimal | None = None
+    expected_delta: Decimal | None = None
+    if isinstance(raw_ctx, str) and raw_ctx:
+        try:
+            ctx_data = json.loads(raw_ctx)
+            pre_margin = Decimal(str(ctx_data["pre_isolated_margin"]))
+            expected_delta = Decimal(str(ctx_data["expected_delta"]))
+        except (KeyError, TypeError, ValueError, InvalidOperation, json.JSONDecodeError):
+            pre_margin = None
+            expected_delta = None
+
+    rows: list[Any] = []
+    for attempt in range(BOOT_QUERY_ATTEMPTS):
+        try:
+            rows = await clients(account_id).position_risk(account_id, symbol)
+            break
+        except (AsterError, TimeoutError, OSError) as exc:
+            log.warning(
+                "boot resolve adjust-margin read failed for %s (%d/%d): %s",
+                key,
+                attempt + 1,
+                BOOT_QUERY_ATTEMPTS,
+                safe_error_category(exc),
+            )
+            if attempt + 1 < BOOT_QUERY_ATTEMPTS:
+                await asyncio.sleep(BOOT_QUERY_BACKOFF_S * (attempt + 1))
+    else:
+        await commands.set_status(
+            key, str(row["status"]), last_error="boot-query-unresolved:adjust-margin"
+        )
+        return "unresolved"
+
+    matched = [
+        r
+        for r in rows
+        if str(getattr(r, "symbol", symbol)) == symbol
+        and getattr(r, "position_side", PosSide.BOTH) == pos_side
+    ]
+    if not matched or all(Decimal(str(r.position_amt)) == 0 for r in matched):
+        await commands.set_status(
+            key, "FAILED", last_error="boot-resolved:adjust-margin-position-flat"
+        )
+        return "not_applied"
+    current_raw = getattr(matched[0], "isolated_margin", None)
+    if current_raw is None or pre_margin is None or expected_delta is None:
+        await commands.set_status(
+            key, str(row["status"]), last_error="boot-query-unresolved:adjust-margin-context"
+        )
+        return "unresolved"
+    current_margin = Decimal(str(current_raw))
+    observed_delta = current_margin - pre_margin
+    tolerance = Decimal("0.02")
+    if (expected_delta > 0 and observed_delta >= expected_delta - tolerance) or (
+        expected_delta < 0 and observed_delta <= expected_delta + tolerance
+    ):
+        await commands.set_status(
+            key,
+            "CONFIRMED",
+            last_error=f"boot-resolved:adjust-margin-delta={format(observed_delta, 'f')}",
+        )
+        return "confirmed"
+    if abs(observed_delta) <= tolerance:
+        await commands.set_status(
+            key, "FAILED", last_error="boot-resolved:adjust-margin-not-applied"
+        )
+        return "not_applied"
+    await commands.set_status(
+        key,
+        str(row["status"]),
+        last_error=f"boot-query-unresolved:adjust-margin-delta={format(observed_delta, 'f')}",
+    )
+    return "unresolved"
+
+
 _NO_COID_BOOT_RESOLVERS: dict[
     ActionKind, Callable[[Callable[[str], AsterClient], CommandRepo, Any], Awaitable[str]]
 ] = {
     ActionKind.SET_LEVERAGE: resolve_set_leverage_boot,
     ActionKind.SET_MARGIN_TYPE: resolve_set_margin_type_boot,
+    ActionKind.ADJUST_MARGIN: resolve_adjust_margin_boot,
     ActionKind.CANCEL_ORDER: resolve_cancel_boot,
 }
 
@@ -708,6 +805,7 @@ __all__ = [
     "order_field",
     "read_position_amount",
     "resolution_from_order",
+    "resolve_adjust_margin_boot",
     "resolve_boot_unknowns",
     "resolve_cancel_boot",
     "resolve_exchange_outcome",

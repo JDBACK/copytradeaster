@@ -75,6 +75,7 @@ class _ShadowPosition:
     qty: Decimal = Decimal(0)
     entry_price: Decimal = Decimal(0)
     leverage: int = 20
+    extra_isolated_margin: Decimal = Decimal(0)
 
 
 class ShadowExchange:
@@ -163,14 +164,23 @@ class ShadowExchange:
         self._ensure_account(account_id)
         self.metrics["balance"] += 1
         balance = self.balances[account_id]
+        extra_margin = sum(
+            (
+                p.extra_isolated_margin
+                for p in self._positions_by_account.get(account_id, {}).values()
+                if p.qty != 0 and p.extra_isolated_margin > 0
+            ),
+            Decimal(0),
+        )
+        available = max(Decimal(0), balance - extra_margin)
         return [
             BalanceDTO(
                 asset="USDT",
                 balance=balance,
                 crossWalletBalance=balance,
                 crossUnPnl=Decimal(0),
-                availableBalance=balance,
-                maxWithdrawAmount=balance,
+                availableBalance=available,
+                maxWithdrawAmount=available,
             )
         ]
 
@@ -190,6 +200,7 @@ class ShadowExchange:
             wire_mode = "isolated" if mode == "ISOLATED" else "cross"
             isolated_margin = (
                 abs(position.qty) * position.entry_price / Decimal(max(1, position.leverage))
+                + position.extra_isolated_margin
                 if mode == "ISOLATED"
                 else Decimal(0)
             )
@@ -418,6 +429,59 @@ class ShadowExchange:
         self._margin_types[(account_id, symbol)] = normalized
         self._margin_types_by_account.setdefault(account_id, {})[symbol] = normalized
 
+    async def modify_position_margin(
+        self,
+        account_id: str,
+        symbol: str,
+        amount: Decimal,
+        *,
+        add: bool,
+        position_side: PosSide | str | None = None,
+    ) -> dict:
+        self._ensure_account(account_id)
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            raise AsterError(-1102, "symbol is required")
+        amt = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+        if not amt.is_finite() or amt <= 0:
+            raise AsterError(-1102, "amount must be positive")
+        if position_side is None:
+            ps = PosSide.BOTH
+        elif isinstance(position_side, PosSide):
+            ps = position_side
+        else:
+            ps = PosSide(str(position_side).strip().upper() or "BOTH")
+        mode = self._margin_types_by_account.get(account_id, {}).get(normalized_symbol, "CROSSED")
+        if mode != "ISOLATED":
+            raise AsterError(-4048, "Position margin type is not ISOLATED.")
+        position = self._positions.get((account_id, normalized_symbol, ps))
+        if position is None or position.qty == 0:
+            raise AsterError(-4050, "No open position for margin adjustment.")
+        extra_used = sum(
+            (
+                p.extra_isolated_margin
+                for p in self._positions_by_account.get(account_id, {}).values()
+                if p.qty != 0 and p.extra_isolated_margin > 0
+            ),
+            Decimal(0),
+        )
+        available = max(Decimal(0), self.balances[account_id] - extra_used)
+        if add:
+            if amt > available:
+                raise AsterError(-4050, "Cross balance insufficient.")
+            position.extra_isolated_margin += amt
+        else:
+            if amt > position.extra_isolated_margin:
+                raise AsterError(-4051, "Isolated balance insufficient.")
+            position.extra_isolated_margin -= amt
+        self.metrics["modify_position_margin"] += 1
+        return {
+            "amount": format(amt, "f"),
+            "code": 200,
+            "msg": "Successfully modify position margin.",
+            "type": 1 if add else 2,
+        }
+
     async def get_position_mode(self, account_id: str) -> bool:
         self._ensure_account(account_id)
         self.metrics["get_position_mode"] += 1
@@ -493,6 +557,7 @@ class ShadowExchange:
         new_qty = old_qty + signed_delta
         if (old_qty != 0 and new_qty * old_qty < 0) or (old_qty == 0 and new_qty != 0):
             position.entry_price = price
+            position.extra_isolated_margin = Decimal(0)
         elif abs(new_qty) > abs(old_qty):
             total = abs(old_qty) + abs(signed_delta)
             if total > 0:
@@ -500,6 +565,8 @@ class ShadowExchange:
                     abs(old_qty) * position.entry_price + abs(signed_delta) * price
                 ) / total
         position.qty = new_qty
+        if new_qty == 0:
+            position.extra_isolated_margin = Decimal(0)
         self._mark_order_terminal(order, "FILLED")
         order.executed_qty = fill_qty
         order.avg_price = price

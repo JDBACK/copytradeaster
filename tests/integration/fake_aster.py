@@ -73,7 +73,13 @@ class FakeAster:
         self.positions: dict[tuple[str, str], Decimal] = {}  # (account, pos_side)->signed qty
         self.entry_prices: dict[tuple[str, str], Decimal] = {}
         self.leverages: dict[str, int] = {}
+        self.symbol_leverages: dict[tuple[str, str], int] = {}
+        self.max_leverages: dict[str, int] = {}
+        self.symbol_prices: dict[str, Decimal] = {}
+        self.extra_symbols: dict[str, SymbolFilters] = {}
         self.margin_types: dict[tuple[str, str], str] = {}
+        self.extra_isolated_margins: dict[tuple[str, str], Decimal] = {}
+        self.deduct_used_margin: bool = False
         self.orders: dict[str, FakeOrder] = {}  # key: account|coid
         self.open_order_coids: dict[str, set[str]] = {}
         self._seq = 0
@@ -84,6 +90,7 @@ class FakeAster:
         self.fail_order_types: dict[tuple[str, str], int] = {}
         self.placed_log: list[tuple[str, str]] = []
         self.canceled_log: list[tuple[str, str]] = []
+        self.margin_adjust_log: list[tuple[str, str, Decimal, bool, str | None]] = []
         self.partial_market_fill_ratio: Decimal | None = None
 
     # --- helpers ---------------------------------------------------------------
@@ -161,10 +168,12 @@ class FakeAster:
         if new_qty == 0:
             self.positions.pop(pk, None)
             self.entry_prices.pop(pk, None)
+            self.extra_isolated_margins.pop(pk, None)
             self._expire_conditionals(account, order.symbol, order.position_side, except_=order)
             return
         if old != 0 and new_qty * old < 0:
             self.entry_prices[pk] = price  # flip: remainder opened by this fill
+            self.extra_isolated_margins.pop(pk, None)
         elif abs(new_qty) > abs(old):
             ep_old = self.entry_prices.get(pk, price)
             total = abs(old) + abs(signed_delta)
@@ -215,49 +224,93 @@ class FakeAster:
         del force
         from copytradeaster.aster.models import ExchangeInfo
 
-        return ExchangeInfo.model_validate(
+        symbols_payload = [
             {
-                "symbols": [
+                "symbol": "BTCUSDT",
+                "status": "TRADING",
+                "contractType": "PERPETUAL",
+                "triggerProtect": False,
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
                     {
-                        "symbol": "BTCUSDT",
-                        "status": "TRADING",
-                        "contractType": "PERPETUAL",
-                        "triggerProtect": False,
-                        "filters": [
-                            {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
-                            {
-                                "filterType": "LOT_SIZE",
-                                "minQty": "0.001",
-                                "maxQty": "1000",
-                                "stepSize": "0.001",
-                            },
-                            {
-                                "filterType": "MARKET_LOT_SIZE",
-                                "minQty": "0.001",
-                                "maxQty": "120",
-                                "stepSize": "0.001",
-                            },
-                            {"filterType": "MIN_NOTIONAL", "notional": "5"},
-                        ],
-                        "orderTypes": ["MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"],
-                    }
+                        "filterType": "LOT_SIZE",
+                        "minQty": "0.001",
+                        "maxQty": "1000",
+                        "stepSize": "0.001",
+                    },
+                    {
+                        "filterType": "MARKET_LOT_SIZE",
+                        "minQty": "0.001",
+                        "maxQty": "120",
+                        "stepSize": "0.001",
+                    },
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"},
                 ],
-                "rateLimits": [],
+                "orderTypes": ["MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"],
             }
-        )
+        ]
+        for sym, flt in self.extra_symbols.items():
+            if sym == "BTCUSDT":
+                continue
+            symbols_payload.append(
+                {
+                    "symbol": sym,
+                    "status": "TRADING",
+                    "contractType": "PERPETUAL",
+                    "triggerProtect": False,
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": format(flt.tick_size, "f")},
+                        {
+                            "filterType": "LOT_SIZE",
+                            "minQty": format(flt.min_qty, "f"),
+                            "maxQty": format(flt.max_qty, "f"),
+                            "stepSize": format(flt.step_size, "f"),
+                        },
+                        {
+                            "filterType": "MARKET_LOT_SIZE",
+                            "minQty": format(flt.min_qty, "f"),
+                            "maxQty": format(flt.market_max_qty, "f"),
+                            "stepSize": format(flt.step_size, "f"),
+                        },
+                        {"filterType": "MIN_NOTIONAL", "notional": format(flt.min_notional, "f")},
+                    ],
+                    "orderTypes": ["MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"],
+                }
+            )
+        return ExchangeInfo.model_validate({"symbols": symbols_payload, "rateLimits": []})
+
+    def _used_margin(self, account_id: str) -> Decimal:
+        used = D(0)
+        for (account, side_key), qty in self.positions.items():
+            if account != account_id or qty == 0:
+                continue
+            sym = side_key.rsplit(":", 1)[0]
+            margin_type = self.margin_types.get((account_id, sym), "cross")
+            extra = self.extra_isolated_margins.get((account, side_key), D(0))
+            if extra > 0:
+                used += extra
+            if self.deduct_used_margin:
+                entry = self.entry_prices.get(
+                    (account, side_key), self.symbol_prices.get(sym, self.fill_price)
+                )
+                lev = self.symbol_leverages.get((account, sym), self.leverages.get(account, 20))
+                if margin_type.upper() == "ISOLATED" or lev > 0:
+                    used += abs(qty) * entry / D(max(lev, 1))
+        return used
 
     async def balance(self, account_id: str):
         from copytradeaster.aster.models import BalanceDTO
 
         bal = self.balances.get(account_id, D(1000))
+        available = max(D(0), bal - self._used_margin(account_id))
         return [
             BalanceDTO(
                 asset="USDT",
                 balance=bal,
                 crossWalletBalance=bal,
                 crossUnPnl=D(0),
-                availableBalance=bal,
-                maxWithdrawAmount=bal,
+                availableBalance=available,
+                maxWithdrawAmount=available,
             )
         ]
 
@@ -265,6 +318,7 @@ class FakeAster:
         from copytradeaster.aster.models import PositionDTO
 
         out = []
+        present_symbols: set[str] = set()
         for (account, side_key), qty in self.positions.items():
             if account != account_id or qty == 0:
                 continue
@@ -272,8 +326,12 @@ class FakeAster:
             ps = PosSide(side_key.rsplit(":", 1)[1])
             if symbol is not None and sym != symbol:
                 continue
-            entry = self.entry_prices.get((account, side_key), self.fill_price)
-            leverage = self.leverages.get(account, 20) or 20
+            present_symbols.add(sym)
+            sym_price = self.symbol_prices.get(sym, self.price)
+            entry = self.entry_prices.get((account, side_key), sym_price)
+            leverage = (
+                self.symbol_leverages.get((account, sym), self.leverages.get(account, 20)) or 20
+            )
             margin_type = self.margin_types.get((account_id, sym), "cross")
             # Realistic cross liquidation: entry*(1 -/+ 1/leverage) by side.
             # A hardcoded placeholder (e.g. 100) trips the PM-B7
@@ -281,34 +339,46 @@ class FakeAster:
             # lie about geometry the engine is required to respect.
             side_sign = D(1) if qty > 0 else D(-1)
             liq = (entry * (D(1) - side_sign / D(leverage))).quantize(D("0.1"))
+            extra_iso = self.extra_isolated_margins.get((account, side_key), D(0))
             out.append(
                 PositionDTO(
                     symbol=sym,
                     positionAmt=qty,
                     entryPrice=entry,
-                    markPrice=self.price,
+                    markPrice=sym_price,
                     leverage=leverage,
                     liquidationPrice=liq if liq > 0 else D(0),
                     marginType=margin_type,
-                    isolatedMargin=(abs(qty) * entry / D(leverage))
+                    isolatedMargin=(abs(qty) * entry / D(leverage) + extra_iso)
                     if margin_type.upper() == "ISOLATED"
                     else D(0),
                     positionSide=ps,
                     unRealizedProfit=D(0),
                 )
             )
-        if (symbol is None or symbol == "BTCUSDT") and not any(
-            row.symbol == "BTCUSDT" and row.position_side == PosSide.BOTH for row in out
-        ):
+        flat_candidates = {"BTCUSDT"}
+        for acct, sym in self.margin_types:
+            if acct == account_id:
+                flat_candidates.add(sym)
+        for acct, sym in self.symbol_leverages:
+            if acct == account_id:
+                flat_candidates.add(sym)
+        for flat_sym in sorted(flat_candidates):
+            if symbol is not None and flat_sym != symbol:
+                continue
+            if flat_sym in present_symbols:
+                continue
             out.append(
                 PositionDTO(
-                    symbol="BTCUSDT",
+                    symbol=flat_sym,
                     positionAmt=D(0),
                     entryPrice=D(0),
-                    markPrice=self.price,
-                    leverage=self.leverages.get(account_id, 20),
+                    markPrice=self.symbol_prices.get(flat_sym, self.price),
+                    leverage=self.symbol_leverages.get(
+                        (account_id, flat_sym), self.leverages.get(account_id, 20)
+                    ),
                     liquidationPrice=D(0),
-                    marginType=self.margin_types.get((account_id, "BTCUSDT"), "cross"),
+                    marginType=self.margin_types.get((account_id, flat_sym), "cross"),
                     isolatedMargin=D(0),
                     positionSide=PosSide.BOTH,
                     unRealizedProfit=D(0),
@@ -426,7 +496,8 @@ class FakeAster:
             if self.partial_market_fill_ratio is not None:
                 ratio = min(max(self.partial_market_fill_ratio, D(0)), D(1))
                 order.orig_qty *= ratio
-            self._fill_order(self._k(account_id, req.new_client_order_id), order, self.fill_price)
+            fill_px = self.symbol_prices.get(req.symbol, self.fill_price)
+            self._fill_order(self._k(account_id, req.new_client_order_id), order, fill_px)
             order.status = "FILLED"
             self.orders[self._k(account_id, req.new_client_order_id)] = order
             self.placed_log.append((account_id, req.new_client_order_id))
@@ -459,8 +530,21 @@ class FakeAster:
         return order
 
     async def set_leverage(self, account_id: str, symbol: str, leverage: int) -> None:
-        del symbol
         self.leverages[account_id] = leverage
+        self.symbol_leverages[(account_id, symbol)] = leverage
+
+    async def leverage_bracket(self, account_id: str, symbol: str):
+        del account_id
+        from copytradeaster.aster.models import LeverageBracketResponse
+
+        return LeverageBracketResponse.model_validate(
+            {
+                "symbol": symbol,
+                "brackets": [
+                    {"bracket": 1, "initialLeverage": self.max_leverages.get(symbol, 100)}
+                ],
+            }
+        )
 
     async def set_margin_type(self, account_id: str, symbol: str, margin_type: str) -> None:
         if any(
@@ -469,6 +553,61 @@ class FakeAster:
         ):
             raise AsterError(-4048, "position exists")
         self.margin_types[(account_id, symbol)] = margin_type
+
+    async def modify_position_margin(
+        self,
+        account_id: str,
+        symbol: str,
+        amount: Decimal,
+        *,
+        add: bool,
+        position_side: PosSide | str | None = None,
+    ) -> dict:
+        failure = self._consume_failure(account_id)
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "503":
+            raise AsterError(-1000, "Unknown error, please check your request.", http_status=503)
+        if failure == "-2019":
+            raise AsterError(-2019, "Margin is insufficient.")
+        normalized_symbol = str(symbol or "").strip().upper()
+        amt = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+        if not amt.is_finite() or amt <= 0:
+            raise AsterError(-1102, "amount must be positive")
+        if position_side is None:
+            ps = PosSide.BOTH
+            ps_str: str | None = None
+        elif isinstance(position_side, PosSide):
+            ps = position_side
+            ps_str = ps.value if ps != PosSide.BOTH else None
+        else:
+            raw_ps = str(position_side).strip().upper()
+            ps = PosSide(raw_ps) if raw_ps else PosSide.BOTH
+            ps_str = ps.value if ps != PosSide.BOTH else None
+        mode = self.margin_types.get((account_id, normalized_symbol), "cross")
+        if mode.upper() != "ISOLATED":
+            raise AsterError(-4048, "Position margin type is not ISOLATED.")
+        pk = (account_id, f"{normalized_symbol}:{ps.value}")
+        if self.positions.get(pk, D(0)) == 0:
+            raise AsterError(-4050, "No open position for margin adjustment.")
+        bal = self.balances.get(account_id, D(1000))
+        available = max(D(0), bal - self._used_margin(account_id))
+        if add:
+            if amt > available:
+                raise AsterError(-4050, "Cross balance insufficient.")
+            self.extra_isolated_margins[pk] = self.extra_isolated_margins.get(pk, D(0)) + amt
+        else:
+            current_extra = self.extra_isolated_margins.get(pk, D(0))
+            if amt > current_extra:
+                raise AsterError(-4051, "Isolated balance insufficient.")
+            self.extra_isolated_margins[pk] = current_extra - amt
+        self.margin_adjust_log.append((account_id, normalized_symbol, amt, add, ps_str))
+        return {
+            "amount": format(amt, "f"),
+            "code": 200,
+            "msg": "Successfully modify position margin.",
+            "type": 1 if add else 2,
+        }
 
     async def get_position_mode(self, account_id: str) -> bool:
         del account_id

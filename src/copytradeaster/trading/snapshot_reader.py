@@ -73,10 +73,16 @@ async def read_follower_snapshot(
     balances = await client.balance(account_id)
     available = Decimal(0)
     equity = Decimal(0)
+    has_total_margin_balance = False
     for b in balances:
         if b.asset == "USDT":
             available = b.available_balance
-            equity = getattr(b, "balance", available) + getattr(b, "cross_un_pnl", Decimal(0))
+            total_margin_balance = getattr(b, "total_margin_balance", None)
+            if total_margin_balance is not None:
+                equity = Decimal(str(total_margin_balance))
+                has_total_margin_balance = True
+            else:
+                equity = getattr(b, "balance", available) + getattr(b, "cross_un_pnl", Decimal(0))
             break
 
     # Fetch positionRisk FIRST (weight=5, all symbols) so scoped openOrders
@@ -187,6 +193,17 @@ async def read_follower_snapshot(
     }
     if leverage is not None and symbol_leverages:
         leverage.observe(account_id, symbol_leverages)
+
+    if not has_total_margin_balance:
+        isolated_un_pnl = sum(
+            (
+                pos.unrealized_profit
+                for pos in positions.values()
+                if pos.qty != 0 and pos.margin_type == "ISOLATED"
+            ),
+            Decimal(0),
+        )
+        equity += isolated_un_pnl
 
     state = AccountState(
         account_id=account_id,

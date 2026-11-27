@@ -686,6 +686,70 @@ class AsterClient:
                 return
             raise
 
+    async def modify_position_margin(
+        self,
+        account_id: str,
+        symbol: str,
+        amount: Decimal,
+        *,
+        add: bool,
+        position_side: PosSide | str | None = None,
+    ) -> dict:
+        """Add or reduce isolated margin via ``POST /fapi/v3/positionMargin``."""
+        normalized_symbol = str(symbol or "").strip().upper()
+        if not normalized_symbol:
+            raise ValueError("symbol is required")
+        if isinstance(amount, (bool, float)):
+            raise TypeError("amount float/bool is forbidden, use Decimal/str/int")
+        try:
+            amt = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError("amount must be a valid decimal") from exc
+        if not amt.is_finite() or amt <= 0:
+            raise ValueError("amount must be finite and positive")
+        params: dict[str, str] = {
+            "symbol": normalized_symbol,
+            "amount": format(abs(amt), "f"),
+            "type": "1" if add else "2",
+        }
+        if position_side is not None:
+            ps_raw = (
+                position_side.value
+                if isinstance(position_side, PosSide)
+                else str(position_side).strip().upper()
+            )
+            if ps_raw in {"LONG", "SHORT"}:
+                params["positionSide"] = ps_raw
+            elif ps_raw not in {"", "BOTH"}:
+                raise ValueError(f"invalid position_side: {position_side!r}")
+        if self._dry_run:
+            log.info(
+                "DRY-RUN modify_position_margin account_id=%s symbol=%s type=%s amount=%s",
+                account_id,
+                normalized_symbol,
+                params["type"],
+                params["amount"],
+            )
+            return {
+                "amount": params["amount"],
+                "code": 200,
+                "msg": "DRY_RUN",
+                "type": int(params["type"]),
+            }
+        try:
+            body = await self._signed(
+                account_id,
+                "POST",
+                "/fapi/v3/positionMargin",
+                params,
+                weight=1,
+            )
+        except AsterError as exc:
+            if exc.code == -4046:
+                return {"code": -4046, "msg": exc.msg, "noop": True}
+            raise
+        return body if isinstance(body, dict) else {"result": body}
+
     async def get_multi_assets_mode(self, account_id: str) -> bool:
         body = await self._signed(account_id, "GET", "/fapi/v3/multiAssetsMargin", {}, weight=30)
         value = body["multiAssetsMargin"]

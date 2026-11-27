@@ -36,9 +36,12 @@ from copytradeaster.domain.models import (
     SymbolFilters,
     TargetPosition,
     TargetState,
+    format_money,
 )
+from copytradeaster.risk.engine import floor_to_step
 
 DEFAULT_WORKING_TYPE: Final = "MARK_PRICE"
+DEFAULT_MARGIN_SYNC_MIN_DELTA_USDT: Final = Decimal("1.0")
 
 
 def _hedge(pos_side: PosSide) -> bool:
@@ -219,6 +222,7 @@ def _plan_for_target(
     ids: _SeqIds,
     working_type: str,
     prerequisite_action_id: str | None = None,
+    margin_sync_min_delta_usdt: Decimal = DEFAULT_MARGIN_SYNC_MIN_DELTA_USDT,
 ) -> list[ExecutionAction]:
     actions: list[ExecutionAction] = []
     symbol = target.key.symbol
@@ -307,6 +311,39 @@ def _plan_for_target(
             )
         )
         opened_or_closed = True
+
+    # --- isolated margin sync (unchanged size) ----------------------------------
+    if (
+        not opened_or_closed
+        and actual_abs > 0
+        and target.target_isolated_margin is not None
+        and actual_pos.isolated_margin is not None
+        and (
+            actual_pos.margin_type == "ISOLATED"
+            or (actual_pos.margin_type is None and target.margin_type == "ISOLATED")
+        )
+    ):
+        margin_delta = target.target_isolated_margin - actual_pos.isolated_margin
+        abs_delta = floor_to_step(abs(margin_delta), Decimal("0.01"))
+        if abs_delta >= margin_sync_min_delta_usdt and abs_delta > Decimal(0):
+            adjust_payload: dict[str, str] = {
+                "symbol": symbol,
+                "amount": format_money(abs_delta),
+                "type": "1" if margin_delta > 0 else "2",
+            }
+            if _hedge(pos_side):
+                adjust_payload["positionSide"] = pos_side.value
+            actions.append(
+                ExecutionAction(
+                    kind=ActionKind.ADJUST_MARGIN,
+                    symbol=symbol,
+                    payload=adjust_payload,
+                    client_order_id=None,
+                    replaces_client_order_id=None,
+                    priority=1,
+                    position_side=pos_side,
+                )
+            )
 
     # --- protective orders (rules 2 tail and 5) ---------------------------------
     place_priority = 2 if opened_or_closed else 1
@@ -404,6 +441,8 @@ def build_plan(
     filters_by_symbol: dict[str, SymbolFilters],
     client_order_id_for: Callable[[ActionKind, str, int], str],
     working_type: str = DEFAULT_WORKING_TYPE,
+    *,
+    margin_sync_min_delta_usdt: Decimal = DEFAULT_MARGIN_SYNC_MIN_DELTA_USDT,
 ) -> ExecutionPlan:
     ids = _SeqIds(client_order_id_for)
     actions: list[ExecutionAction] = []
@@ -499,6 +538,7 @@ def build_plan(
                 ids,
                 working_type,
                 prerequisite_action_id=prerequisite_action_id,
+                margin_sync_min_delta_usdt=margin_sync_min_delta_usdt,
             )
         )
     actions.sort(key=lambda a: a.priority)

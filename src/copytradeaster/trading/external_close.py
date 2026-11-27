@@ -147,12 +147,20 @@ async def observe_external_follower_closes(
     links: OrderLinkRepo,
     client_lookup: Callable[[str], Any],
     active_trade_cache: dict[PositionKey, int | None] | None = None,
+    allow_dynamic_symbols: bool = False,
+    filters_by_symbol: dict[str, Any] | None = None,
 ) -> None:
     """Latch a proven external non-zero -> flat follower transition."""
     if basis is None:
         return
+    dynamic = allow_dynamic_symbols or "*" in whitelist
     for key, master_pos in master.positions.items():
-        if key.symbol not in whitelist or master_pos.qty == 0:
+        if master_pos.qty == 0:
+            continue
+        if dynamic:
+            if filters_by_symbol is not None and key.symbol not in filters_by_symbol:
+                continue
+        elif key.symbol not in whitelist:
             continue
         trade_id = await _active_trade_id(trades, key, active_trade_cache)
         if trade_id is None:
