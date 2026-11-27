@@ -28,7 +28,7 @@ from copytradeaster.application.service import (
 )
 from copytradeaster.aster.models import AgentDTO, BuilderDTO
 from copytradeaster.aster.trading_api import UNKNOWN_CODES, AsterError
-from copytradeaster.domain.models import AccountState, PosSide
+from copytradeaster.domain.models import AccountState, PositionKey, PosSide
 from copytradeaster.logging_utils import get_logger
 from copytradeaster.onboarding.direct import validate_agent_permissions
 from copytradeaster.onboarding.errors import OnboardingError, OnboardingErrorCode
@@ -48,6 +48,9 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
         self.db = app.db
         self.cfg = app.cfg
         self.credentials = app.credentials
+        self.basis = getattr(app, "basis", None)
+        self.trades = getattr(app, "trades", None)
+        self.reentry_prompts = getattr(app, "reentry_prompts", None)
         self._clock = clock or (lambda: datetime.now(UTC))
         self._snapshot_store = getattr(app, "follower_snapshots", None)
         if self._snapshot_store is None:
@@ -154,11 +157,28 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
         await prepare_follower_leverage(self.app, account_id)
         await self.app.coordinator.open_generation_admission()
 
+    def _current_master_state(self) -> Any | None:
+        is_bridge_fn = getattr(self.app, "_is_signal_bridge_mode", None)
+        if callable(is_bridge_fn) and is_bridge_fn():
+            source = getattr(self.app, "bridge_source", None)
+            if source is None or not source.has_initial_state:
+                return None
+            return source.state
+        master_state_fn = getattr(self.app, "_master_state", None)
+        if callable(master_state_fn):
+            return master_state_fn()
+        return self.app.projector.state
+
     async def reconcile_account(self, account_id: str) -> None:
         await self.app.reconcile_follower(account_id, reason="application")
 
     async def reconcile_all(self) -> None:
-        await self.app.reconciler.reconcile(self.app.projector.state, reason="application")
+        state = self._current_master_state()
+        if state is None:
+            return
+        snapshot_copy = getattr(state, "snapshot_copy", None)
+        target_state = snapshot_copy() if callable(snapshot_copy) else state
+        await self.app.reconciler.reconcile(target_state, reason="application")
 
     async def pause_entries(self, timeout_s: float = 5.0) -> None:
         await self.app.pause_entries(timeout_s=timeout_s)
@@ -310,7 +330,21 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
         return self.app.new_real_follower_runtime(account_id)
 
     async def master_has_open_positions(self) -> bool:
-        return any(position.qty != 0 for position in self.app.projector.state.positions.values())
+        state = self._current_master_state()
+        if state is None:
+            return False
+        return any(position.qty != 0 for position in state.positions.values())
+
+    async def is_master_position_open(self, symbol: str, pos_side: str) -> bool:
+        state = self._current_master_state()
+        if state is None:
+            return False
+        try:
+            key = PositionKey(symbol.strip().upper(), PosSide(pos_side.strip().upper()))
+        except ValueError:
+            return False
+        position = state.positions.get(key)
+        return position is not None and position.qty != 0
 
 
 class AppEmergencyStateAdapter:

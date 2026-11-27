@@ -54,7 +54,7 @@ Boot (`App.start`): migrate → shadow-boot validation → `credentials.load` �
    - Uncommitted credentials in memory isolated via `EphemeralIdentityProvider` / `EphemeralKeyProvider`.
 4. **Concurrency & Storage**:
    - Single Python process. `Stage2Process` (`application/engine.py`) orchestrates Database, App, Telegram, Outbox, MiniApp, HistoryWorker.
-   - SQLite WAL + `busy_timeout=30000` + process-local `Database.write_lock`; **65 migrations (indices 0..64)**.
+   - SQLite WAL + `busy_timeout=30000` + process-local `Database.write_lock`; **66 migrations (indices 0..65)**.
    - Per-account `asyncio.Lock` serializes order/nonce/leverage pipelines; `FollowerRegistry` is copy-on-write (lock-free reads, CAS publish under mutation lock).
 5. **Presentation Is Not Authority**: `FollowerSnapshotStore` revisions, private-stream hints and mark-price quotes only invalidate Mini App DTOs — they never mutate trading target, admission or `captured_at` freshness. Mark ticks change presentation quotes/PnL only; REST snapshots and reconciliation stay authoritative.
 
@@ -71,11 +71,12 @@ copytradeaster/
 │   ├── logging_utils.py       # Secret-safe logging setup (durable bounded file + console sink)
 │   ├── domain/                # Canonical models (models.py) with _DecimalStrict coercion
 │   ├── aster/                 # REST (trading/management), WS user_stream, EIP-712 signing, ShadowExchange
+│   ├── bridge/                # Authenticated Signal Bridge HTTP receiver (protocol/source/server)
 │   ├── master/                # MasterProjector: WS -> normalized state deltas & copy_trades
 │   ├── risk/                  # RiskEngine: pure sizing math, 80% margin cap (MARGIN_SAFETY=0.8)
 │   ├── trading/               # Coordinator (+snapshot_reader/target_builder/external_close/post_execution), Planner, Executor (+recovery), Reconciler, LeverageManager, FollowerRegistry, master_boundary (DeltaDispatcher), follower_lifecycle, BuilderAttribution, FollowerSnapshotStore
 │   ├── history/               # Durable fill import, trade episodes/events, reconciliation and replay
-│   ├── storage/               # SQLite Database (MIGRATIONS 0..64), repositories facade (+accounts/trading_repos/telegram_repos/onboarding_repos/sql_helpers)
+│   ├── storage/               # SQLite Database (MIGRATIONS 0..65), repositories facade (+accounts/trading_repos/telegram_repos/onboarding_repos/sql_helpers)
 │   ├── credentials/           # SqliteCredentials with AESGCM-v2 AAD encryption (crypto.py) & cached signer
 │   ├── notifications/         # NotificationRouter, SQLite outbox, TelegramOutboxWorker, trade_cards
 │   ├── onboarding/            # Direct & Builder (4-state lifecycle) + common.py, builder_reauth.py

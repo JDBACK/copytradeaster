@@ -668,3 +668,245 @@ async def test_stage2_process_exposes_and_stops_signal_bridge_server(tmp_path: P
         await process.shutdown()
         assert process.bridge_server is None
         assert server_ref is not None and server_ref.is_running is False
+
+
+async def test_signal_bridge_stage2_reentry_prompt_and_reconcile_guard_e2e_fake(tmp_path: Path):
+    """Combined post-merge seam E2E over FakeAster:
+    Stage2Process + App(signal_bridge + deposit_share + allow_naked + dynamic + reentry_prompt)
+    + SignalBridgeServer + NotificationRouter(user_events_only=True) + UserApplicationService:
+    1) Pre-initial-state reconcile_all() does not crash or falsely flatten an open leg.
+    2) Own-SL fill keeps auto re-entry OFF and queues exactly one durable REENTRY_PROMPT
+       with 2-button inline keyboard in outbox + reentry_prompts.
+    3) UserApplicationService.confirm_reentry() clears the latch and immediately re-enters.
+    4) Second own-SL fill (gen 1) -> skip_reentry() keeps follower flat across reconciles."""
+    from unittest.mock import AsyncMock
+
+    from copytradeaster.application.adapters import build_stage2_composition
+    from copytradeaster.application.engine import Stage2Process
+    from copytradeaster.notifications.worker import reentry_keyboard
+    from copytradeaster.storage.repositories import TelegramUserRepo
+
+    clock = _Clock()
+    cfg = Settings(
+        _env_file=None,
+        encryption_key="bc" * 32,
+        db_path=tmp_path / "stage2_reentry_bridge.sqlite3",
+        log_path=tmp_path / "logs" / "stage2_reentry_bridge.log",
+        position_mode="HEDGE",
+        master_source="signal_bridge",
+        sizing_mode="deposit_share",
+        allow_naked_positions=True,
+        allow_dynamic_symbols=True,
+        symbol_whitelist=["BTCUSDT"],
+        deposit_share_margin_cap=D("0.95"),
+        margin_sync_min_delta_usdt=D("1.0"),
+        bridge_enabled=True,
+        bridge_token=BRIDGE_TOKEN,
+        bridge_stale_seconds=15,
+        reentry_prompt_enabled=True,
+        telegram_notifications_enabled=True,
+        miniapp_enabled=False,
+        reconcile_interval_s=3600,
+    )
+    fake = FakeAster(fill_price=D("100000"))
+    fake.deduct_used_margin = True
+    fake.add_account("copyc1", D("1000"))
+    fake.symbol_prices["BTCUSDT"] = D("100000")
+    fake.max_leverages["BTCUSDT"] = 100
+    # Pre-seed an open position BEFORE initial bridge state arrives to verify pre-initial guard.
+    fake.margin_types[("copyc1", "BTCUSDT")] = "ISOLATED"
+    fake.symbol_leverages[("copyc1", "BTCUSDT")] = 50
+    fake.positions[("copyc1", "BTCUSDT:LONG")] = D("0.050")
+    fake.entry_prices[("copyc1", "BTCUSDT:LONG")] = D("100000")
+
+    def _app_factory(settings: Settings, db, notifier) -> App:
+        app = App(settings, db=db, notifier=notifier, bridge_port=0, bridge_clock=clock)
+        app.master_client = fake  # type: ignore[assignment]
+        app._make_client = lambda: fake  # type: ignore[method-assign]
+        return app
+
+    holder: dict[str, Any] = {}
+
+    def _application_factory(app: App):
+        comp = build_stage2_composition(app, admin_ids=[])
+        holder["composition"] = comp
+        return comp.application
+
+    class _DummyTelegram:
+        bot = object()
+
+        async def run(self, stop_event, *, close_session: bool = False) -> None:
+            del close_session
+            stop_event.set()
+
+        async def shutdown(self, *, close_session: bool = False) -> None:
+            del close_session
+
+        async def close_session(self) -> None:
+            pass
+
+    class _DummyWorker:
+        async def start(self) -> None:
+            pass
+
+        async def stop(self, *, drain: bool = False, timeout: float | None = None) -> None:
+            del drain, timeout
+
+    process = Stage2Process(
+        cfg,
+        app_factory=_app_factory,
+        application_factory=_application_factory,
+        telegram_factory=lambda _cfg, _app: _DummyTelegram(),
+        worker_factory=lambda _bot, _db, _cfg: _DummyWorker(),
+        history_factory=lambda _app: AsyncMock(),
+        enable_user_event_delivery=True,
+    )
+    # Seed follower + linked Telegram user before starting Stage2Process.
+    await process.db.connect()
+    await process.db.migrate()
+    signer = Account.from_key("0x" + "44" * 32)
+    user = Account.from_key("0x" + "33" * 32)
+    from copytradeaster.credentials.service import SqliteCredentials
+    from copytradeaster.storage.repositories import SettingsRepo
+
+    creds = SqliteCredentials(process.db, cfg.encryption_key_bytes(), trading_chain_id=714)
+    await creds.import_identity(
+        account_id="copyc1",
+        user=user.address,
+        signer_private_key_hex=signer.key.hex(),
+        role="follower",
+        label="copyc1",
+    )
+    await SettingsRepo(process.db).upsert_policy(
+        RiskPolicy(
+            risk_percent=D("0.01"),
+            max_leverage=50,
+            max_entry_deviation_pct=D("0.05"),
+            enabled=True,
+            allow_new_entries=True,
+        ),
+        "copyc1",
+    )
+    owner_tg_id = 777001
+    await TelegramUserRepo(process.db).upsert(
+        owner_tg_id,
+        owner_tg_id,
+        role="USER",
+        account_id="copyc1",
+        notifications_enabled=True,
+        access_enabled=True,
+    )
+
+    await process.start()
+    try:
+        app = process.app
+        assert app is not None
+        assert app.bridge_server is not None and app.bridge_source is not None
+        comp = holder["composition"]
+        runtime = comp.runtime
+        service = comp.application
+
+        # 1. Pre-initial-state guard: reconcile_all() MUST NOT flatten pre-existing leg.
+        assert app.bridge_source.has_initial_state is False
+        assert await runtime.master_has_open_positions() is False
+        assert await runtime.is_master_position_open("BTCUSDT", "LONG") is False
+        await runtime.reconcile_all()
+        assert fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.050")
+        rep_pre = await app.reconcile_all(reason="pre-initial-check")
+        assert rep_pre.authoritative is False
+        assert fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.050")
+
+        # Clear synthetic pre-seed so we test a clean episode open from flat.
+        fake.positions.clear()
+        fake.entry_prices.clear()
+
+        auth = {"Authorization": f"Bearer {BRIDGE_TOKEN}"}
+        async with httpx.AsyncClient(base_url=app.bridge_server.base_url, timeout=5.0) as client:
+            btc_with_sl = _pos(
+                "BTCUSDT",
+                "LONG",
+                "1.0",
+                entry="100000",
+                leverage=50,
+                margin_usdt="2000",
+                deposit_share="0.20000000",
+                sl_price="98500",
+                tp_price="105000",
+            )
+            r1 = await client.post(
+                MASTER_STATE_PATH, headers=auth, json=_state_payload(1, [btc_with_sl])
+            )
+            assert r1.status_code == 200
+            await app.wait_master_deltas()
+
+        assert fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.100")
+        assert await runtime.master_has_open_positions() is True
+        assert await runtime.is_master_position_open("BTCUSDT", "LONG") is True
+        stops = _active_orders(fake, "copyc1", "BTCUSDT", PosSide.LONG, "STOP_MARKET")
+        assert len(stops) == 1 and stops[0].stop_price == D("98500")
+
+        # 2. Trigger own protective SL fill while leader remains open.
+        fake.trigger_stop_fill("copyc1")
+        assert ("copyc1", "BTCUSDT:LONG") not in fake.positions
+
+        await runtime.reconcile_all()
+        # Automatic re-entry stays OFF.
+        assert ("copyc1", "BTCUSDT:LONG") not in fake.positions
+
+        pending = await app.reentry_prompts.pending_for_account("copyc1")
+        assert len(pending) == 1
+        prompt = pending[0]
+        assert prompt.symbol == "BTCUSDT"
+        assert prompt.pos_side == "LONG"
+        assert prompt.cause == "SL"
+        assert prompt.generation == 0
+        assert prompt.telegram_user_id == owner_tg_id
+
+        outbox_rows = await app.db.fetchall(
+            "SELECT * FROM notification_outbox WHERE kind = 'REENTRY_PROMPT' ORDER BY id"
+        )
+        assert len(outbox_rows) == 1
+        assert outbox_rows[0]["action"] == "reentry_prompt"
+        assert outbox_rows[0]["trade_ref"] == prompt.token
+        kb = reentry_keyboard(prompt.token)
+        assert kb is not None
+        buttons = [btn.text for row in kb.inline_keyboard for btn in row]
+        assert buttons == ["🔄 Перезайти обратно", "⏭ Пропустить"]
+
+        # Repeat reconcile_all() emits zero duplicates and stays flat.
+        await runtime.reconcile_all()
+        assert ("copyc1", "BTCUSDT:LONG") not in fake.positions
+        assert (
+            len(
+                await app.db.fetchall(
+                    "SELECT id FROM notification_outbox WHERE kind = 'REENTRY_PROMPT'"
+                )
+            )
+            == 1
+        )
+
+        # 3. Operator confirms re-entry -> latch clears & follower immediately re-enters!
+        decision = await service.confirm_reentry(owner_tg_id, prompt.token)
+        assert decision.decision == "confirmed"
+        assert decision.account_id == "copyc1"
+        assert decision.symbol == "BTCUSDT"
+        assert decision.pos_side == "LONG"
+        assert fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.100")
+        assert len(_active_orders(fake, "copyc1", "BTCUSDT", PosSide.LONG, "STOP_MARKET")) == 1
+
+        # 4. Trigger a second SL fill on generation 1 -> skip_reentry keeps follower flat.
+        fake.trigger_stop_fill("copyc1")
+        assert ("copyc1", "BTCUSDT:LONG") not in fake.positions
+        await runtime.reconcile_all()
+        assert ("copyc1", "BTCUSDT:LONG") not in fake.positions
+
+        pending2 = await app.reentry_prompts.pending_for_account("copyc1")
+        assert len(pending2) == 1
+        prompt2 = pending2[0]
+        assert prompt2.generation == 1
+        skip_dec = await service.skip_reentry(owner_tg_id, prompt2.token)
+        assert skip_dec.decision == "skipped"
+        await runtime.reconcile_all()
+        assert ("copyc1", "BTCUSDT:LONG") not in fake.positions
+    finally:
+        await process.shutdown()

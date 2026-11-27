@@ -697,3 +697,54 @@ async def test_pause_global_and_entries_drain_master_deltas_when_present(databas
     await adapter.pause_account("tg-7")
     assert drained == ["drained", "drained", "drained"]
     assert "close" in app.coordinator.events
+
+
+async def test_runtime_signal_bridge_pre_initial_reconcile_guard_and_master_queries(database):
+    """In signal_bridge mode, reconcile_all and master queries fail closed before initial state."""
+    from copytradeaster.master.projector import MasterState
+
+    credentials = SqliteCredentials(database, bytes.fromhex("11" * 32))
+    app = _App(database, _settings(), credentials)
+    reconcile_calls: list[tuple[object, str]] = []
+
+    async def _record_reconcile(state, *, reason: str):
+        reconcile_calls.append((state, reason))
+        return SimpleNamespace(state=state, reason=reason)
+
+    app.reconciler.reconcile = _record_reconcile  # type: ignore[assignment]
+    bridge_state = MasterState()
+    bridge_source = SimpleNamespace(has_initial_state=False, state=bridge_state)
+    app._is_signal_bridge_mode = lambda: True  # type: ignore[attr-defined]
+    app.bridge_source = bridge_source  # type: ignore[attr-defined]
+    app._master_state = lambda: bridge_source.state  # type: ignore[attr-defined]
+
+    adapter = AppStage2RuntimeAdapter(app)
+
+    # Before first bridge snapshot: reconcile_all is a safe no-op and queries return False.
+    await adapter.reconcile_all()
+    assert reconcile_calls == []
+    assert await adapter.master_has_open_positions() is False
+    assert await adapter.is_master_position_open("BTCUSDT", "LONG") is False
+
+    # After first bridge snapshot arrives with an open BTCUSDT:LONG leg:
+    key = PositionKey("BTCUSDT", PosSide.LONG)
+    bridge_source.state.positions[key] = PositionState(
+        key=key,
+        qty=Decimal("0.1"),
+        entry_price=Decimal("60000"),
+        leverage=20,
+        mark_price=Decimal("60000"),
+        liquidation_price=Decimal("0"),
+    )
+    bridge_source.has_initial_state = True
+
+    assert await adapter.master_has_open_positions() is True
+    assert await adapter.is_master_position_open("BTCUSDT", "LONG") is True
+    assert await adapter.is_master_position_open("BTCUSDT", "SHORT") is False
+    assert await adapter.is_master_position_open("BTCUSDT", "INVALID") is False
+
+    await adapter.reconcile_all()
+    assert len(reconcile_calls) == 1
+    assert reconcile_calls[0][1] == "application"
+    assert key in reconcile_calls[0][0].positions  # type: ignore[attr-defined]
+    assert reconcile_calls[0][0] is not bridge_source.state  # snapshot_copy() used
