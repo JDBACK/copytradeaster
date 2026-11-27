@@ -63,6 +63,7 @@ from copytradeaster.application.dashboard import DashboardMixin
 from copytradeaster.application.history_views import HistoryViewsMixin
 from copytradeaster.application.models import ServiceUnavailableError
 from copytradeaster.application.onboarding_flows import OnboardingFlowsMixin
+from copytradeaster.application.reentry import ReentryDecisionDTO, ReentryMixin
 from copytradeaster.application.status import STATUS_RULES, StatusMixin, StatusRule
 from copytradeaster.logging_utils import log_control_audit, log_onboarding_audit
 from copytradeaster.onboarding.models import DirectOnboardingRequest
@@ -74,8 +75,11 @@ from copytradeaster.storage.repositories import (
     AgentValidation,
     AgentValidationRepo,
     CommandRepo,
+    CopyTradeRepo,
     NotificationOutboxRepo,
+    ReentryPromptRepo,
     SettingsRepo,
+    SyncBasisRepo,
     TelegramAccessRequestRepo,
     TelegramUserRepo,
 )
@@ -198,6 +202,7 @@ class UserApplicationService(
     HistoryViewsMixin,
     OnboardingFlowsMixin,
     ControlsMixin,
+    ReentryMixin,
     AdminMixin,
 ):
     """Shared use-case boundary with repeated authorization and ownership checks."""
@@ -219,6 +224,9 @@ class UserApplicationService(
         user_events: EventRepository | None = None,
         history: HistoryRepository | None = None,
         commands: CommandRepo | None = None,
+        basis: SyncBasisRepo | None = None,
+        trades: CopyTradeRepo | None = None,
+        reentry_prompts: ReentryPromptRepo | None = None,
         testnet_check: bool | Callable[[], bool | Awaitable[bool]] | None = None,
         clock: Callable[[], datetime] | None = None,
         confirmation_ttl_seconds: float = 60.0,
@@ -262,6 +270,13 @@ class UserApplicationService(
         self._user_events = user_events
         self._history = history
         self._commands = commands
+        self._basis = basis if basis is not None else getattr(runtime, "basis", None)
+        self._trades = trades if trades is not None else getattr(runtime, "trades", None)
+        self._reentry_prompts = (
+            reentry_prompts
+            if reentry_prompts is not None
+            else getattr(runtime, "reentry_prompts", None)
+        )
         if db is not None:
             self._users = self._users if self._users is not None else TelegramUserRepo(db)
             self._accounts = self._accounts if self._accounts is not None else AccountRepo(db)
@@ -279,6 +294,13 @@ class UserApplicationService(
             self._user_events = user_events if user_events is not None else EventRepository(db)
             self._history = history if history is not None else HistoryRepository(db)
             self._commands = commands if commands is not None else CommandRepo(db)
+            self._basis = self._basis if self._basis is not None else SyncBasisRepo(db)
+            self._trades = self._trades if self._trades is not None else CopyTradeRepo(db)
+            self._reentry_prompts = (
+                self._reentry_prompts
+                if self._reentry_prompts is not None
+                else ReentryPromptRepo(db)
+            )
         self._admin_ids = frozenset(self._parse_admin_ids(admin_ids, runtime))
         self._testnet_check = testnet_check
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -423,6 +445,7 @@ __all__ = [
     "MAX_PENDING_ACCESS_REQUESTS",
     "OnboardingPort",
     "PERMISSION_TTL_SECONDS",
+    "ReentryDecisionDTO",
     "ROUTINE_DEGRADED_GRACE_MS",
     "ROUTINE_MAINTENANCE_PREFIXES",
     "ROUTINE_MAINTENANCE_REASONS",

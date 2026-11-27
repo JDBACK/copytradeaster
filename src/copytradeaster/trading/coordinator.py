@@ -18,10 +18,11 @@ import inspect
 import json
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from copytradeaster.aster.trading_api import AsterClient
 from copytradeaster.domain.models import (
@@ -35,6 +36,7 @@ from copytradeaster.domain.models import (
     SkipReason,
     TargetPosition,
     TargetState,
+    format_money,
 )
 from copytradeaster.logging_utils import error_category, get_logger, safe_fragment
 from copytradeaster.master.projector import MasterDelta, MasterState
@@ -45,14 +47,17 @@ from copytradeaster.notifications.protocol import (
     Notifier,
     as_notifier,
 )
+from copytradeaster.notifications.trade_cards import format_reentry_prompt
 from copytradeaster.storage.repositories import (
     CopyTradeRepo,
     OrderLinkRepo,
+    ReentryPromptRepo,
     SettingsRepo,
     SyncBasisRepo,
 )
 from copytradeaster.trading.executor import Executor
 from copytradeaster.trading.external_close import (
+    ExternalCloseCause,
     close_covers_qty,
     ended_by_own_protective,
     external_close_block_reason,
@@ -89,6 +94,7 @@ from copytradeaster.trading.target_builder import (
     entry_leverage_for_stop,
     filters_for,
     liquidation_violated,
+    resolve_deposit_share,
     stop_usable,
     target_stop_for_existing,
 )
@@ -152,6 +158,9 @@ class Coordinator:
         allow_dynamic_symbols: bool = False,
         deposit_share_margin_cap: Decimal = Decimal("0.95"),
         margin_sync_min_delta_usdt: Decimal = Decimal("1.0"),
+        reentry_prompt_enabled: bool = False,
+        reentry_prompt_ttl_s: int = ReentryPromptRepo.DEFAULT_TTL_SECONDS,
+        reentry_prompts: ReentryPromptRepo | None = None,
     ) -> None:
         self._registry = (
             followers if isinstance(followers, FollowerRegistry) else FollowerRegistry(followers)
@@ -179,6 +188,16 @@ class Coordinator:
         self._error_streaks: dict[str, int] = {}
         self._error_incidents: dict[str, int] = {}
         self._basis = basis
+        if reentry_prompt_ttl_s <= 0:
+            raise ValueError("reentry_prompt_ttl_s must be positive")
+        self._reentry_prompt_enabled = bool(reentry_prompt_enabled)
+        self._reentry_prompt_ttl_s = int(reentry_prompt_ttl_s)
+        if reentry_prompts is not None:
+            self._reentry_prompts: ReentryPromptRepo | None = reentry_prompts
+        elif basis is not None and getattr(basis, "db", None) is not None:
+            self._reentry_prompts = ReentryPromptRepo(basis.db)
+        else:
+            self._reentry_prompts = None
         self._snapshot_symbols = snapshot_symbols
         self._snapshot_scope: ContextVar = ContextVar("snapshot_scope", default=snapshot_symbols)
         self._last_master_state: MasterState | None = None
@@ -544,6 +563,15 @@ class Coordinator:
             active_trade_cache=trade_cache,
         )
         await self._emit_skips(fr.account_id, skips, delta.state)
+        if self._reentry_prompt_enabled:
+            await self._maybe_emit_reentry_prompts(
+                fr.account_id,
+                delta.state,
+                actual,
+                policy,
+                skips,
+                active_trade_cache=trade_cache,
+            )
 
         plan = build_plan(
             actual,
@@ -642,6 +670,126 @@ class Coordinator:
                     )
                 except Exception:
                     log.exception("entry skipped hook failed (account_id=%s)", account_id)
+
+    async def _maybe_emit_reentry_prompts(
+        self,
+        account_id: str,
+        master: MasterState,
+        actual: AccountState,
+        policy: RiskPolicy,
+        skips: list[SkipRecord],
+        *,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+    ) -> None:
+        """Emit at most one operator Re-Entry Prompt per own-SL/TP/liquidation stop-out."""
+        if self._basis is None or self._reentry_prompts is None:
+            return
+        if not policy.enabled or not await self._entries_allowed(policy):
+            return
+        for skip in skips:
+            if skip.reason is not SkipReason.OWN_PROTECTIVE_FILLED:
+                continue
+            key = PositionKey(skip.symbol, skip.pos_side)
+            master_pos = master.positions.get(key)
+            if master_pos is None or master_pos.qty == 0:
+                continue
+            follower_pos = actual.positions.get(key)
+            if follower_pos is not None and follower_pos.qty != 0:
+                continue
+            trade_id = skip.trade_id
+            if trade_id is None:
+                if active_trade_cache is not None and key in active_trade_cache:
+                    trade_id = active_trade_cache[key]
+                else:
+                    active = await self._trades.active_trade(key.symbol, key.pos_side.value)
+                    trade_id = int(active["trade_id"]) if active is not None else None
+            if trade_id is None:
+                continue
+            obs = await self._basis.episode_observation(
+                account_id,
+                key.symbol,
+                key.pos_side.value,
+                trade_id,
+            )
+            if obs is None:
+                continue
+            if bool(obs["external_close_blocked"]) or not bool(obs["own_protective_filled"]):
+                continue
+            prompted_tid = obs["reentry_prompted_trade_id"]
+            if prompted_tid is not None and int(prompted_tid) == trade_id:
+                continue
+
+            cause = str(obs["own_protective_cause"] or ExternalCloseCause.SL.value).upper()
+            generation = int(obs["reentry_generation"] or 0)
+            leader_entry = (
+                format_money(master_pos.entry_price) if master_pos.entry_price > 0 else None
+            )
+            leader_sl = (
+                format_money(master_pos.stop.stop_price) if master_pos.stop is not None else None
+            )
+            leader_tp = (
+                format_money(master_pos.take_profit.stop_price)
+                if master_pos.take_profit is not None
+                else None
+            )
+            share = resolve_deposit_share(master, master_pos)
+            deposit_share_str = format_money(share) if share is not None else None
+
+            prompt, created = await self._reentry_prompts.create_if_absent(
+                account_id=account_id,
+                symbol=key.symbol,
+                pos_side=key.pos_side.value,
+                trade_id=trade_id,
+                generation=generation,
+                cause=cause,
+                ttl_seconds=self._reentry_prompt_ttl_s,
+                leader_entry=leader_entry,
+                leader_sl=leader_sl,
+                leader_tp=leader_tp,
+                deposit_share=deposit_share_str,
+            )
+            if not created:
+                continue
+
+            text = format_reentry_prompt(
+                symbol=key.symbol,
+                pos_side=key.pos_side.value,
+                cause=cause,
+                leader_entry=leader_entry,
+                leader_sl=leader_sl,
+                leader_tp=leader_tp,
+                deposit_share=deposit_share_str,
+            )
+            safe_account = safe_fragment(account_id)
+            safe_symbol = safe_fragment(key.symbol)
+            safe_pos_side = safe_fragment(key.pos_side.value)
+            event_key = (
+                f"reentry:{safe_account}:{safe_symbol}:{safe_pos_side}:{trade_id}:g{generation}"
+            )
+            metadata = {
+                "account_id": account_id,
+                "symbol": key.symbol,
+                "pos_side": key.pos_side.value,
+                "trade_id": trade_id,
+                "generation": generation,
+                "cause": cause,
+                "leader_entry": leader_entry,
+                "leader_sl": leader_sl,
+                "leader_tp": leader_tp,
+                "deposit_share": deposit_share_str,
+                "token": prompt.token,
+                "expires_at": prompt.expires_at.isoformat(),
+            }
+            await self._notify(
+                text,
+                event_key=event_key,
+                account_id=account_id,
+                kind="REENTRY_PROMPT",
+                severity=NotificationSeverity.WARN,
+                trade_ref=prompt.token,
+                action="reentry_prompt",
+                metadata=metadata,
+            )
 
     @staticmethod
     def _skip_episode_token(skip: SkipRecord, master: MasterState) -> str:
@@ -983,6 +1131,9 @@ class Coordinator:
         account_id: str | None = None,
         kind: str = "engine.info",
         severity: NotificationSeverity = NotificationSeverity.INFO,
+        trade_ref: str | None = None,
+        action: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> None:
         notification_key = event_key or f"{kind}:{safe_fragment(account_id)}"
         if notification_key in self._notification_keys_seen:
@@ -994,6 +1145,9 @@ class Coordinator:
                 kind=kind,
                 severity=severity,
                 text=text,
+                trade_ref=trade_ref,
+                action=action,
+                metadata=metadata,
             )
             try:
                 await self._notifier.emit(event)
@@ -1017,6 +1171,9 @@ class Coordinator:
                             kind=kind,
                             severity=severity,
                             text=text,
+                            trade_ref=trade_ref,
+                            action=action,
+                            metadata=metadata,
                         )
                     )
                 else:

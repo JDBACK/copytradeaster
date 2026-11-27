@@ -30,6 +30,8 @@ from copytradeaster.storage.trading_repos import (
     MasterEventRepo,
     NonceStore,
     OrderLinkRepo,
+    ReentryPromptRecord,
+    ReentryPromptRepo,
     SyncBasisRepo,
 )
 
@@ -48,6 +50,8 @@ __all__ = [
     "NotificationOutboxRepo",
     "OrderLinkRepo",
     "OwnershipConflictError",
+    "ReentryPromptRecord",
+    "ReentryPromptRepo",
     "SettingsRepo",
     "SyncBasisRepo",
     "TelegramAccessRequestRepo",

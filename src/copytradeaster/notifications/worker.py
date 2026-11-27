@@ -32,6 +32,41 @@ BotSender = Callable[[int, str], Awaitable[Any]]
 UserEventRenderer = Callable[[Any, str], Awaitable[str | None]]
 
 OPEN_TRADE_BUTTON_TEXT = "Открыть сделку"
+REENTRY_CONFIRM_BUTTON_TEXT = "🔄 Перезайти обратно"
+REENTRY_SKIP_BUTTON_TEXT = "⏭ Пропустить"
+REENTRY_CALLBACK_MAX_BYTES = 64
+
+
+def reentry_keyboard(token: Any | None) -> InlineKeyboardMarkup | None:
+    """Two-button inline keyboard for an operator Re-Entry Prompt.
+
+    Enforces Telegram's 64-byte UTF-8 callback_data ceiling and rejects
+    malformed or separator-bearing tokens fail-closed.
+    """
+    raw = str(token or "").strip()
+    if not raw or not raw.isascii() or ":" in raw or any(ch.isspace() for ch in raw):
+        return None
+    confirm_data = f"reentry:confirm:{raw}"
+    skip_data = f"reentry:skip:{raw}"
+    if (
+        len(confirm_data.encode("utf-8")) > REENTRY_CALLBACK_MAX_BYTES
+        or len(skip_data.encode("utf-8")) > REENTRY_CALLBACK_MAX_BYTES
+    ):
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=REENTRY_CONFIRM_BUTTON_TEXT,
+                    callback_data=confirm_data,
+                ),
+                InlineKeyboardButton(
+                    text=REENTRY_SKIP_BUTTON_TEXT,
+                    callback_data=skip_data,
+                ),
+            ]
+        ]
+    )
 
 
 def trade_keyboard(
@@ -350,11 +385,12 @@ class TelegramOutboxWorker:
         keys = set(row.keys()) if hasattr(row, "keys") else set()
         trade_ref = row["trade_ref"] if "trade_ref" in keys else None
         action = row["action"] if "action" in keys else None
-        markup = (
-            trade_keyboard(trade_ref, action, self._webapp_base_url)
-            if self._trade_links_enabled and chat_id == user_id
-            else None
-        )
+        if action == "reentry_prompt" and chat_id > 0:
+            markup = reentry_keyboard(trade_ref)
+        elif self._trade_links_enabled and chat_id == user_id:
+            markup = trade_keyboard(trade_ref, action, self._webapp_base_url)
+        else:
+            markup = None
         text = str(row["text"])
         if self._user_event_renderer is not None:
             # The row was formatted when the event was enqueued; costs proven

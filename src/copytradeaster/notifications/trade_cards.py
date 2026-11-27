@@ -350,13 +350,79 @@ def event_notification_action(kind: str) -> str | None:
     return None
 
 
+_REENTRY_CAUSE_COPY: dict[str, str] = {
+    "SL": "сработал стоп-лосс (SL)",
+    "TP": "сработал тейк-профит (TP)",
+    "LIQUIDATION": "ликвидация / ADL на бирже",
+}
+
+
+def format_reentry_prompt(
+    *,
+    symbol: str,
+    pos_side: str | None = None,
+    cause: str,
+    leader_entry: Any | None = None,
+    leader_sl: Any | None = None,
+    leader_tp: Any | None = None,
+    deposit_share: Any | None = None,
+) -> str:
+    """Render an operator Re-Entry Prompt card in Russian plain text."""
+    side = str(pos_side or "").strip().upper()
+    side_suffix = f" · {side}" if side in ("LONG", "SHORT") else ""
+    cause_key = str(cause or "").strip().upper()
+    cause_label = _REENTRY_CAUSE_COPY.get(cause_key, "защитное закрытие на бирже")
+    lines = [
+        f"Запрос перезахода · {symbol}{side_suffix}",
+        f"Причина закрытия: {cause_label}",
+        "Позиция лидера всё ещё открыта. Автоперезаход отключён.",
+    ]
+    entry_text = _num(leader_entry)
+    if entry_text is not None:
+        lines.append(f"Вход лидера: {entry_text}")
+    sl_text = _num(leader_sl)
+    if sl_text is not None:
+        lines.append(f"SL лидера: {sl_text}")
+    tp_text = _num(leader_tp)
+    if tp_text is not None:
+        lines.append(f"TP лидера: {tp_text}")
+    share_text = _percent(deposit_share)
+    if share_text is not None:
+        lines.append(f"Доля депозита: {share_text}")
+    lines.append("Перезайти обратно в текущую сделку лидера?")
+    return "\n".join(lines)
+
+
+def format_reentry_decision(
+    *,
+    decision: str,
+    symbol: str,
+    pos_side: str | None = None,
+) -> str:
+    """Render post-decision edit text after operator clicks confirm or skip."""
+    side = str(pos_side or "").strip().upper()
+    side_suffix = f" · {side}" if side in ("LONG", "SHORT") else ""
+    if decision == "confirmed":
+        return (
+            f"🔄 Перезаход подтверждён: {symbol}{side_suffix}.\n"
+            "Запущена немедленная синхронизация с позицией лидера."
+        )
+    return (
+        f"⏭ Перезаход пропущен: {symbol}{side_suffix}.\n"
+        "Повторный вход в текущем эпизоде остаётся отключён."
+    )
+
+
 __all__ = [
     "_EVENT_FORMATTERS",
+    "_REENTRY_CAUSE_COPY",
     "_RESULT_LINE_PREFIXES",
     "_SKIP_REASON_COPY",
     "_num",
     "event_notification_action",
     "format_grouped_decimal",
+    "format_reentry_decision",
+    "format_reentry_prompt",
     "format_user_event",
     "rewrite_closed_card_with_net",
 ]
