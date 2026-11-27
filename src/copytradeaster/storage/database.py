@@ -47,6 +47,7 @@ _ALLOWED_PRAGMA_TABLES: frozenset[str] = frozenset(
         "follower_episode_resolutions",
         "follower_episode_allocations",
         "user_event_delivery_state",
+        "reentry_prompts",
     }
 )
 
@@ -631,6 +632,41 @@ MIGRATIONS: list[str | tuple[str, ...]] = [
     # accountant can use.
     "CREATE INDEX IF NOT EXISTS idx_follower_cash_trade "
     "ON follower_cash_flows(account_id, environment, exchange_trade_id)",
+    # ADR 0004 Re-Entry Prompt: distinguish own SL/TP/liquidation closes from
+    # manual external closes, track durable per-episode prompt dedup + re-entry
+    # watermarks, and persist single-use confirmation tokens across restarts.
+    (
+        "ALTER TABLE sync_basis ADD COLUMN own_protective_cause TEXT",
+        "ALTER TABLE sync_basis ADD COLUMN own_protective_evidence TEXT",
+        "ALTER TABLE sync_basis ADD COLUMN reentry_prompted_trade_id INTEGER",
+        "ALTER TABLE sync_basis ADD COLUMN reentry_link_floor_id INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sync_basis ADD COLUMN reentry_ack_evidence TEXT",
+        "ALTER TABLE sync_basis ADD COLUMN reentry_generation INTEGER NOT NULL DEFAULT 0",
+        """
+        CREATE TABLE IF NOT EXISTS reentry_prompts(
+          token TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL,
+          telegram_user_id INTEGER,
+          symbol TEXT NOT NULL,
+          pos_side TEXT NOT NULL,
+          trade_id INTEGER NOT NULL,
+          generation INTEGER NOT NULL DEFAULT 0,
+          cause TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'PENDING'
+            CHECK(status IN ('PENDING','CONFIRMED','SKIPPED','EXPIRED')),
+          leader_entry TEXT,
+          leader_sl TEXT,
+          leader_tp TEXT,
+          deposit_share TEXT,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          decided_at TEXT,
+          decided_by INTEGER,
+          UNIQUE(account_id, symbol, pos_side, trade_id, generation))
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_reentry_prompts_account_trade"
+        " ON reentry_prompts(account_id, symbol, pos_side, trade_id)",
+    ),
 ]
 CASEFOLD_ADDRESS_INDEX_VERSION = next(
     version

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
+from typing import Any
 
 
 class NotificationSeverity(StrEnum):
@@ -13,9 +16,9 @@ class NotificationSeverity(StrEnum):
     CRITICAL = "CRITICAL"
 
 
-# Closed set of typed keyboard actions. Only an episode deep-link exists
-# today; arbitrary callback payloads are never stored or rendered.
-NOTIFICATION_ACTIONS: frozenset[str] = frozenset({"open_trade"})
+# Closed set of typed keyboard actions. Arbitrary callback payloads are never
+# stored or rendered.
+NOTIFICATION_ACTIONS: frozenset[str] = frozenset({"open_trade", "reentry_prompt"})
 
 
 def _created_at(value: datetime | str | None) -> datetime:
@@ -48,6 +51,7 @@ class NotificationEvent:
     account_id: str | None = None
     trade_ref: str | None = None
     action: str | None = None
+    metadata: Mapping[str, Any] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         if not self.event_key:
@@ -68,6 +72,8 @@ class NotificationEvent:
             raise ValueError(f"unsupported notification action: {self.action!r}")
         if self.action is not None and self.trade_ref is None:
             raise ValueError("notification action requires a proven trade_ref")
+        if self.metadata is not None:
+            object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
 
 MAX_NOTIFICATION_TEXT = 4096

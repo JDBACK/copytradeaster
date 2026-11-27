@@ -42,6 +42,7 @@ from copytradeaster.application.dto.status import (
 )
 
 if TYPE_CHECKING:
+    from copytradeaster.application.reentry import ReentryDecisionDTO
     from copytradeaster.history.models import TradeResolutionDTO
 
 
@@ -150,6 +151,10 @@ class ApplicationProtocol(Protocol):
     ) -> Confirmation: ...
 
     async def confirm_action(self, user_id: int, confirmation: Confirmation) -> DashboardDTO: ...
+
+    async def confirm_reentry(self, user_id: int, token: str) -> ReentryDecisionDTO: ...
+
+    async def skip_reentry(self, user_id: int, token: str) -> ReentryDecisionDTO: ...
 
     async def admin_dashboard(self, user_id: int) -> AdminDashboardDTO: ...
 

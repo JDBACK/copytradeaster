@@ -239,7 +239,7 @@ async def test_frontend_v58_lineage_adds_recovery_and_close_proof_state(tmp_path
         assert applied is not None
         assert RECOVERY_CONTEXT_INDEX_VERSION == 59
         assert EXTERNAL_CLOSE_INDEX_VERSION == 60
-        assert applied["version"] == len(MIGRATIONS) - 1 == 64
+        assert applied["version"] == len(MIGRATIONS) - 1 == 65
         sync_columns = {
             row["name"] for row in await database.fetchall("PRAGMA table_info(sync_basis)")
         }
@@ -250,7 +250,15 @@ async def test_frontend_v58_lineage_adds_recovery_and_close_proof_state(tmp_path
             "external_close_blocked",
             "external_close_reason",
             "own_protective_filled",
+            "own_protective_cause",
+            "own_protective_evidence",
+            "reentry_prompted_trade_id",
+            "reentry_link_floor_id",
+            "reentry_ack_evidence",
+            "reentry_generation",
         } <= sync_columns
+        tables, _indexes = await _schema_names(database)
+        assert "reentry_prompts" in tables
         assert await database._column_exists(  # noqa: SLF001 - migration lineage proof
             "execution_commands", "executed_qty"
         )

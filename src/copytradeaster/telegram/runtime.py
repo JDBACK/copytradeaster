@@ -39,6 +39,7 @@ from copytradeaster.telegram.middleware import (
 from copytradeaster.telegram.routers.access import create_access_router
 from copytradeaster.telegram.routers.admin import create_admin_router
 from copytradeaster.telegram.routers.common import create_common_router
+from copytradeaster.telegram.routers.reentry import create_reentry_router
 from copytradeaster.telegram.routers.settings import create_settings_router
 
 logger = logging.getLogger(__name__)
@@ -93,12 +94,14 @@ def create_dispatcher(
     common = create_common_router()
     flow = create_flow_router()
     settings_router = create_settings_router(dispatcher.workflow_data["confirmations"])
+    reentry_router = create_reentry_router()
     admin_router = create_admin_router()
     fallback = _create_fallback_router()
     dispatcher.include_router(access)
     dispatcher.include_router(common)
     dispatcher.include_router(flow)
     dispatcher.include_router(settings_router)
+    dispatcher.include_router(reentry_router)
     dispatcher.include_router(admin_router)
     dispatcher.include_router(fallback)
 

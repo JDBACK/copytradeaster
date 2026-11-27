@@ -72,6 +72,7 @@ class NotificationRouter:
         user_events_only: bool = False,
         money: EpisodeMoneyReader | None = None,
     ) -> None:
+        self._db = db
         self._user_events_only = user_events_only
         self._users = users or TelegramUserRepo(db)
         self._outbox = outbox or NotificationOutboxRepo(db)
@@ -174,6 +175,16 @@ class NotificationRouter:
         recipients = await self._recipients(event)
         if not recipients:
             return
+        if event.action == "reentry_prompt" and event.trade_ref and self._db is not None:
+            owner_id = int(recipients[0]["telegram_user_id"])
+            try:
+                await self._db.execute_write(
+                    "UPDATE reentry_prompts SET telegram_user_id=? "
+                    "WHERE token=? AND telegram_user_id IS NULL",
+                    (owner_id, event.trade_ref),
+                )
+            except Exception:  # noqa: BLE001 - best-effort user binding on outbox enqueue
+                log.warning("reentry prompt user binding failed account_id=%s", event.account_id)
         await self._outbox.enqueue_many(self.plan_outbox_rows(event, recipients))
 
     async def __call__(self, event: NotificationEvent) -> None:

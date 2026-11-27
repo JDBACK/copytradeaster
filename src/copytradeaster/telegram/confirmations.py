@@ -9,8 +9,26 @@ from datetime import UTC, datetime, timedelta
 from copytradeaster.application.models import Confirmation
 
 DEFAULT_CONFIRMATION_TTL_S = 60.0
+REENTRY_CONFIRMATION_TTL_S = 600.0
+REENTRY_TOKEN_MAX_BYTES = 32
 DEFAULT_MAX_CONFIRMATIONS_PER_USER = 5
 DEFAULT_MAX_CONFIRMATIONS_TOTAL = 256
+
+
+def validate_reentry_token(token: object) -> str | None:
+    """Validate an ASCII single-use Re-Entry Prompt token before application dispatch."""
+    if not isinstance(token, str):
+        return None
+    raw = token.strip()
+    if (
+        not raw
+        or not raw.isascii()
+        or ":" in raw
+        or any(ch.isspace() for ch in raw)
+        or len(raw.encode("utf-8")) > REENTRY_TOKEN_MAX_BYTES
+    ):
+        return None
+    return raw
 
 
 class SingleUseConfirmationStore:
@@ -110,5 +128,8 @@ __all__ = [
     "DEFAULT_CONFIRMATION_TTL_S",
     "DEFAULT_MAX_CONFIRMATIONS_PER_USER",
     "DEFAULT_MAX_CONFIRMATIONS_TOTAL",
+    "REENTRY_CONFIRMATION_TTL_S",
+    "REENTRY_TOKEN_MAX_BYTES",
     "SingleUseConfirmationStore",
+    "validate_reentry_token",
 ]

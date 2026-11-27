@@ -1,0 +1,697 @@
+"""Unit tests for ADR 0004 External Close classification and Re-Entry Prompt lifecycle."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import pytest
+
+from copytradeaster.application.models import (
+    AuthorizationError,
+    ConfirmationExpiredError,
+    GlobalPauseActiveError,
+    StaleOperationError,
+)
+from copytradeaster.application.service import UserApplicationService
+from copytradeaster.domain.models import (
+    PositionKey,
+    PositionState,
+    PosSide,
+    ProtectiveOrder,
+    RiskPolicy,
+    Side,
+)
+from copytradeaster.master.projector import MasterState
+from copytradeaster.notifications.models import NotificationEvent
+from copytradeaster.storage.database import Database
+from copytradeaster.storage.repositories import (
+    AccountRepo,
+    CommandRepo,
+    CopyTradeRepo,
+    OrderLinkRepo,
+    ReentryPromptRepo,
+    SettingsRepo,
+    SyncBasisRepo,
+    TelegramUserRepo,
+)
+from copytradeaster.trading.coordinator import Coordinator, FollowerRuntime
+from copytradeaster.trading.executor import Executor
+from copytradeaster.trading.external_close import (
+    ExternalCloseCategory,
+    ExternalCloseCause,
+    classify_external_close_cause,
+)
+from copytradeaster.trading.leverage import LeverageManager
+from copytradeaster.trading.reconciler import Reconciler
+from copytradeaster.trading.registry import FollowerRegistry
+from tests.integration.fake_aster import FakeAster, FakeOrder, btc_filters
+
+
+def _master_btc(
+    *,
+    qty: str = "1.0",
+    entry: str = "100000",
+    mark: str | None = None,
+    leverage: int = 50,
+    pos_side: PosSide = PosSide.BOTH,
+    deposit_share: str = "0.25",
+    stop: str | None = "98500",
+    tp: str | None = "105000",
+) -> PositionState:
+    key = PositionKey("BTCUSDT", pos_side)
+    qty_dec = D(qty)
+    close_side = (
+        Side.SELL
+        if (pos_side == PosSide.LONG or (pos_side == PosSide.BOTH and qty_dec > 0))
+        else Side.BUY
+    )
+    stop_order = (
+        ProtectiveOrder(
+            client_order_id="m-sl-btc",
+            order_id=1,
+            type="STOP_MARKET",
+            side=close_side,
+            stop_price=D(stop),
+            reduce_only=pos_side == PosSide.BOTH,
+            close_position=True,
+            working_type="MARK_PRICE",
+        )
+        if stop is not None
+        else None
+    )
+    tp_order = (
+        ProtectiveOrder(
+            client_order_id="m-tp-btc",
+            order_id=2,
+            type="TAKE_PROFIT_MARKET",
+            side=close_side,
+            stop_price=D(tp),
+            reduce_only=pos_side == PosSide.BOTH,
+            close_position=True,
+            working_type="MARK_PRICE",
+        )
+        if tp is not None
+        else None
+    )
+    return PositionState(
+        key=key,
+        qty=qty_dec,
+        entry_price=D(entry),
+        leverage=leverage,
+        mark_price=D(mark if mark is not None else entry),
+        liquidation_price=D("0"),
+        stop=stop_order,
+        take_profit=tp_order,
+        margin_type="ISOLATED",
+        deposit_share=D(deposit_share),
+    )
+
+
+class _ReentryRuntimeStub:
+    """Minimal Stage2RuntimeAdapter stub wired to the real SQLite DB and Reconciler."""
+
+    testnet = True
+    ready = True
+
+    def __init__(self, db: Database, reconciler: Reconciler, master_box: list[MasterState]) -> None:
+        self.db = db
+        self._reconciler = reconciler
+        self._master_box = master_box
+        self.reconciled_accounts: list[str] = []
+
+    async def reconcile_account(self, account_id: str) -> None:
+        self.reconciled_accounts.append(account_id)
+        await self._reconciler.reconcile(self._master_box[0], reason="reentry_confirm")
+
+
+async def _build_stack(
+    tmp_path,
+    *,
+    reentry_prompt_enabled: bool = True,
+    reentry_prompt_ttl_s: int = 600,
+    owner_user_id: int = 777,
+    clock_box: list[datetime] | None = None,
+):
+    db = Database(tmp_path / "reentry.sqlite3")
+    await db.connect()
+    await db.migrate()
+
+    fake = FakeAster(fill_price=D("100000"))
+    fake.deduct_used_margin = True
+    fake.add_account("main", D("10000"))
+    fake.add_account("copyc1", D("1000"))
+    fake.symbol_prices["BTCUSDT"] = D("100000")
+    fake.max_leverages["BTCUSDT"] = 100
+    filters_map = {"BTCUSDT": btc_filters()}
+
+    await AccountRepo(db).upsert(
+        "copyc1", "follower", "copyc1", "0x1111111111111111111111111111111111111111"
+    )
+    await TelegramUserRepo(db).upsert(owner_user_id, owner_user_id, account_id="copyc1")
+    settings = SettingsRepo(db)
+    await settings.upsert_policy(
+        RiskPolicy(
+            risk_percent=D("0.01"),
+            max_leverage=50,
+            max_entry_deviation_pct=D("0.05"),
+        ),
+        "copyc1",
+    )
+
+    commands = CommandRepo(db)
+    trades = CopyTradeRepo(db)
+    links = OrderLinkRepo(db)
+    basis = SyncBasisRepo(db)
+    prompts = ReentryPromptRepo(db)
+    events: list[NotificationEvent] = []
+
+    async def collect_event(event: NotificationEvent) -> None:
+        events.append(event)
+
+    fr = FollowerRuntime(account_id="copyc1", client=fake, identity=None)
+    registry = FollowerRegistry([fr])
+    executor = Executor(lambda _aid: fake, commands, links, {}, settings=settings)
+    leverage = LeverageManager(
+        client_for=lambda _aid: fake,
+        symbols=("BTCUSDT",),
+        accounts=lambda: ["copyc1"],
+        catalog_account="main",
+        pacing_s=0.0,
+    )
+    coordinator = Coordinator(
+        followers=registry,
+        settings=settings,
+        executor=executor,
+        trades=trades,
+        links=links,
+        filters_provider=lambda: filters_map,
+        app_flags=settings,
+        symbol_whitelist=["BTCUSDT"],
+        fee_buffer_pct=D("0.001"),
+        working_type="MARK_PRICE",
+        notifier=collect_event,
+        basis=basis,
+        leverage=leverage,
+        sizing_mode="deposit_share",
+        allow_naked_positions=True,
+        reentry_prompt_enabled=reentry_prompt_enabled,
+        reentry_prompt_ttl_s=reentry_prompt_ttl_s,
+        reentry_prompts=prompts,
+    )
+    reconciler = Reconciler(coordinator)
+    master_box: list[MasterState] = [
+        MasterState(available_usdt=D("7500"), equity_usdt=D("10000"), positions={})
+    ]
+    runtime = _ReentryRuntimeStub(db, reconciler, master_box)
+    now_box = clock_box if clock_box is not None else [datetime.now(UTC)]
+    service = UserApplicationService(
+        runtime,  # type: ignore[arg-type]
+        clock=lambda: now_box[0],
+    )
+    return SimpleNamespace(
+        db=db,
+        fake=fake,
+        settings=settings,
+        commands=commands,
+        trades=trades,
+        links=links,
+        basis=basis,
+        prompts=prompts,
+        events=events,
+        coordinator=coordinator,
+        reconciler=reconciler,
+        master_box=master_box,
+        runtime=runtime,
+        service=service,
+        owner_user_id=owner_user_id,
+        now_box=now_box,
+    )
+
+
+async def test_manual_external_close_stays_latched_and_emits_zero_reentry_prompt(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc()
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # User manually closes position on AsterDex (ordinary market close, NOT SL/TP/liquidation).
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake.entry_prices.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake._seq += 1
+        stack.fake.orders["copyc1|manual-web-close"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type="MARKET",
+            orig_qty=D("0.125"),
+            executed_qty=D("0.125"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id="manual-web-close",
+            order_id=stack.fake._seq,
+            update_seq=stack.fake._seq,
+        )
+
+        for sweep in range(3):
+            await stack.reconciler.reconcile(master, reason=f"manual-sweep-{sweep}")
+
+        # Follower remains latched flat and NEVER emits a Re-Entry Prompt.
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        row = await stack.basis.get("copyc1", "BTCUSDT", "BOTH")
+        assert row is not None
+        assert int(row["episode_trade_id"]) == trade_id
+        assert int(row["external_close_blocked"]) == 1
+        assert int(row["own_protective_filled"]) == 0
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert reentry_events == []
+        assert await stack.prompts.latest_for_leg("copyc1", "BTCUSDT", "BOTH", trade_id) is None
+    finally:
+        await stack.db.close()
+
+
+async def test_own_sl_fill_emits_exactly_one_reentry_prompt_deduped_across_three_sweeps(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc(stop="98500", tp="105000", deposit_share="0.25")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # Local stop-loss fills on follower while leader stays open.
+        stack.fake.trigger_stop_fill("copyc1")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+
+        for sweep in range(3):
+            await stack.reconciler.reconcile(master, reason=f"sl-sweep-{sweep}")
+
+        # Automatic re-entry stays OFF across all 3 sweeps.
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 1
+        evt = reentry_events[0]
+        assert evt.action == "reentry_prompt"
+        assert evt.trade_ref is not None
+        assert evt.metadata is not None
+        assert evt.metadata["account_id"] == "copyc1"
+        assert evt.metadata["symbol"] == "BTCUSDT"
+        assert evt.metadata["pos_side"] == "BOTH"
+        assert evt.metadata["trade_id"] == trade_id
+        assert evt.metadata["cause"] == "SL"
+        assert evt.metadata["leader_entry"] == "100000"
+        assert evt.metadata["leader_sl"] == "98500"
+        assert evt.metadata["leader_tp"] == "105000"
+        assert evt.metadata["deposit_share"] == "0.25"
+        assert "стоп-лосс" in evt.text.lower()
+
+        row = await stack.basis.get("copyc1", "BTCUSDT", "BOTH")
+        assert row is not None
+        assert int(row["own_protective_filled"]) == 1
+        assert row["own_protective_cause"] == "SL"
+        assert int(row["reentry_prompted_trade_id"]) == trade_id
+    finally:
+        await stack.db.close()
+
+
+@pytest.mark.parametrize(
+    ("liq_type", "liq_coid"),
+    [
+        ("LIQUIDATION", "liq-order-901"),
+        ("LIMIT", "autoclose-1764231234567"),
+        ("MARKET", "adl_autoclose_99"),
+    ],
+)
+async def test_exchange_liquidation_and_adl_emit_reentry_prompt_and_hold_flat(
+    tmp_path, liq_type: str, liq_coid: str
+):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        # Naked position (no SL) so liquidation is the only exit provenance.
+        pos = _master_btc(stop=None, tp=None, deposit_share="0.20")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("8000"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open-naked")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.100")
+
+        # Simulate exchange liquidation / ADL closing the follower leg.
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake.entry_prices.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake._seq += 1
+        stack.fake.orders[f"copyc1|{liq_coid}"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type=liq_type,
+            orig_qty=D("0.100"),
+            executed_qty=D("0.100"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id=liq_coid,
+            order_id=stack.fake._seq,
+            update_seq=stack.fake._seq,
+        )
+
+        for sweep in range(3):
+            await stack.reconciler.reconcile(master, reason=f"liq-sweep-{sweep}")
+
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 1
+        assert reentry_events[0].metadata is not None
+        assert reentry_events[0].metadata["cause"] == "LIQUIDATION"
+        assert reentry_events[0].metadata["trade_id"] == trade_id
+        assert "ликвидация" in reentry_events[0].text.lower()
+    finally:
+        await stack.db.close()
+
+
+async def test_unreadable_exchange_history_fails_closed_to_manual_with_zero_prompt(
+    tmp_path, monkeypatch
+):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc(stop=None, tp=None)
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+
+        async def broken_all_orders(*_args, **_kwargs):
+            raise TimeoutError("exchange history unavailable")
+
+        monkeypatch.setattr(stack.fake, "all_orders", broken_all_orders)
+        await stack.reconciler.reconcile(master, reason="history-down")
+
+        # Must fail closed to MANUAL_EXTERNAL_CLOSE and emit ZERO prompt.
+        row = await stack.basis.get("copyc1", "BTCUSDT", "BOTH")
+        assert row is not None
+        assert int(row["external_close_blocked"]) == 1
+        assert int(row["own_protective_filled"]) == 0
+        assert [e for e in stack.events if e.kind == "REENTRY_PROMPT"] == []
+    finally:
+        await stack.db.close()
+
+
+async def test_confirm_reentry_clears_latch_and_reenters_immediately_and_supports_fresh_stopout(
+    tmp_path,
+):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc(stop="98500", tp="105000", deposit_share="0.25")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # Follower SL hits -> stays flat + emits ONE prompt.
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="sl-hit")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 1
+        token = str(reentry_events[0].trade_ref)
+
+        # Operator confirms re-entry directly through UserApplicationService (no Telegram Bot API).
+        decision = await stack.service.confirm_reentry(stack.owner_user_id, token)
+        assert decision.decision == "confirmed"
+        assert decision.account_id == "copyc1"
+        assert decision.symbol == "BTCUSDT"
+        assert decision.trade_id == trade_id
+        assert stack.runtime.reconciled_accounts == ["copyc1"]
+
+        # Follower immediately re-entered at current Deposit Share (0.125 BTC) with fresh SL/TP!
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+        open_orders = await stack.fake.open_orders("copyc1", "BTCUSDT")
+        assert {o.type for o in open_orders} == {"STOP_MARKET", "TAKE_PROFIT_MARKET"}
+
+        # Replay of the same token is strictly rejected.
+        with pytest.raises(ConfirmationExpiredError):
+            await stack.service.confirm_reentry(stack.owner_user_id, token)
+
+        # Steady-state sweep emits NO extra prompt.
+        await stack.reconciler.reconcile(master, reason="post-reentry-steady")
+        assert len([e for e in stack.events if e.kind == "REENTRY_PROMPT"]) == 1
+
+        # A fresh stop-out on the new stop in the same episode emits a generation-1 prompt!
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="second-sl-hit")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 2
+        assert reentry_events[1].trade_ref != token
+        assert reentry_events[1].metadata is not None
+        assert reentry_events[1].metadata["generation"] == 1
+    finally:
+        await stack.db.close()
+
+
+async def test_confirm_reentry_after_liquidation_reenters_without_relatching_old_liq(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc(stop=None, tp=None, deposit_share="0.20")
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("8000"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        stack.fake._seq += 1
+        stack.fake.orders["copyc1|autoclose-500"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type="LIQUIDATION",
+            orig_qty=D("0.100"),
+            executed_qty=D("0.100"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id="autoclose-500",
+            order_id=stack.fake._seq,
+            update_seq=stack.fake._seq,
+        )
+        await stack.reconciler.reconcile(master, reason="liq")
+        token = str([e for e in stack.events if e.kind == "REENTRY_PROMPT"][0].trade_ref)
+
+        decision = await stack.service.confirm_reentry(stack.owner_user_id, token)
+        assert decision.decision == "confirmed"
+        assert decision.cause == "LIQUIDATION"
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.100")
+    finally:
+        await stack.db.close()
+
+
+async def test_confirm_reentry_rejects_stale_trade_when_leader_closed(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc()
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="sl")
+        token = str([e for e in stack.events if e.kind == "REENTRY_PROMPT"][0].trade_ref)
+
+        # Leader closes the episode before the operator clicks confirm.
+        await stack.trades.close_trade(trade_id)
+        stack.master_box[0] = MasterState(
+            available_usdt=D("10000"), equity_usdt=D("10000"), positions={}
+        )
+
+        with pytest.raises(StaleOperationError):
+            await stack.service.confirm_reentry(stack.owner_user_id, token)
+
+        assert stack.runtime.reconciled_accounts == []
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        stored = await stack.prompts.get(token)
+        assert stored is not None and stored.status == "EXPIRED"
+    finally:
+        await stack.db.close()
+
+
+async def test_skip_reentry_keeps_episode_latch_intact_and_rejects_replay(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos = _master_btc()
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="sl")
+        token = str([e for e in stack.events if e.kind == "REENTRY_PROMPT"][0].trade_ref)
+
+        decision = await stack.service.skip_reentry(stack.owner_user_id, token)
+        assert decision.decision == "skipped"
+        assert decision.trade_id == trade_id
+        assert stack.runtime.reconciled_accounts == []
+
+        # Latch stays intact on subsequent sweeps and ZERO extra prompts are sent.
+        await stack.reconciler.reconcile(master, reason="after-skip")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        assert await stack.basis.is_own_protective_filled("copyc1", "BTCUSDT", "BOTH", trade_id)
+        assert len([e for e in stack.events if e.kind == "REENTRY_PROMPT"]) == 1
+
+        # Token cannot be replayed for confirm or skip.
+        with pytest.raises(ConfirmationExpiredError):
+            await stack.service.confirm_reentry(stack.owner_user_id, token)
+        with pytest.raises(ConfirmationExpiredError):
+            await stack.service.skip_reentry(stack.owner_user_id, token)
+    finally:
+        await stack.db.close()
+
+
+async def test_reentry_prompt_disabled_emits_zero_prompts_and_keeps_latch(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=False)
+    try:
+        pos = _master_btc()
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+
+        stack.fake.trigger_stop_fill("copyc1")
+        for sweep in range(3):
+            await stack.reconciler.reconcile(master, reason=f"disabled-sweep-{sweep}")
+
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        assert await stack.basis.is_own_protective_filled("copyc1", "BTCUSDT", "BOTH", trade_id)
+        assert [e for e in stack.events if e.kind == "REENTRY_PROMPT"] == []
+        assert await stack.prompts.latest_for_leg("copyc1", "BTCUSDT", "BOTH", trade_id) is None
+    finally:
+        await stack.db.close()
+
+
+async def test_confirm_reentry_rejects_paused_account_global_pause_wrong_user_and_expired(tmp_path):
+    now_box = [datetime.now(UTC)]
+    stack = await _build_stack(
+        tmp_path,
+        reentry_prompt_enabled=True,
+        reentry_prompt_ttl_s=600,
+        clock_box=now_box,
+    )
+    try:
+        # Register second user owning another account to verify cross-user isolation.
+        await AccountRepo(stack.db).upsert(
+            "copyc2", "follower", "copyc2", "0x2222222222222222222222222222222222222222"
+        )
+        await TelegramUserRepo(stack.db).upsert(888, 888, account_id="copyc2")
+
+        pos = _master_btc()
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="open")
+
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="sl")
+        token = str([e for e in stack.events if e.kind == "REENTRY_PROMPT"][0].trade_ref)
+
+        # Wrong user is rejected WITHOUT burning the owner's token.
+        with pytest.raises(AuthorizationError):
+            await stack.service.confirm_reentry(888, token)
+        stored = await stack.prompts.get(token)
+        assert stored is not None and stored.status == "PENDING"
+
+        # Account paused rejects confirm safely.
+        await stack.settings.patch_policy("copyc1", allow_new_entries=False)
+        with pytest.raises(StaleOperationError):
+            await stack.service.confirm_reentry(stack.owner_user_id, token)
+        await stack.settings.patch_policy("copyc1", allow_new_entries=True)
+
+        # Global pause rejects confirm safely.
+        await stack.settings.set_flag("allow_new_entries", "false")
+        with pytest.raises(GlobalPauseActiveError):
+            await stack.service.confirm_reentry(stack.owner_user_id, token)
+        await stack.settings.set_flag("allow_new_entries", "true")
+
+        # Expired token rejects safely.
+        now_box[0] = datetime.now(UTC) + timedelta(seconds=601)
+        with pytest.raises(ConfirmationExpiredError):
+            await stack.service.confirm_reentry(stack.owner_user_id, token)
+        assert stack.runtime.reconciled_accounts == []
+
+        # clear_episode_reentry_block refuses wrong trade_id and only clears exact trade_id.
+        assert not await stack.basis.clear_episode_reentry_block(
+            "copyc1", "BTCUSDT", "BOTH", trade_id + 999
+        )
+        assert await stack.basis.is_own_protective_filled("copyc1", "BTCUSDT", "BOTH", trade_id)
+    finally:
+        await stack.db.close()
+
+
+async def test_prior_episode_liquidation_does_not_misclassify_later_manual_close(tmp_path):
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        # Episode 1 had a liquidation order (order_id=1).
+        t1 = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        stack.fake._seq += 1
+        stack.fake.orders["copyc1|autoclose-ep1"] = FakeOrder(
+            symbol="BTCUSDT",
+            side=Side.SELL,
+            type="LIQUIDATION",
+            orig_qty=D("0.1"),
+            executed_qty=D("0.1"),
+            status="FILLED",
+            position_side=PosSide.BOTH,
+            client_order_id="autoclose-ep1",
+            order_id=stack.fake._seq,
+            update_seq=stack.fake._seq,
+        )
+        await stack.trades.close_trade(t1)
+
+        # Episode 2 opens (order_id=2 > 1), then user closes manually.
+        pos = _master_btc(stop=None, tp=None)
+        t2 = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="ep2-open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        classification = await classify_external_close_cause(
+            "copyc1",
+            pos.key,
+            basis=stack.basis,
+            trades=stack.trades,
+            links=stack.links,
+            client_lookup=lambda _aid: stack.fake,
+            previous_qty=D("0.125"),
+        )
+        assert classification.category is ExternalCloseCategory.MANUAL_EXTERNAL_CLOSE
+        assert classification.cause is ExternalCloseCause.MANUAL
+        assert classification.trade_id == t2
+    finally:
+        await stack.db.close()
