@@ -91,6 +91,24 @@ class DeltaDispatcher:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await worker
 
+    async def wait_idle(self, *, timeout_s: float = 10.0) -> None:
+        """Await completion of all queued and in-flight deltas without dropping pending work."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout_s, 0.01)
+        while True:
+            worker = self._worker
+            if (worker is None or worker.done()) and self._pending is None:
+                return
+            if worker is None or worker.done():
+                if self._closed:
+                    return
+                self._worker = asyncio.create_task(self._run())
+                worker = self._worker
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError("timed out waiting for master delta dispatcher")
+            await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
+
     async def _run(self) -> None:
         while self._pending is not None and not self._closed:
             generation, symbols, state = self._pending
@@ -459,6 +477,15 @@ async def ingest_loop(app: Any) -> None:
 
 
 async def on_delta(app: Any, delta: Any) -> None:
+    is_bridge = getattr(app, "_is_signal_bridge_mode", None)
+    if callable(is_bridge) and is_bridge():
+        shadow = getattr(app, "shadow_exchange", None)
+        if shadow is not None:
+            for position in delta.state.positions.values():
+                if position.mark_price > 0:
+                    shadow.set_market_price(position.mark_price)
+        await app.coordinator.on_master_delta(delta)
+        return
     try:
         await app.projector.refresh_mark_prices(
             app.master_client,
@@ -518,7 +545,9 @@ async def sweep_snapshot_scope(app: Any) -> set[str] | None:
     except Exception as exc:  # noqa: BLE001 - fail closed to authoritative
         log.warning("sweep scope unreadable (%s); using all-symbol snapshot", error_category(exc))
         return None
-    master_symbols = [str(key.symbol) for key in app.projector.state.positions]
+    master_state_fn = getattr(app, "_master_state", None)
+    master_state = master_state_fn() if callable(master_state_fn) else app.projector.state
+    master_symbols = [str(key.symbol) for key in master_state.positions]
     episode_symbols = [str(row["symbol"]) for row in open_rows]
     snapshots = getattr(app, "follower_snapshots", None)
     active_fn = getattr(snapshots, "active_symbols", None)
@@ -573,7 +602,14 @@ async def sweep_hold_reason(app: Any, report: Any) -> str | None:
         evaluated = set(getattr(report, "per_account", None) or {})
         if {fr.account_id for fr in app.followers} - evaluated:
             return "incomplete-follower-report"
-        if app.projector.dirty_symbols:
+        is_bridge = getattr(app, "_is_signal_bridge_mode", None)
+        if callable(is_bridge) and is_bridge():
+            bridge_source = getattr(app, "bridge_source", None)
+            if bridge_source is None or not bridge_source.has_initial_state:
+                return "bridge-awaiting-initial-state"
+            if not bridge_source.is_fresh():
+                return "bridge-stale"
+        elif app.projector.dirty_symbols:
             shown = ",".join(sorted(safe_fragment(s) for s in app.projector.dirty_symbols)[:5])
             return f"master-dirty:{shown}"
         in_flight = await app.commands.in_flight()
@@ -617,6 +653,31 @@ async def periodic_sweep(app: Any, *, default_resnapshot_every: int) -> None:
                     )
                 ),
             )
+            is_bridge = getattr(app, "_is_signal_bridge_mode", None)
+            if callable(is_bridge) and is_bridge():
+                check_bridge = getattr(app, "_check_bridge_health", None)
+                if callable(check_bridge):
+                    await check_bridge()
+                bridge_source = getattr(app, "bridge_source", None)
+                if bridge_source is None or not bridge_source.has_initial_state:
+                    continue
+                app._sync_shadow_marks()
+                scope = (
+                    None
+                    if sweep_count % resnapshot_every == 0
+                    else await app._sweep_snapshot_scope()
+                )
+                report = await app.reconciler.reconcile(
+                    bridge_source.state.snapshot_copy(), reason="sweep", snapshot_scope=scope
+                )
+                await app._record_sweep_failures(report)
+                hold_reason = await app._sweep_hold_reason(report)
+                if hold_reason is None:
+                    await app.settings.clear_degraded()
+                    app._publish_system_state_change()
+                else:
+                    log.info("sweep holds degraded (%s)", hold_reason)
+                continue
             if (
                 not app._stream_connected
                 or app.projector.dirty_symbols
