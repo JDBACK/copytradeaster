@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 import httpx
@@ -15,6 +16,8 @@ from copytradeaster.aster.rate_limits import RateLimits
 from copytradeaster.aster.shadow import ShadowExchange
 from copytradeaster.aster.trading_api import AsterClient
 from copytradeaster.aster.user_stream import UserStream
+from copytradeaster.bridge.server import SignalBridgeServer
+from copytradeaster.bridge.source import SignalBridgeSource
 from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
 from copytradeaster.logging_utils import (
@@ -24,7 +27,7 @@ from copytradeaster.logging_utils import (
     safe_fragment,
     setup_logging,
 )
-from copytradeaster.master.projector import MasterDelta, MasterProjector
+from copytradeaster.master.projector import MasterDelta, MasterProjector, MasterState
 from copytradeaster.metrics import EngineMetrics
 from copytradeaster.notifications.console import ConsoleNotifier
 from copytradeaster.notifications.formatter import format_confirmed_action
@@ -86,7 +89,7 @@ from copytradeaster.trading.master_boundary import (
     sweep_snapshot_scope,
     unsettled_for,
 )
-from copytradeaster.trading.reconciler import Reconciler
+from copytradeaster.trading.reconciler import Reconciler, ReconcileReport
 from copytradeaster.trading.registry import FollowerRegistry
 from copytradeaster.trading.snapshots import FollowerSnapshotStore
 
@@ -102,12 +105,34 @@ STREAM_READY_TIMEOUT_S = 30.0
 BOOT_CONCURRENCY = 12
 HTTP_MAX_CONNECTIONS = 150
 HTTP_MAX_KEEPALIVE_CONNECTIONS = 64
+BRIDGE_CATALOG_ACCOUNT = "__bridge_catalog__"
 
 # Backward-compatible private aliases.
 _safe_fragment = safe_fragment
 _error_category = error_category
 _disable_core_dumps = disable_core_dumps
 _check_mainnet_file_hygiene = check_mainnet_file_hygiene
+
+
+class _BridgeCatalogClient:
+    """Resolve signed leverageBracket probes through an active follower in signal_bridge mode."""
+
+    def __init__(self, app: App) -> None:
+        self._app = app
+
+    async def leverage_bracket(self, _account_id: str, symbol: str):
+        followers = self._app.follower_registry.snapshot()
+        ordered = sorted(followers, key=lambda fr: 0 if fr.execution_mode == "REAL" else 1)
+        if not ordered:
+            raise KeyError("no follower account available for leverage catalog")
+        last_exc: Exception | None = None
+        for fr in ordered:
+            try:
+                return await fr.client.leverage_bracket(fr.account_id, symbol)
+            except Exception as exc:  # noqa: BLE001 - try next available follower
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
 
 class App:
@@ -117,6 +142,8 @@ class App:
         notifier: Notifier | NotificationCallback | None = None,
         *,
         db: Database | None = None,
+        bridge_port: int | None = None,
+        bridge_clock: Callable[[], float] | None = None,
     ) -> None:
         self.cfg = cfg
         self.notifier = as_notifier(notifier if notifier is not None else ConsoleNotifier())
@@ -190,11 +217,34 @@ class App:
             self._on_projector_delta,
             on_critical=self._on_master_critical,
         )
+        is_bridge = cfg.master_source == "signal_bridge"
+        self.bridge_source: SignalBridgeSource | None = None
+        self.bridge_server: SignalBridgeServer | None = None
+        if is_bridge:
+            bridge_token = cfg.bridge_token_value()
+            if cfg.position_mode != "HEDGE":
+                raise ValueError("CT_MASTER_SOURCE=signal_bridge requires CT_POSITION_MODE=HEDGE")
+            self.bridge_source = SignalBridgeSource(
+                trades=self.trades,
+                on_delta=self._on_bridge_delta,
+                stale_seconds=float(cfg.bridge_stale_seconds),
+                on_state_change=self._sync_bridge_state_to_projector,
+                on_contact=self._on_bridge_contact,
+                clock=bridge_clock or time.monotonic,
+            )
+            self.bridge_server = SignalBridgeServer(
+                self.bridge_source,
+                token=bridge_token,
+                host=cfg.bridge_bind_host,
+                port=cfg.bridge_port if bridge_port is None else bridge_port,
+            )
+        elif cfg.bridge_enabled:
+            log.warning("CT_BRIDGE_ENABLED=true is ignored while CT_MASTER_SOURCE=aster_ws")
         self.leverage = LeverageManager(
-            client_for=self._client_for,
+            client_for=self._leverage_client_for if is_bridge else self._client_for,
             symbols=tuple(s for s in cfg.symbol_whitelist if s != "*"),
             accounts=self._real_follower_ids,
-            catalog_account="main",
+            catalog_account=BRIDGE_CATALOG_ACCOUNT if is_bridge else "main",
             mutation_context=self.executor.mutation_context,
             operator_max_leverage=cfg.operator_max_leverage,
         )
@@ -209,6 +259,7 @@ class App:
             symbol_whitelist=cfg.symbol_whitelist,
             fee_buffer_pct=cfg.fee_buffer_pct,
             working_type=cfg.working_type,
+            stale_master_ms=(cfg.bridge_stale_seconds * 1000 if is_bridge else 5000),
             notifier=self.notifier,
             basis=self.basis,
             snapshot_symbols=set(cfg.follower_snapshot_symbols) or None,
@@ -246,6 +297,9 @@ class App:
         self._heartbeat_task: asyncio.Task | None = None
         self._stream_task: asyncio.Task | None = None
         self._leverage_task: asyncio.Task | None = None
+        self._bridge_watchdog_task: asyncio.Task | None = None
+        self._bridge_watchdog_interval_s = min(max(cfg.bridge_stale_seconds / 3.0, 0.2), 5.0)
+        self._bridge_stale_notified = False
         self._filters_cache: dict = {}
         self._ready = False
         self._stream_connect_count = 0
@@ -272,6 +326,20 @@ class App:
             fr.account_id for fr in self.follower_registry.snapshot() if fr.execution_mode == "REAL"
         ]
 
+    def _is_signal_bridge_mode(self) -> bool:
+        return getattr(getattr(self, "cfg", None), "master_source", "aster_ws") == "signal_bridge"
+
+    def _master_state(self) -> MasterState:
+        source = getattr(self, "bridge_source", None)
+        if self._is_signal_bridge_mode() and source is not None:
+            return source.state
+        return self.projector.state
+
+    def _leverage_client_for(self, account_id: str):
+        if account_id == BRIDGE_CATALOG_ACCOUNT:
+            return _BridgeCatalogClient(self)
+        return self._client_for(account_id)
+
     def _client_for(self, account_id: str) -> AsterClient:
         """Fail closed: an unknown account must NEVER route to the master."""
         if account_id == "main":
@@ -285,6 +353,14 @@ class App:
         return self._filters_cache
 
     def _master_entry_admitted(self) -> bool:
+        if self._is_signal_bridge_mode():
+            source = getattr(self, "bridge_source", None)
+            return (
+                self._entry_admission_ready
+                and len(self._real_follower_ids()) <= self.cfg.max_followers
+                and source is not None
+                and source.is_fresh()
+            )
         return (
             self._entry_admission_ready
             and len(self._real_follower_ids()) <= self.cfg.max_followers
@@ -359,7 +435,12 @@ class App:
         from copytradeaster.onboarding.preflight import run_mainnet_preflight
 
         cfg = self.cfg
-        for account_id in ["main", *self._real_follower_ids()]:
+        account_ids = (
+            list(self._real_follower_ids())
+            if self._is_signal_bridge_mode()
+            else ["main", *self._real_follower_ids()]
+        )
+        for account_id in account_ids:
             identity = self.credentials.identity(account_id)
             account = await self.db.fetchone("SELECT * FROM accounts WHERE id=?", (account_id,))
             builder = (
@@ -394,29 +475,32 @@ class App:
     async def _bootstrap_position_modes(self) -> None:
         cfg = self.cfg
         want_hedge = cfg.position_mode == "HEDGE"
-        mode_is_hedge: bool | None = None
-        try:
-            mode_is_hedge = await self.master_client.get_position_mode("main")
-        except Exception as exc:  # noqa: BLE001 - Testnet may fail account config reads
-            if cfg.network_profile.is_mainnet:
-                raise RuntimeError("mainnet master position mode unreadable") from exc
-            category = error_category(exc)
-            log.warning("master position mode unavailable (%s); continuing fail-closed", category)
-            await self._emit_notification(
-                event_key=f"warning:position-mode:main:{self._notification_token}:{category}",
-                kind="engine.position_mode",
-                severity=NotificationSeverity.WARN,
-                account_id="main",
-                text=(
-                    "Не удалось проверить режим позиции master; торговые команды с "
-                    f"несовместимым режимом будут отклонены биржей (категория: {category})."
-                ),
-            )
-        if mode_is_hedge is not None and mode_is_hedge != want_hedge:
-            if cfg.network_profile.is_mainnet:
-                raise RuntimeError("mainnet master position mode changed after preflight")
-            log.warning("position mode mismatch on master - setting %s", cfg.position_mode)
-            await self.master_client.set_position_mode("main", want_hedge)
+        if not self._is_signal_bridge_mode():
+            mode_is_hedge: bool | None = None
+            try:
+                mode_is_hedge = await self.master_client.get_position_mode("main")
+            except Exception as exc:  # noqa: BLE001 - Testnet may fail account config reads
+                if cfg.network_profile.is_mainnet:
+                    raise RuntimeError("mainnet master position mode unreadable") from exc
+                category = error_category(exc)
+                log.warning(
+                    "master position mode unavailable (%s); continuing fail-closed", category
+                )
+                await self._emit_notification(
+                    event_key=f"warning:position-mode:main:{self._notification_token}:{category}",
+                    kind="engine.position_mode",
+                    severity=NotificationSeverity.WARN,
+                    account_id="main",
+                    text=(
+                        "Не удалось проверить режим позиции master; торговые команды с "
+                        f"несовместимым режимом будут отклонены биржей (категория: {category})."
+                    ),
+                )
+            if mode_is_hedge is not None and mode_is_hedge != want_hedge:
+                if cfg.network_profile.is_mainnet:
+                    raise RuntimeError("mainnet master position mode changed after preflight")
+                log.warning("position mode mismatch on master - setting %s", cfg.position_mode)
+                await self.master_client.set_position_mode("main", want_hedge)
 
         real_followers = [fr for fr in self.followers if fr.execution_mode != "SHADOW"]
         if not real_followers:
@@ -525,6 +609,24 @@ class App:
         await self._bootstrap_position_modes()
         exchange_info = await self.master_client.exchange_info(force=True)
         self._filters_cache = exchange_info.tradable_filters()
+        if self._is_signal_bridge_mode():
+            try:
+                await self.leverage.refresh_catalog()
+            except Exception as exc:  # noqa: BLE001 - worker retries; entries stay gated
+                log.warning("initial leverage catalog refresh failed: %s", error_category(exc))
+            self._leverage_task = asyncio.create_task(self.leverage.run(self.stop_event))
+            await self._set_master_not_ready("bridge-awaiting-initial-state")
+            if self.bridge_server is None:
+                raise RuntimeError("Signal Bridge server was not initialized")
+            await self.bridge_server.start()
+            self._bridge_watchdog_task = asyncio.create_task(self._bridge_watchdog_loop())
+            self._sweep_task = asyncio.create_task(self._periodic_sweep())
+            log.info(
+                "signal bridge boot complete (close-only until first master-state; url=%s)",
+                self.bridge_server.base_url,
+            )
+            return
+
         await self.projector.rebuild_full(self.master_client, "main")
         self._sync_shadow_marks()
 
@@ -621,6 +723,9 @@ class App:
             stop_event = getattr(self, "stop_event", None)
             if stop_event is not None:
                 stop_event.set()
+            bridge_server = getattr(self, "bridge_server", None)
+            if bridge_server is not None:
+                await self._bounded("bridge-server-stop", bridge_server.stop())
             dispatcher = getattr(self, "_delta_dispatcher", None)
             if dispatcher is not None:
                 await self._bounded(
@@ -637,6 +742,7 @@ class App:
                 )
 
             task_names = (
+                "_bridge_watchdog_task",
                 "_sweep_task",
                 "_ingest_task",
                 "_heartbeat_task",
@@ -766,6 +872,100 @@ class App:
             return
         await self._on_delta(delta)
 
+    def _sync_bridge_state_to_projector(self, state: MasterState) -> None:
+        projector = getattr(self, "projector", None)
+        if projector is not None:
+            projector.state = state
+
+    async def _on_bridge_contact(self, is_initial: bool, recovered: bool) -> None:
+        if self.stop_event.is_set():
+            return
+        source = getattr(self, "bridge_source", None)
+        if source is None or not source.is_fresh():
+            return
+        was_ready = self._ready
+        self._entry_admission_ready = True
+        self._ready = True
+        self._bridge_stale_notified = False
+        await self.settings.set_flag("ready", "true")
+        degraded_reason = str(await self.settings.get_flag("degraded_reason") or "")
+        if not degraded_reason or degraded_reason.startswith("bridge-"):
+            await self.settings.clear_degraded()
+        self._publish_system_state_change()
+        if not was_ready or is_initial or recovered:
+            await self._emit_notification(
+                event_key=(
+                    f"app:{self._notification_token}:bridge-ready:"
+                    f"{safe_fragment(source.epoch, 'init')}:{source.last_seq}"
+                ),
+                kind="engine.ready",
+                severity=NotificationSeverity.INFO,
+                text="Движок готов к работе (Signal Bridge активен).",
+            )
+            log.info(
+                "READY signal_bridge epoch=%s seq=%d active_positions=%d",
+                source.epoch,
+                source.last_seq,
+                source.active_position_count(),
+            )
+
+    async def _on_bridge_delta(self, delta: MasterDelta) -> None:
+        if self.stop_event.is_set():
+            return
+        dispatcher = getattr(self, "_delta_dispatcher", None)
+        if dispatcher is not None:
+            dispatcher.enqueue(delta)
+            return
+        await self._on_delta(delta)
+
+    async def _check_bridge_health(self) -> bool:
+        source = getattr(self, "bridge_source", None)
+        if source is None:
+            return False
+        if not source.is_fresh():
+            reason = (
+                "bridge-awaiting-initial-state" if not source.has_initial_state else "bridge-stale"
+            )
+            if self._ready or self._entry_admission_ready:
+                log.warning("signal bridge stale (%s); switching to close-only", reason)
+                await self._set_master_not_ready(reason)
+                self._publish_system_state_change()
+                if not self._bridge_stale_notified:
+                    self._bridge_stale_notified = True
+                    await self._emit_notification(
+                        event_key=(
+                            f"degraded:{reason}:{self._notification_token}:"
+                            f"{safe_fragment(source.epoch, 'none')}:{source.last_seq}"
+                        ),
+                        kind="engine.degraded",
+                        severity=NotificationSeverity.WARN,
+                        text=(
+                            "Signal Bridge не отвечает; новые входы заблокированы "
+                            "(режим close-only) до восстановления heartbeat."
+                        ),
+                    )
+            return False
+        return True
+
+    async def _bridge_watchdog_loop(self) -> None:
+        interval = max(float(getattr(self, "_bridge_watchdog_interval_s", 1.0)), 0.05)
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            try:
+                await self._check_bridge_health()
+            except Exception as exc:  # noqa: BLE001 - keep watchdog alive
+                log.error("signal bridge watchdog error: %s", error_category(exc))
+
+    async def wait_master_deltas(self, timeout_s: float = 10.0) -> None:
+        """Wait for all queued and in-flight master deltas to finish executing."""
+        dispatcher = getattr(self, "_delta_dispatcher", None)
+        if dispatcher is not None:
+            await dispatcher.wait_idle(timeout_s=timeout_s)
+
     async def drain_master_deltas(self) -> None:
         """Drain and fence queued/in-flight master WS delta dispatches (Seam E)."""
         dispatcher = getattr(self, "_delta_dispatcher", None)
@@ -811,13 +1011,18 @@ class App:
 
     def _sync_shadow_marks(self) -> None:
         exchange = getattr(self, "shadow_exchange", None)
-        state = getattr(getattr(self, "projector", None), "state", None)
+        state = (
+            self._master_state()
+            if getattr(self, "projector", None) is not None
+            or getattr(self, "bridge_source", None) is not None
+            else None
+        )
         positions = getattr(state, "positions", None) or {}
         if exchange is None or not positions:
             return
         for position in positions.values():
             mark = getattr(position, "mark_price", None)
-            if mark is None:
+            if mark is None or mark <= 0:
                 continue
             exchange.set_market_price(mark)
 
@@ -899,8 +1104,12 @@ class App:
     async def reconcile_follower(self, account_id: str, reason: str = "application"):
         if self.follower_registry.get(account_id) is None:
             raise KeyError(f"follower runtime {account_id!r} not found")
+        if self._is_signal_bridge_mode() and (
+            self.bridge_source is None or not self.bridge_source.has_initial_state
+        ):
+            return ReconcileReport(per_account={account_id: 0}, authoritative=False)
         return await self.reconciler.reconcile(
-            self.projector.state,
+            self._master_state().snapshot_copy(),
             account_ids=[account_id],
             reason=reason,
         )

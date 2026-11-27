@@ -378,6 +378,7 @@ class Stage2Process:
         self.telegram: Stage2TelegramRuntime | None = None
         self.miniapp: Any | None = None
         self.miniapp_live: Any | None = None
+        self.bridge_server: Any | None = None
         self.worker: Stage2OutboxWorker | None = None
         self.notifier: Notifier | None = None
         self._worker_started = False
@@ -452,6 +453,9 @@ class Stage2Process:
             # App owns the shared DB close after all workers have drained.  It
             # must be READY/started before Telegram can begin polling.
             await self.app.start()
+            self.bridge_server = getattr(self.app, "bridge_server", None)
+            if self.bridge_server is not None and getattr(self.bridge_server, "is_running", False):
+                logger.info("signal bridge active on %s", self.bridge_server.base_url)
             if self.settings.miniapp_enabled:
                 from copytradeaster.miniapp.live import MiniAppLiveRuntime
 
@@ -611,6 +615,7 @@ class Stage2Process:
                     errors.append(exc)
                 finally:
                     self._app_stopped = True
+                    self.bridge_server = None
 
             if telegram is not None and not self._bot_session_closed:
                 try:
