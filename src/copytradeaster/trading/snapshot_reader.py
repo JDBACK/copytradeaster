@@ -124,12 +124,16 @@ async def read_follower_snapshot(
     positions: dict[PositionKey, PositionState] = {}
     leverages_by_symbol: dict[str, set[int]] = {}
     margins_by_symbol: dict[str, set[str | None]] = {}
+    symbol_mark_prices: dict[str, Decimal] = {}
     for p in risk_rows:
         lev = int(p.leverage)
         margin_type = normalize_margin_type(getattr(p, "margin_type", None))
         margins_by_symbol.setdefault(p.symbol, set()).add(margin_type)
         if lev > 0:
             leverages_by_symbol.setdefault(p.symbol, set()).add(lev)
+        mark_val = getattr(p, "mark_price", None)
+        if mark_val is not None and mark_val > 0:
+            symbol_mark_prices[p.symbol] = mark_val
         key = PositionKey(symbol=p.symbol, pos_side=p.position_side)
         leg_orders = [
             o
@@ -213,6 +217,7 @@ async def read_follower_snapshot(
         positions=positions,
         symbol_leverages=symbol_leverages,
         symbol_margin_types=symbol_margin_types,
+        symbol_mark_prices=symbol_mark_prices,
         open_orders=[o.model_dump() for o in orders],
     )
     if snapshot_observer is not None:

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Final
 
 from copytradeaster.domain.models import (
@@ -127,6 +127,22 @@ class _SeqIds:
 
 def _qty_equal(a: Decimal, b: Decimal, step: Decimal) -> bool:
     return abs(a - b) < step
+
+
+def quantize_price_to_tick(
+    price: Decimal,
+    tick: Decimal,
+    *,
+    round_up: bool = False,
+) -> Decimal:
+    """Snap a positive price onto the exchange tick_size grid without crossing the trigger side."""
+    if tick <= 0:
+        return price
+    rounding = ROUND_CEILING if round_up else ROUND_FLOOR
+    steps = (price / tick).to_integral_value(rounding=rounding)
+    if steps <= 0:
+        return tick
+    return steps * tick
 
 
 def _level_equal(a: Decimal | None, b: Decimal | None, tick: Decimal) -> bool:
@@ -364,6 +380,9 @@ def _plan_for_target(
             continue
         order_type = target.stop_type if kind == ActionKind.PLACE_STOP else target.tp_type
         close_side = _close_side(pos_side, qty_sign)
+        is_stop = kind == ActionKind.PLACE_STOP
+        round_up = (close_side == Side.BUY) if is_stop else (close_side == Side.SELL)
+        wanted_level = quantize_price_to_tick(wanted_level, filters.tick_size, round_up=round_up)
         if _protection_matches(
             current,
             order_type=order_type,
@@ -547,4 +566,4 @@ def build_plan(
     return ExecutionPlan(account_id=target.account_id, trade_id=None, actions=actions)
 
 
-__all__ = ["build_plan"]
+__all__ = ["build_plan", "quantize_price_to_tick"]

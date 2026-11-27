@@ -224,6 +224,7 @@ class AccountState(_DecimalStrict):
     equity_usdt: Decimal | None = None
     # positionRisk includes flat rows. Conflicting HEDGE rows are omitted.
     symbol_margin_types: dict[str, str] = field(default_factory=dict)
+    symbol_mark_prices: dict[str, Decimal] = field(default_factory=dict)
 
     _DECIMAL_FIELDS: ClassVar[tuple[str, ...]] = ("available_usdt", "equity_usdt")
 

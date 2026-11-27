@@ -42,6 +42,7 @@ from copytradeaster.risk.engine import (
 )
 from copytradeaster.storage.repositories import SyncBasisRepo
 from copytradeaster.trading.leverage import LeverageManager
+from copytradeaster.trading.planner import quantize_price_to_tick
 
 log = get_logger(__name__)
 
@@ -128,23 +129,36 @@ def is_short_leg(pos: PositionState) -> bool:
     return pos.key.pos_side == PosSide.SHORT or (pos.key.pos_side == PosSide.BOTH and pos.qty < 0)
 
 
-def stop_usable(master_pos: PositionState, stop: Decimal | None) -> bool:
-    """Usable = sits on the protective side of the CURRENT market price."""
+def stop_usable(
+    master_pos: PositionState,
+    stop: Decimal | None,
+    *,
+    venue_mark_price: Decimal | None = None,
+) -> bool:
+    """Usable = sits on the protective side of BOTH leader and venue market prices."""
     if stop is None:
         return False
     reference = master_pos.mark_price if master_pos.mark_price > 0 else master_pos.entry_price
     if reference <= 0:
         return False
     if is_short_leg(master_pos):
-        return stop > reference
-    return stop < reference
+        return stop > reference and not (
+            venue_mark_price is not None and venue_mark_price > 0 and stop <= venue_mark_price
+        )
+    return stop < reference and not (
+        venue_mark_price is not None and venue_mark_price > 0 and stop >= venue_mark_price
+    )
 
 
 def effective_stop(
-    master_pos: PositionState, master_stop: Decimal | None, follower_pos: PositionState
+    master_pos: PositionState,
+    master_stop: Decimal | None,
+    follower_pos: PositionState,
+    *,
+    venue_mark_price: Decimal | None = None,
 ) -> tuple[Decimal | None, str]:
     """Stop level to size against: master's when usable, else the follower's own stop."""
-    if stop_usable(master_pos, master_stop):
+    if stop_usable(master_pos, master_stop, venue_mark_price=venue_mark_price):
         return master_stop, master_pos.stop.type if master_pos.stop else "STOP_MARKET"
     if follower_pos.stop is not None:
         return follower_pos.stop.stop_price, follower_pos.stop.type
@@ -158,15 +172,92 @@ def target_stop_for_existing(
     follower_pos: PositionState,
     *,
     allow_naked: bool = False,
+    venue_mark_price: Decimal | None = None,
 ) -> tuple[Decimal | None, str]:
     """Protection policy for an existing follower position (safety-first)."""
-    if stop_usable(master_pos, master_stop):
+    if stop_usable(master_pos, master_stop, venue_mark_price=venue_mark_price):
         return master_stop, master_stop_type
     if allow_naked and master_stop is None:
         return None, master_stop_type
     if follower_pos.stop is not None:
         return follower_pos.stop.stop_price, follower_pos.stop.type
     return None, master_stop_type
+
+
+def _venue_mark_price(
+    ctx: TargetBuildContext, key: PositionKey, follower_pos: PositionState | None
+) -> Decimal | None:
+    if follower_pos is not None and follower_pos.mark_price > 0:
+        return follower_pos.mark_price
+    mark = ctx.actual.symbol_mark_prices.get(key.symbol)
+    if mark is not None and mark > 0:
+        return mark
+    return None
+
+
+def _quantized_master_protections(
+    master_pos: PositionState, filters: SymbolFilters | None
+) -> tuple[Decimal | None, Decimal | None]:
+    raw_stop = master_pos.stop.stop_price if master_pos.stop else None
+    raw_tp = master_pos.take_profit.stop_price if master_pos.take_profit else None
+    if filters is None or filters.tick_size <= 0:
+        return raw_stop, raw_tp
+    short = is_short_leg(master_pos)
+    q_stop = (
+        quantize_price_to_tick(raw_stop, filters.tick_size, round_up=short)
+        if raw_stop is not None
+        else None
+    )
+    q_tp = (
+        quantize_price_to_tick(raw_tp, filters.tick_size, round_up=not short)
+        if raw_tp is not None
+        else None
+    )
+    return q_stop, q_tp
+
+
+def _parity_margin_per_unit(
+    master_pos: PositionState,
+    *,
+    expected_price: Decimal,
+    actual_leverage: int,
+    desired_leverage: int,
+    master_margin_type: str | None,
+) -> Decimal:
+    base_per_unit = (
+        expected_price / Decimal(actual_leverage)
+        if expected_price > 0 and actual_leverage > 0
+        else Decimal(0)
+    )
+    if master_margin_type != "ISOLATED":
+        return base_per_unit
+    leader_collateral = isolated_collateral(master_pos)
+    leader_abs = abs(master_pos.qty)
+    leader_base = (
+        leader_abs * master_pos.entry_price / Decimal(desired_leverage)
+        if leader_abs > 0 and master_pos.entry_price > 0 and desired_leverage > 0
+        else None
+    )
+    if (
+        leader_collateral is None
+        or leader_collateral <= 0
+        or leader_base is None
+        or leader_base <= 0
+        or leader_abs <= 0
+    ):
+        return base_per_unit
+    entry_offset_per_unit = Decimal(0)
+    if master_pos.entry_price > 0 and expected_price > 0:
+        side_sign = Decimal(-1) if is_short_leg(master_pos) else Decimal(1)
+        entry_offset_per_unit = max(
+            Decimal(0), side_sign * (expected_price - master_pos.entry_price)
+        )
+    if actual_leverage == desired_leverage:
+        parity = (leader_collateral / leader_abs) + entry_offset_per_unit
+    else:
+        leader_factor = max(Decimal(1), leader_collateral / leader_base)
+        parity = base_per_unit * leader_factor + entry_offset_per_unit
+    return max(base_per_unit, parity)
 
 
 def symbol_allowed(
@@ -258,22 +349,44 @@ class TargetBuildContext:
     deposit_share_margin_cap: Decimal = DEFAULT_DEPOSIT_SHARE_MARGIN_CAP
     margin_sync_min_delta_usdt: Decimal = Decimal("1.0")
     remaining_margin_budget: Decimal | None = None
+    unsafe_entry_skip_reason: (
+        Callable[[str, PositionKey, Decimal | None], Awaitable[SkipReason | None]] | None
+    ) = None
 
 
 async def _resolve_deposit_share_leverage(
-    ctx: TargetBuildContext, symbol: str, master_pos: PositionState
+    ctx: TargetBuildContext,
+    symbol: str,
+    master_pos: PositionState,
+    *,
+    notional: Decimal | None = None,
 ) -> tuple[int | None, int | None]:
-    """Resolve actual leverage (clamped to venue/operator max) for Deposit Share mode."""
+    """Resolve actual leverage (clamped to notional-tier venue/operator max) for Deposit Share."""
     desired = master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
     venue_max: int | None = None
     if ctx.leverage is not None:
         ensure = getattr(ctx.leverage, "ensure_symbol_max_leverage", None)
         if callable(ensure):
-            venue_max = await ensure(symbol)
-        else:
-            venue_max = (
-                ctx.leverage.venue_max(symbol) if hasattr(ctx.leverage, "venue_max") else None
-            )
+            if notional is not None and isinstance(ctx.leverage, LeverageManager):
+                venue_max = await ensure(symbol, notional=notional)
+            else:
+                try:
+                    venue_max = (
+                        await ensure(symbol, notional=notional)
+                        if notional is not None
+                        else await ensure(symbol)
+                    )
+                except TypeError:
+                    venue_max = await ensure(symbol)
+        elif hasattr(ctx.leverage, "venue_max"):
+            try:
+                venue_max = (
+                    ctx.leverage.venue_max(symbol, notional=notional)
+                    if notional is not None
+                    else ctx.leverage.venue_max(symbol)
+                )
+            except TypeError:
+                venue_max = ctx.leverage.venue_max(symbol)
         if venue_max is None and ctx.leverage.is_ready(ctx.account_id, symbol):
             venue_max = ctx.leverage.confirmed(ctx.account_id, symbol)
         if venue_max is None:
@@ -422,12 +535,30 @@ async def _compute_fresh_entry_target(
             )
         return orphan_target, await ctx.skip_record(key, SkipReason.MARGIN_TYPE_MISMATCH)
 
-    master_stop = master_pos.stop.stop_price if master_pos.stop else None
-    master_tp = master_pos.take_profit.stop_price if master_pos.take_profit else None
+    filters = filters_for(ctx.filters_by_symbol, key.symbol)
+    master_stop, master_tp = _quantized_master_protections(master_pos, filters)
     master_stop_type = master_pos.stop.type if master_pos.stop else "STOP_MARKET"
     master_tp_type = master_pos.take_profit.type if master_pos.take_profit else "TAKE_PROFIT_MARKET"
 
-    has_usable_stop = stop_usable(master_pos, master_stop)
+    venue_mark = _venue_mark_price(ctx, key, follower_pos)
+    if venue_mark is None and master_stop is not None and ctx.client is not None:
+        mark_prices_fn = getattr(ctx.client, "mark_prices", None)
+        if callable(mark_prices_fn):
+            try:
+                fetched_marks = await mark_prices_fn((key.symbol,))
+                if isinstance(fetched_marks, dict):
+                    candidate_mark = fetched_marks.get(key.symbol)
+                    if isinstance(candidate_mark, Decimal) and candidate_mark > 0:
+                        venue_mark = candidate_mark
+            except Exception:  # noqa: BLE001 - best-effort quote check
+                pass
+
+    has_usable_stop = stop_usable(master_pos, master_stop, venue_mark_price=venue_mark)
+    if ctx.unsafe_entry_skip_reason is not None:
+        latched_reason = await ctx.unsafe_entry_skip_reason(ctx.account_id, key, master_stop)
+        if latched_reason is not None:
+            return None, await ctx.skip_record(key, latched_reason)
+
     if ctx.sizing_mode == "deposit_share":
         if not has_usable_stop and not ctx.allow_naked_positions:
             return None, await ctx.skip_record(key, SkipReason.NO_STOP)
@@ -439,7 +570,7 @@ async def _compute_fresh_entry_target(
             and deviation_exceeded(master_pos.entry_price, expected, ctx.policy)
         ):
             return None, await ctx.skip_record(key, SkipReason.ENTRY_DEVIATION)
-        if not ctx.master_fresh:
+        if not ctx.master_fresh or not ctx.master.stream_is_live:
             return None, await ctx.skip_record(key, SkipReason.STALE_MASTER)
         if await ctx.ended_by_own_protective(ctx.account_id, key):
             return None, await ctx.skip_record(key, SkipReason.OWN_PROTECTIVE_FILLED)
@@ -451,7 +582,17 @@ async def _compute_fresh_entry_target(
             return None, await ctx.skip_record(key, SkipReason.PAUSED)
 
         share = resolve_deposit_share(ctx.master, master_pos)
-        if share is None:
+        leader_collateral = isolated_collateral(master_pos)
+        if (
+            share is None
+            or share > Decimal("1")
+            or (
+                leader_collateral is not None
+                and ctx.master.equity_usdt is not None
+                and ctx.master.equity_usdt > 0
+                and leader_collateral > ctx.master.equity_usdt
+            )
+        ):
             return None, await ctx.skip_record(key, SkipReason.INSUFFICIENT_MARGIN)
 
         actual_leverage, venue_max = await _resolve_deposit_share_leverage(
@@ -468,70 +609,99 @@ async def _compute_fresh_entry_target(
         desired_leverage = (
             master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
         )
-        filters = filters_for(ctx.filters_by_symbol, key.symbol)
-        leader_collateral = isolated_collateral(master_pos)
         leader_base = (
             abs(master_pos.qty) * master_pos.entry_price / Decimal(desired_leverage)
             if abs(master_pos.qty) > 0 and master_pos.entry_price > 0 and desired_leverage > 0
             else None
         )
-        if (
-            leader_collateral is not None
-            and leader_collateral > 0
-            and leader_base is not None
-            and leader_base > 0
-            and ctx.master.equity_usdt is not None
-            and ctx.master.equity_usdt > 0
-        ):
-            # Exact 1:1 exposure scaling from leader qty * (follower_equity / master_equity)
-            # * (actual_leverage / desired_leverage), avoiding quantized deposit_share
-            # round-trip truncation and preventing defensive extra margin from inflating qty.
-            follower_eq = follower_equity_usdt(ctx.actual)
-            if follower_eq <= 0 or budget <= 0:
-                decision = QtyDecision(None, SkipReason.INSUFFICIENT_MARGIN)
-            elif expected <= 0:
-                decision = QtyDecision(None, SkipReason.BELOW_MIN_QTY)
-            else:
-                raw_qty = (abs(master_pos.qty) * follower_eq * Decimal(actual_leverage)) / (
+
+        def _size_entry(lev: int, vmax: int | None) -> tuple[QtyDecision, Decimal]:
+            req_margin_per_unit = _parity_margin_per_unit(
+                master_pos,
+                expected_price=expected,
+                actual_leverage=lev,
+                desired_leverage=desired_leverage,
+                master_margin_type=master_margin_type,
+            )
+            if (
+                leader_collateral is not None
+                and leader_collateral > 0
+                and leader_base is not None
+                and leader_base > 0
+                and ctx.master.equity_usdt is not None
+                and ctx.master.equity_usdt > 0
+            ):
+                # Exact 1:1 exposure scaling from leader qty * (follower_equity / master_equity)
+                # * (actual_leverage / desired_leverage), budgeting full liquidation-parity
+                # collateral per unit so tight balances or Hedge Mode legs never starve parity.
+                follower_eq = follower_equity_usdt(ctx.actual)
+                if follower_eq <= 0 or budget <= 0:
+                    return QtyDecision(None, SkipReason.INSUFFICIENT_MARGIN), req_margin_per_unit
+                if expected <= 0:
+                    return QtyDecision(None, SkipReason.BELOW_MIN_QTY), req_margin_per_unit
+                raw_qty = (abs(master_pos.qty) * follower_eq * Decimal(lev)) / (
                     ctx.master.equity_usdt * Decimal(desired_leverage)
                 )
                 target_qty = floor_to_step(raw_qty, filters.step_size)
-                max_affordable = floor_to_step(
-                    max(Decimal(0), budget) * Decimal(actual_leverage) / expected,
-                    filters.step_size,
+                max_affordable = (
+                    floor_to_step(
+                        max(Decimal(0), budget) / req_margin_per_unit,
+                        filters.step_size,
+                    )
+                    if req_margin_per_unit > 0
+                    else Decimal(0)
                 )
                 qty_final = min(target_qty, max_affordable)
                 if filters.market_max_qty > 0 and qty_final > filters.market_max_qty:
                     qty_final = floor_to_step(filters.market_max_qty, filters.step_size)
                 if qty_final < filters.min_qty:
-                    decision = QtyDecision(
-                        None,
-                        SkipReason.INSUFFICIENT_MARGIN
-                        if target_qty >= filters.min_qty and max_affordable < target_qty
-                        else SkipReason.BELOW_MIN_QTY,
+                    return (
+                        QtyDecision(
+                            None,
+                            SkipReason.INSUFFICIENT_MARGIN
+                            if target_qty >= filters.min_qty and max_affordable < target_qty
+                            else SkipReason.BELOW_MIN_QTY,
+                        ),
+                        req_margin_per_unit,
                     )
-                elif qty_final * expected < filters.min_notional:
-                    decision = QtyDecision(
-                        None,
-                        SkipReason.INSUFFICIENT_MARGIN
-                        if max_affordable < target_qty
-                        else SkipReason.BELOW_MIN_NOTIONAL,
+                if qty_final * expected < filters.min_notional:
+                    return (
+                        QtyDecision(
+                            None,
+                            SkipReason.INSUFFICIENT_MARGIN
+                            if max_affordable < target_qty
+                            else SkipReason.BELOW_MIN_NOTIONAL,
+                        ),
+                        req_margin_per_unit,
                     )
-                else:
-                    decision = QtyDecision(qty_final, None)
-        else:
-            decision = deposit_share_quantity(
-                follower_equity_usdt(ctx.actual),
-                budget,
-                share,
-                expected,
-                desired_leverage,
-                filters,
-                venue_max_leverage=venue_max,
-                operator_max_leverage=ctx.operator_max_leverage,
-                margin_cap=Decimal(1),
-                existing_margin_usdt=Decimal(0),
+                return QtyDecision(qty_final, None), req_margin_per_unit
+            return (
+                deposit_share_quantity(
+                    follower_equity_usdt(ctx.actual),
+                    budget,
+                    share,
+                    expected,
+                    desired_leverage,
+                    filters,
+                    venue_max_leverage=vmax,
+                    operator_max_leverage=ctx.operator_max_leverage,
+                    margin_cap=Decimal(1),
+                    existing_margin_usdt=Decimal(0),
+                ),
+                req_margin_per_unit,
             )
+
+        decision, required_margin_per_unit = _size_entry(actual_leverage, venue_max)
+        if decision.qty is not None and expected > 0:
+            est_notional = decision.qty * expected
+            notional_lev, notional_vmax = await _resolve_deposit_share_leverage(
+                ctx, key.symbol, master_pos, notional=est_notional
+            )
+            if notional_lev is not None and notional_lev < actual_leverage:
+                actual_leverage = notional_lev
+                venue_max = notional_vmax
+                decision, required_margin_per_unit = _size_entry(actual_leverage, venue_max)
+
         if decision.reason is not None:
             log.debug(
                 "deposit_share entry skip %s %s: eq=%s avail=%s share=%s entry=%s reason=%s",
@@ -546,7 +716,7 @@ async def _compute_fresh_entry_target(
             return None, await ctx.skip_record(key, decision.reason)
 
         assert decision.qty is not None
-        spent = decision.qty * expected / Decimal(actual_leverage)
+        spent = decision.qty * required_margin_per_unit
         if ctx.remaining_margin_budget is not None:
             ctx.remaining_margin_budget = max(Decimal(0), ctx.remaining_margin_budget - spent)
         qty = -decision.qty if is_short_leg(master_pos) else decision.qty
@@ -576,7 +746,7 @@ async def _compute_fresh_entry_target(
         and deviation_exceeded(master_pos.entry_price, expected, ctx.policy)
     ):
         return None, await ctx.skip_record(key, SkipReason.ENTRY_DEVIATION)
-    if not ctx.master_fresh:
+    if not ctx.master_fresh or not ctx.master.stream_is_live:
         return None, await ctx.skip_record(key, SkipReason.STALE_MASTER)
     if await ctx.ended_by_own_protective(ctx.account_id, key):
         return None, await ctx.skip_record(key, SkipReason.OWN_PROTECTIVE_FILLED)
@@ -660,15 +830,15 @@ async def _compute_existing_leg_target(
 ) -> tuple[TargetPosition, list[SkipRecord]]:
     skips: list[SkipRecord] = []
     master_qty = master_pos.qty
-    master_stop = master_pos.stop.stop_price if master_pos.stop else None
-    master_tp = master_pos.take_profit.stop_price if master_pos.take_profit else None
+    filters = filters_for(ctx.filters_by_symbol, key.symbol)
+    master_stop, master_tp = _quantized_master_protections(master_pos, filters)
     master_stop_type = master_pos.stop.type if master_pos.stop else "STOP_MARKET"
     master_tp_type = master_pos.take_profit.type if master_pos.take_profit else "TAKE_PROFIT_MARKET"
     current = follower_pos.qty
     current_abs = abs(current)
-    eff_stop, _ = effective_stop(master_pos, master_stop, follower_pos)
+    venue_mark = _venue_mark_price(ctx, key, follower_pos)
+    eff_stop, _ = effective_stop(master_pos, master_stop, follower_pos, venue_mark_price=venue_mark)
     cap_stop = eff_stop if eff_stop is not None else Decimal(0)
-    filters = filters_for(ctx.filters_by_symbol, key.symbol)
     cap = post_fill_cap(
         ctx.policy,
         ctx.actual.available_usdt,
@@ -822,6 +992,7 @@ async def _compute_existing_leg_target(
         master_stop_type,
         follower_pos,
         allow_naked=ctx.allow_naked_positions,
+        venue_mark_price=venue_mark,
     )
     leverage: int | None = follower_pos.leverage
     if target_abs > current_abs:
@@ -907,11 +1078,11 @@ async def _compute_existing_leg_deposit_share(
 ) -> tuple[TargetPosition, list[SkipRecord]]:
     skips: list[SkipRecord] = []
     master_qty = master_pos.qty
-    master_stop = master_pos.stop.stop_price if master_pos.stop else None
-    master_tp = master_pos.take_profit.stop_price if master_pos.take_profit else None
+    master_stop, master_tp = _quantized_master_protections(master_pos, filters)
     master_stop_type = master_pos.stop.type if master_pos.stop else "STOP_MARKET"
     master_tp_type = master_pos.take_profit.type if master_pos.take_profit else "TAKE_PROFIT_MARKET"
     current_abs = abs(follower_pos.qty)
+    venue_mark = _venue_mark_price(ctx, key, follower_pos)
 
     if eff_stop is None and current_abs > 0 and not ctx.allow_naked_positions:
         return (
@@ -940,7 +1111,7 @@ async def _compute_existing_leg_deposit_share(
     actual_collateral = isolated_collateral(follower_pos)
 
     if grow_requested:
-        if not ctx.master_fresh or not ctx.entries_allowed:
+        if not ctx.master_fresh or not ctx.master.stream_is_live or not ctx.entries_allowed:
             grow_suppressed = True
         elif master_margin_type is None or follower_margin_type != master_margin_type:
             skips.append(
@@ -961,6 +1132,7 @@ async def _compute_existing_leg_deposit_share(
                 skips.append(await ctx.skip_record(key, SkipReason.LEVERAGE_NOT_READY))
                 grow_suppressed = True
             elif share is not None:
+                clamped_share = min(share, Decimal("1"))
                 ref_price = (
                     master_pos.mark_price
                     if master_pos.mark_price > 0
@@ -990,68 +1162,97 @@ async def _compute_existing_leg_deposit_share(
                     master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
                 )
                 leader_collateral_grow = isolated_collateral(master_pos)
-                if (
-                    leader_collateral_grow is not None
-                    and leader_collateral_grow > 0
-                    and ctx.master.equity_usdt is not None
-                    and ctx.master.equity_usdt > 0
-                    and actual_lev == desired_leverage
-                    and master_abs > 0
-                ):
-                    desired_total = floor_to_step(
-                        master_abs * (follower_equity_usdt(ctx.actual) / ctx.master.equity_usdt),
-                        filters.step_size,
+
+                def _size_scale_in(lev: int, vmax: int | None) -> tuple[QtyDecision, Decimal]:
+                    req_per_unit = _parity_margin_per_unit(
+                        master_pos,
+                        expected_price=ref_price,
+                        actual_leverage=lev,
+                        desired_leverage=desired_leverage,
+                        master_margin_type=master_margin_type,
                     )
-                    wanted_delta = floor_to_step(
-                        max(Decimal(0), desired_total - current_abs),
-                        filters.step_size,
-                    )
-                    max_affordable = (
-                        floor_to_step(
-                            max(Decimal(0), budget) * Decimal(actual_lev) / ref_price,
+                    if (
+                        leader_collateral_grow is not None
+                        and leader_collateral_grow > 0
+                        and ctx.master.equity_usdt is not None
+                        and ctx.master.equity_usdt > 0
+                        and desired_leverage > 0
+                        and master_abs > 0
+                    ):
+                        desired_total = floor_to_step(
+                            (master_abs * follower_equity_usdt(ctx.actual) * Decimal(lev))
+                            / (ctx.master.equity_usdt * Decimal(desired_leverage)),
                             filters.step_size,
                         )
-                        if ref_price > 0
-                        else Decimal(0)
-                    )
-                    delta_qty = min(wanted_delta, max_affordable)
-                    if filters.market_max_qty > 0:
-                        rem_cap = max(Decimal(0), filters.market_max_qty - current_abs)
-                        delta_qty = min(delta_qty, floor_to_step(rem_cap, filters.step_size))
-                    if delta_qty < filters.min_qty:
-                        decision = QtyDecision(
-                            None,
-                            SkipReason.INSUFFICIENT_MARGIN
-                            if wanted_delta >= filters.min_qty and max_affordable < wanted_delta
-                            else SkipReason.BELOW_MIN_QTY,
+                        wanted_delta = floor_to_step(
+                            max(Decimal(0), desired_total - current_abs),
+                            filters.step_size,
                         )
-                    elif ref_price > 0 and delta_qty * ref_price < filters.min_notional:
-                        decision = QtyDecision(
-                            None,
-                            SkipReason.INSUFFICIENT_MARGIN
-                            if max_affordable < wanted_delta
-                            else SkipReason.BELOW_MIN_NOTIONAL,
+                        max_affordable = (
+                            floor_to_step(
+                                max(Decimal(0), budget) / req_per_unit,
+                                filters.step_size,
+                            )
+                            if req_per_unit > 0
+                            else Decimal(0)
                         )
-                    else:
-                        decision = QtyDecision(delta_qty, None)
-                else:
-                    decision = deposit_share_scale_in_delta(
-                        follower_equity_usdt(ctx.actual),
-                        budget,
-                        share,
-                        ref_price,
-                        desired_leverage,
-                        filters,
-                        current_qty_abs=current_abs,
-                        existing_collateral_usdt=existing_collateral,
-                        venue_max_leverage=venue_max,
-                        operator_max_leverage=ctx.operator_max_leverage,
-                        margin_cap=Decimal(1),
+                        delta_qty = min(wanted_delta, max_affordable)
+                        if filters.market_max_qty > 0:
+                            rem_cap = max(Decimal(0), filters.market_max_qty - current_abs)
+                            delta_qty = min(delta_qty, floor_to_step(rem_cap, filters.step_size))
+                        if delta_qty < filters.min_qty:
+                            return (
+                                QtyDecision(
+                                    None,
+                                    SkipReason.INSUFFICIENT_MARGIN
+                                    if wanted_delta >= filters.min_qty
+                                    and max_affordable < wanted_delta
+                                    else SkipReason.BELOW_MIN_QTY,
+                                ),
+                                req_per_unit,
+                            )
+                        if ref_price > 0 and delta_qty * ref_price < filters.min_notional:
+                            return (
+                                QtyDecision(
+                                    None,
+                                    SkipReason.INSUFFICIENT_MARGIN
+                                    if max_affordable < wanted_delta
+                                    else SkipReason.BELOW_MIN_NOTIONAL,
+                                ),
+                                req_per_unit,
+                            )
+                        return QtyDecision(delta_qty, None), req_per_unit
+                    return (
+                        deposit_share_scale_in_delta(
+                            follower_equity_usdt(ctx.actual),
+                            budget,
+                            clamped_share,
+                            ref_price,
+                            desired_leverage,
+                            filters,
+                            current_qty_abs=current_abs,
+                            existing_collateral_usdt=existing_collateral,
+                            venue_max_leverage=vmax,
+                            operator_max_leverage=ctx.operator_max_leverage,
+                            margin_cap=Decimal(1),
+                        ),
+                        req_per_unit,
                     )
+
+                decision, req_margin_per_unit = _size_scale_in(actual_lev, venue_max)
+                if decision.qty is not None and ref_price > 0:
+                    total_notional = (current_abs + decision.qty) * ref_price
+                    notional_lev, notional_vmax = await _resolve_deposit_share_leverage(
+                        ctx, key.symbol, master_pos, notional=total_notional
+                    )
+                    if notional_lev is not None and notional_lev < actual_lev:
+                        actual_lev = notional_lev
+                        venue_max = notional_vmax
+                        decision, req_margin_per_unit = _size_scale_in(actual_lev, venue_max)
                 if decision.qty is not None:
                     target_abs = current_abs + decision.qty
                     leverage = actual_lev
-                    added_margin = decision.qty * ref_price / Decimal(actual_lev)
+                    added_margin = decision.qty * req_margin_per_unit
                     if ctx.remaining_margin_budget is not None:
                         ctx.remaining_margin_budget = max(
                             Decimal(0), ctx.remaining_margin_budget - added_margin
@@ -1074,12 +1275,13 @@ async def _compute_existing_leg_deposit_share(
         ):
             share = resolve_deposit_share(ctx.master, master_pos)
             if share is not None and share > 0:
+                clamped_share = min(share, Decimal("1"))
                 follower_base_margin = (
                     current_abs * follower_pos.entry_price / Decimal(max(1, follower_pos.leverage))
                     if follower_pos.entry_price > 0
                     else actual_collateral
                 )
-                share_target = follower_equity_usdt(ctx.actual) * share
+                share_target = follower_equity_usdt(ctx.actual) * clamped_share
                 leader_collateral = isolated_collateral(master_pos)
                 leader_base = (
                     abs(master_pos.qty) * master_pos.entry_price / Decimal(master_pos.leverage)
@@ -1122,7 +1324,7 @@ async def _compute_existing_leg_deposit_share(
                 else:
                     desired_margin = share_target + entry_offset
                     implied_collateral = (
-                        ctx.master.equity_usdt * share
+                        ctx.master.equity_usdt * clamped_share
                         if ctx.master.equity_usdt is not None and ctx.master.equity_usdt > 0
                         else None
                     )
@@ -1149,7 +1351,7 @@ async def _compute_existing_leg_deposit_share(
                             desired_margin = actual_collateral
 
                 raw_delta = desired_margin - actual_collateral
-                if raw_delta > 0 and ctx.entries_allowed:
+                if raw_delta > 0 and ctx.entries_allowed and ctx.master.stream_is_live:
                     budget = (
                         ctx.remaining_margin_budget
                         if ctx.remaining_margin_budget is not None
@@ -1181,12 +1383,38 @@ async def _compute_existing_leg_deposit_share(
                     if reducible >= ctx.margin_sync_min_delta_usdt:
                         target_isolated_margin = actual_collateral - reducible
 
+    topup_planned = (
+        target_isolated_margin is not None
+        and actual_collateral is not None
+        and target_isolated_margin > actual_collateral
+    )
+    if (
+        target_abs > 0
+        and eff_stop is not None
+        and not ctx.allow_naked_positions
+        and not topup_planned
+        and liquidation_violated(follower_pos, eff_stop, Decimal(0))
+    ):
+        return (
+            TargetPosition(
+                key=key,
+                qty=Decimal(0),
+                stop_price=None,
+                tp_price=None,
+                leverage=follower_pos.leverage,
+                hold_flat_until_episode_end=False,
+                zero_reason=ZeroReason.LIQUIDATION_VIOLATION,
+            ),
+            skips,
+        )
+
     target_stop, target_stop_type = target_stop_for_existing(
         master_pos,
         master_stop,
         master_stop_type,
         follower_pos,
         allow_naked=ctx.allow_naked_positions,
+        venue_mark_price=venue_mark,
     )
     qty = -target_abs if is_short_leg(master_pos) else target_abs
     return (
@@ -1291,6 +1519,7 @@ __all__ = [
     "entry_leverage_for_stop",
     "filters_for",
     "follower_equity_usdt",
+    "is_short_leg",
     "liquidation_violated",
     "resolve_deposit_share",
     "stop_usable",

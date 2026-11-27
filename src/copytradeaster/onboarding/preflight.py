@@ -270,6 +270,42 @@ async def run_mainnet_preflight(
         else:
             checks.append(_pass("position_mode", settings.position_mode.strip().upper()))
 
+    # 7b. multi-assets mode: multiAssetsMargin=true blocks ISOLATED margin (-4168).
+    # Fail CLOSED on MAINNET when enabled or unreadable; warn on TESTNET.
+    get_multi_assets = getattr(reads, "get_multi_assets_mode", None)
+    if callable(get_multi_assets):
+        try:
+            multi_assets = bool(await get_multi_assets(account_id))
+        except Exception:
+            log.warning("preflight multi-assets mode read failed")
+            if profile.is_mainnet:
+                checks.append(
+                    _block("multi_assets_mode", "multi-assets mode unreadable on MAINNET")
+                )
+            else:
+                checks.append(_warn("multi_assets_mode", "multi-assets mode unreadable"))
+        else:
+            if multi_assets:
+                if profile.is_mainnet:
+                    checks.append(
+                        _block(
+                            "multi_assets_mode",
+                            "multiAssetsMargin=true blocks ISOLATED margin (-4168); "
+                            "switch to Single-Asset",
+                        )
+                    )
+                else:
+                    checks.append(
+                        _warn(
+                            "multi_assets_mode",
+                            "multiAssetsMargin=true blocks ISOLATED margin (-4168)",
+                        )
+                    )
+            else:
+                checks.append(_pass("multi_assets_mode", "SINGLE_ASSET"))
+    elif profile.is_mainnet:
+        checks.append(_block("multi_assets_mode", "multi-assets mode check unavailable on MAINNET"))
+
     # 8. follower readable: balances, positions, open orders.
     try:
         balances = list(await reads.balance(account_id))

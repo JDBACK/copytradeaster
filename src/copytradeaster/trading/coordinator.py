@@ -32,10 +32,12 @@ from copytradeaster.domain.models import (
     ExecutionPlan,
     PositionKey,
     PositionState,
+    PosSide,
     RiskPolicy,
     SkipReason,
     TargetPosition,
     TargetState,
+    ZeroReason,
     format_money,
 )
 from copytradeaster.logging_utils import error_category, get_logger, safe_fragment
@@ -65,7 +67,7 @@ from copytradeaster.trading.external_close import (
     own_protective_filled,
 )
 from copytradeaster.trading.leverage import LeverageManager
-from copytradeaster.trading.planner import build_plan
+from copytradeaster.trading.planner import build_plan, quantize_price_to_tick
 from copytradeaster.trading.post_execution import (
     action_actual_drifted,
     bind_plan_context,
@@ -93,6 +95,7 @@ from copytradeaster.trading.target_builder import (
     effective_stop,
     entry_leverage_for_stop,
     filters_for,
+    is_short_leg,
     liquidation_violated,
     resolve_deposit_share,
     stop_usable,
@@ -229,6 +232,9 @@ class Coordinator:
         self._liquidation_buffer_pct = buffer
         self._entry_admission = entry_admission or (lambda: True)
         self._notification_key_order: deque[str] = deque()
+        self._unsafe_entry_latches: dict[
+            tuple[str, PositionKey], tuple[int | None, Decimal | None, ZeroReason]
+        ] = {}
 
     def set_entry_skipped_hook(
         self,
@@ -600,11 +606,13 @@ class Coordinator:
         plan = await self._bind_plan_context(
             fr.account_id, targets, plan, actual, active_trade_cache=trade_cache
         )
-        results = await self._executor.submit(plan, client=fr.client)
+        plan_results = await self._executor.submit(plan, client=fr.client)
+        results = list(plan_results)
+        safety_flattened: dict[PositionKey, ZeroReason] = {}
         if any(
             action.kind in (ActionKind.MARKET_OPEN, ActionKind.MARKET_CLOSE)
             and result.status == "CONFIRMED"
-            for action, result in zip(plan.actions, results, strict=True)
+            for action, result in zip(plan.actions, plan_results, strict=True)
         ):
             action_symbols = {
                 str(action.symbol).strip().upper()
@@ -618,22 +626,53 @@ class Coordinator:
             token = self._snapshot_scope.set(converge_scope)
             try:
                 safety_results = await self._post_execution_converge(
-                    fr, delta.state, targets, plan, results, active_trade_cache=trade_cache
+                    fr,
+                    delta.state,
+                    targets,
+                    plan,
+                    plan_results,
+                    active_trade_cache=trade_cache,
+                    flattened_reasons=safety_flattened,
                 )
             finally:
                 self._snapshot_scope.reset(token)
             results.extend(safety_results)
         await self._notify_command_results(fr.account_id, results)
-        failed = any(r.status != "CONFIRMED" for r in results)
-        await self._persist_refs(fr.account_id, targets, failed=failed, master=delta.state)
-        if (
-            self._sizing_mode == "deposit_share"
-            and not failed
-            and any(
-                action.kind == ActionKind.MARKET_OPEN and result.status == "CONFIRMED"
-                for action, result in zip(plan.actions, results[: len(plan.actions)], strict=True)
+
+        failed_ref_keys: set[PositionKey] = set(safety_flattened)
+        for action, result in zip(plan.actions, plan_results, strict=True):
+            if result.status == "CONFIRMED":
+                continue
+            if action.kind in (ActionKind.SET_MARGIN_TYPE, ActionKind.SET_LEVERAGE):
+                failed_ref_keys.update(t.key for t in targets if t.key.symbol == action.symbol)
+            elif action.kind in (ActionKind.MARKET_OPEN, ActionKind.MARKET_CLOSE):
+                failed_ref_keys.add(
+                    PositionKey(
+                        action.symbol,
+                        PosSide(action.payload.get("positionSide", action.position_side.value)),
+                    )
+                )
+
+        # Persist converged refs BEFORE post-open isolated-margin parity sync so
+        # scale-ins see the updated master_ref_abs and apply parity top-up immediately.
+        await self._persist_refs(
+            fr.account_id,
+            targets,
+            failed=bool(failed_ref_keys),
+            failed_keys=failed_ref_keys,
+            master=delta.state,
+        )
+
+        confirmed_open_keys = {
+            PositionKey(
+                action.symbol,
+                PosSide(action.payload.get("positionSide", action.position_side.value)),
             )
-        ):
+            for action, result in zip(plan.actions, plan_results, strict=True)
+            if action.kind == ActionKind.MARKET_OPEN and result.status == "CONFIRMED"
+        } - set(safety_flattened)
+
+        if self._sizing_mode == "deposit_share" and confirmed_open_keys:
             margin_results = await self._sync_post_open_isolated_margin(
                 fr,
                 delta.state,
@@ -642,7 +681,182 @@ class Coordinator:
                 active_trade_cache=trade_cache,
             )
             results.extend(margin_results)
+            liq_flattened: dict[PositionKey, ZeroReason] = {}
+            liq_results = await self._enforce_post_open_deposit_share_liquidation(
+                fr,
+                delta.state,
+                confirmed_open_keys,
+                flattened_reasons=liq_flattened,
+                active_trade_cache=trade_cache,
+            )
+            results.extend(liq_results)
+            if liq_flattened:
+                safety_flattened.update(liq_flattened)
+                if self._basis is not None:
+                    for flat_key in liq_flattened:
+                        await self._basis.clear(
+                            fr.account_id, flat_key.symbol, flat_key.pos_side.value
+                        )
+
+        if safety_flattened:
+            await self._record_unsafe_entry_latches(
+                fr.account_id,
+                delta.state,
+                safety_flattened,
+                active_trade_cache=trade_cache,
+            )
+
         return len(results)
+
+    async def _enforce_post_open_deposit_share_liquidation(
+        self,
+        fr: FollowerRuntime,
+        master: MasterState,
+        opened_keys: set[PositionKey],
+        *,
+        flattened_reasons: dict[PositionKey, ZeroReason],
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+    ) -> list:
+        """Flatten newly opened Deposit Share legs if exchange liquidation STILL breaches SL
+        after immediate isolated-margin parity top-up (e.g. high-MMR commodities at 50x)."""
+        if not opened_keys:
+            return []
+        verified = await self._snapshot(fr)
+        await self._observe_external_follower_closes(
+            fr, master, verified, active_trade_cache=active_trade_cache
+        )
+        filters_by_symbol = self._filters_provider()
+        violated: dict[PositionKey, ZeroReason] = {}
+        for key in sorted(opened_keys, key=lambda k: (k.symbol, k.pos_side.value)):
+            pos = verified.positions.get(key)
+            if pos is None or pos.qty == 0:
+                continue
+            mpos = master.positions.get(key)
+            if mpos is None or mpos.qty == 0:
+                continue
+            master_stop = mpos.stop.stop_price if mpos.stop else None
+            sym_filters = filters_by_symbol.get(key.symbol)
+            if master_stop is not None and sym_filters is not None:
+                master_stop = quantize_price_to_tick(
+                    master_stop, sym_filters.tick_size, round_up=is_short_leg(mpos)
+                )
+            effective = (
+                master_stop
+                if self._stop_usable(mpos, master_stop)
+                else (pos.stop.stop_price if pos.stop is not None else None)
+            )
+            if effective is not None and liquidation_violated(pos, effective, Decimal(0)):
+                violated[key] = ZeroReason.LIQUIDATION_VIOLATION
+        if not violated:
+            return []
+
+        flattened_reasons.update(violated)
+        zero_targets = [
+            TargetPosition(
+                key=key,
+                qty=Decimal(0),
+                stop_price=None,
+                tp_price=None,
+                leverage=verified.positions[key].leverage,
+                hold_flat_until_episode_end=False,
+                zero_reason=violated[key],
+            )
+            for key in sorted(violated, key=lambda k: (k.symbol, k.pos_side.value))
+            if key in verified.positions and verified.positions[key].qty != 0
+        ]
+        results: list = []
+        if zero_targets:
+            close_plan = build_plan(
+                verified,
+                TargetState(account_id=fr.account_id, targets=zero_targets),
+                filters_by_symbol,  # type: ignore[arg-type]
+                self._coid_factory(),
+                working_type=self._working_type,
+            )
+            close_plan = await self._bind_plan_context(
+                fr.account_id,
+                zero_targets,
+                close_plan,
+                verified,
+                active_trade_cache=active_trade_cache,
+            )
+            results = await self._executor.submit(close_plan, client=fr.client)
+            await self._notify_command_results(fr.account_id, results)
+        reason = ",".join(f"{key.symbol}:{key.pos_side.value}" for key in violated)
+        await self._app_flags.set_flag(
+            "degraded", f"{fr.account_id}:unprotected-entry-flattened:{reason}"
+        )
+        safe_account = safe_fragment(fr.account_id)
+        safe_reason = safe_fragment(reason)
+        master_stamp = safe_fragment(master.event_time, "snapshot")
+        await self._notify(
+            f"Follower {safe_account}: небезопасный вход закрыт ({safe_reason}).",
+            event_key=f"unsafe:{safe_account}:{master_stamp}:{safe_reason}",
+            account_id=fr.account_id,
+            kind="risk.unsafe_flatten",
+            severity=NotificationSeverity.CRITICAL,
+        )
+        return results
+
+    async def _record_unsafe_entry_latches(
+        self,
+        account_id: str,
+        master: MasterState,
+        flattened_reasons: Mapping[PositionKey, ZeroReason],
+        *,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+    ) -> None:
+        filters_by_symbol = self._filters_provider()
+        for key, zero_reason in flattened_reasons.items():
+            if zero_reason not in {
+                ZeroReason.SAFETY_UNPROTECTED_ENTRY,
+                ZeroReason.LIQUIDATION_VIOLATION,
+                ZeroReason.ISOLATED_MARGIN_SHORTFALL,
+                ZeroReason.MARGIN_MODE_VIOLATION,
+            }:
+                continue
+            trade_id: int | None = None
+            if active_trade_cache is not None and key in active_trade_cache:
+                trade_id = active_trade_cache[key]
+            else:
+                active = await self._trades.active_trade(key.symbol, key.pos_side.value)
+                trade_id = int(active["trade_id"]) if active is not None else None
+            mpos = master.positions.get(key)
+            stop_level = (
+                mpos.stop.stop_price if mpos is not None and mpos.stop is not None else None
+            )
+            sym_filters = filters_by_symbol.get(key.symbol)
+            if stop_level is not None and sym_filters is not None and mpos is not None:
+                stop_level = quantize_price_to_tick(
+                    stop_level, sym_filters.tick_size, round_up=is_short_leg(mpos)
+                )
+            self._unsafe_entry_latches[(account_id, key)] = (trade_id, stop_level, zero_reason)
+
+    async def _unsafe_entry_skip_reason(
+        self,
+        account_id: str,
+        key: PositionKey,
+        stop_level: Decimal | None,
+        *,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+    ) -> SkipReason | None:
+        entry = self._unsafe_entry_latches.get((account_id, key))
+        if entry is None:
+            return None
+        latched_trade_id, latched_stop, zero_reason = entry
+        if active_trade_cache is not None and key in active_trade_cache:
+            current_trade_id = active_trade_cache[key]
+        else:
+            active = await self._trades.active_trade(key.symbol, key.pos_side.value)
+            current_trade_id = int(active["trade_id"]) if active is not None else None
+        if current_trade_id != latched_trade_id or stop_level != latched_stop:
+            self._unsafe_entry_latches.pop((account_id, key), None)
+            return None
+        if zero_reason in (ZeroReason.LIQUIDATION_VIOLATION, ZeroReason.ISOLATED_MARGIN_SHORTFALL):
+            return SkipReason.INSUFFICIENT_MARGIN
+        if zero_reason is ZeroReason.MARGIN_MODE_VIOLATION:
+            return SkipReason.MARGIN_TYPE_MISMATCH
+        return SkipReason.NO_STOP
 
     async def _sync_post_open_isolated_margin(
         self,
@@ -962,6 +1176,9 @@ class Coordinator:
             allow_dynamic_symbols=self._allow_dynamic_symbols,
             deposit_share_margin_cap=self._deposit_share_margin_cap,
             margin_sync_min_delta_usdt=self._margin_sync_min_delta_usdt,
+            unsafe_entry_skip_reason=lambda aid, key, stop: self._unsafe_entry_skip_reason(
+                aid, key, stop, active_trade_cache=active_trade_cache
+            ),
         )
         return await build_targets(ctx)
 
@@ -974,6 +1191,7 @@ class Coordinator:
         executed_results: list,
         *,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
+        flattened_reasons: dict[PositionKey, ZeroReason] | None = None,
     ) -> list:
         return await post_execution_converge(
             account_id=fr.account_id,
@@ -1002,6 +1220,7 @@ class Coordinator:
             allow_naked_positions=self._allow_naked_positions,
             allow_dynamic_symbols=self._allow_dynamic_symbols,
             sizing_mode=self._sizing_mode,
+            flattened_reasons=flattened_reasons,
         )
 
     @staticmethod
@@ -1015,10 +1234,18 @@ class Coordinator:
         account_id: str,
         targets: list[TargetPosition],
         *,
-        failed: bool,
+        failed: bool = False,
+        failed_keys: set[PositionKey] | None = None,
         master: MasterState,
     ) -> None:
-        await persist_refs(account_id, targets, failed=failed, master=master, basis=self._basis)
+        await persist_refs(
+            account_id,
+            targets,
+            failed=failed,
+            failed_keys=failed_keys,
+            master=master,
+            basis=self._basis,
+        )
 
     async def _bind_plan_context(
         self,

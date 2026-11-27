@@ -92,6 +92,12 @@ class ReentryMixin:
                 if policy is None or not policy.enabled or not policy.allow_new_entries:
                     raise StaleOperationError("account copy trading is paused")
 
+                if getattr(self._runtime, "ready", True) is False:
+                    raise ServiceUnavailableError("runtime is not ready for re-entry")
+                entry_admitted = await self._call_optional(self._runtime, "is_entry_admitted")
+                if entry_admitted is False:
+                    raise ServiceUnavailableError("master signal feed is stale or offline")
+
                 active = await self._trades.active_trade(fresh.symbol, fresh.pos_side)
                 if active is None or int(active["trade_id"]) != fresh.trade_id:
                     await self._reentry_prompts.mark_expired(clean_token, now=now)

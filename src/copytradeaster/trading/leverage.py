@@ -32,6 +32,7 @@ import random
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from copytradeaster.aster.trading_api import AsterError
@@ -84,6 +85,58 @@ def _max_initial_leverage(response: Any) -> int:
     if not values:
         raise LeverageError("empty leverage bracket")
     return max(values)
+
+
+def _valid_brackets(response: Any) -> tuple[Any, ...]:
+    items = [
+        bracket
+        for bracket in response.brackets
+        if isinstance(bracket.initial_leverage, int)
+        and not isinstance(bracket.initial_leverage, bool)
+        and bracket.initial_leverage > 0
+    ]
+    if not items:
+        raise LeverageError("empty leverage bracket")
+    return tuple(
+        sorted(
+            items,
+            key=lambda b: (
+                b.notional_floor if b.notional_floor is not None else Decimal(0),
+                b.notional_cap if b.notional_cap is not None else Decimal("Infinity"),
+            ),
+        )
+    )
+
+
+def _max_leverage_for_notional(brackets: Iterable[Any], notional: Decimal) -> int | None:
+    """Return the exchange bracket initialLeverage covering ``notional``."""
+    items = [
+        b
+        for b in brackets
+        if isinstance(b.initial_leverage, int)
+        and not isinstance(b.initial_leverage, bool)
+        and b.initial_leverage > 0
+    ]
+    if not items:
+        return None
+    capped = [b for b in items if b.notional_cap is not None and b.notional_cap > 0]
+    if not capped or notional <= 0:
+        return max(b.initial_leverage for b in items)
+    ordered = sorted(
+        capped,
+        key=lambda b: (
+            b.notional_cap,
+            b.notional_floor if b.notional_floor is not None else Decimal(0),
+        ),
+    )
+    for b in ordered:
+        floor_val = b.notional_floor if b.notional_floor is not None else Decimal(0)
+        if floor_val <= notional <= b.notional_cap:
+            return b.initial_leverage
+    for b in ordered:
+        if notional <= b.notional_cap:
+            return b.initial_leverage
+    return min(b.initial_leverage for b in ordered)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +199,7 @@ class LeverageManager:
         self._maintenance_interval_s = maintenance_interval_s
         self._pacing_s = pacing_s
         self._candidate: dict[str, CandidateLeverage] = {}
+        self._brackets: dict[str, tuple[Any, ...]] = {}
         self._confirmed: dict[tuple[str, str], ConfirmedLeverage] = {}
         self._revision = 0
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
@@ -165,9 +219,14 @@ class LeverageManager:
         item = self._confirmed.get((account_id, symbol))
         return item.leverage if item is not None else None
 
-    def venue_max(self, symbol: str) -> int | None:
-        """Cached exchange maximum leverage for ``symbol`` (pure RAM read)."""
-        candidate = self._candidate.get(symbol.strip().upper())
+    def venue_max(self, symbol: str, *, notional: Decimal | None = None) -> int | None:
+        """Cached exchange maximum leverage for ``symbol`` (optionally notional-tier aware)."""
+        normalized = symbol.strip().upper()
+        if notional is not None and normalized in self._brackets:
+            tier_max = _max_leverage_for_notional(self._brackets[normalized], notional)
+            if tier_max is not None:
+                return tier_max
+        candidate = self._candidate.get(normalized)
         return candidate.leverage if candidate is not None else None
 
     def register_symbol(self, symbol: str) -> None:
@@ -183,25 +242,24 @@ class LeverageManager:
             return self._symbols
         return tuple(dict.fromkeys([*self._symbols, *sorted(self._dynamic_symbols)]))
 
-    async def ensure_symbol_max_leverage(self, symbol: str) -> int | None:
+    async def ensure_symbol_max_leverage(
+        self, symbol: str, *, notional: Decimal | None = None
+    ) -> int | None:
         """Return cached venue max leverage or lazily fetch & cache ``leverageBracket``."""
         normalized = str(symbol or "").strip().upper()
         if not normalized or normalized == "*":
             return None
-        candidate = self._candidate.get(normalized)
-        if candidate is not None:
-            return candidate.leverage
+        if normalized in self._candidate:
+            return self.venue_max(normalized, notional=notional)
         self.register_symbol(normalized)
         lock = self._catalog_locks.get(normalized)
         if lock is None:
             lock = self._catalog_locks.setdefault(normalized, asyncio.Lock())
         async with lock:
-            candidate = self._candidate.get(normalized)
-            if candidate is not None:
-                return candidate.leverage
+            if normalized in self._candidate:
+                return self.venue_max(normalized, notional=notional)
             await self.refresh_catalog([normalized])
-            candidate = self._candidate.get(normalized)
-            return candidate.leverage if candidate is not None else None
+            return self.venue_max(normalized, notional=notional)
 
     def is_ready(self, account_id: str, symbol: str) -> bool:
         """True when the confirmation belongs to the current catalog generation."""
@@ -305,7 +363,8 @@ class LeverageManager:
             try:
                 async with self._sem:
                     response = await client.leverage_bracket(self._catalog_account, symbol)
-                maximum = _max_initial_leverage(response)
+                brackets = _valid_brackets(response)
+                maximum = max(b.initial_leverage for b in brackets)
             except Exception as exc:  # noqa: BLE001 - keep previous candidates
                 seeded = self._seed_candidate_from_observed_accounts(symbol)
                 if seeded is None:
@@ -335,6 +394,7 @@ class LeverageManager:
                         maximum,
                     )
                 revision = self._next_revision()
+            self._brackets[symbol] = brackets
             self._candidate[symbol] = CandidateLeverage(
                 leverage=maximum,
                 observed_at=time.monotonic(),

@@ -364,6 +364,7 @@ class App:
                 and len(self._real_follower_ids()) <= self.cfg.max_followers
                 and source is not None
                 and source.is_fresh()
+                and source.stream_is_live
             )
         return (
             self._entry_admission_ready

@@ -32,8 +32,8 @@ from copytradeaster.storage.repositories import (
     SyncBasisRepo,
 )
 from copytradeaster.trading.executor import Executor, command_key_of
-from copytradeaster.trading.planner import build_plan
-from copytradeaster.trading.target_builder import symbol_allowed
+from copytradeaster.trading.planner import build_plan, quantize_price_to_tick
+from copytradeaster.trading.target_builder import is_short_leg, symbol_allowed
 
 
 def canonical_target(t: TargetPosition) -> str:
@@ -227,15 +227,20 @@ async def persist_refs(
     account_id: str,
     targets: list[TargetPosition],
     *,
-    failed: bool,
+    failed: bool = False,
+    failed_keys: set[PositionKey] | None = None,
     master: MasterState,
     basis: SyncBasisRepo | None,
 ) -> None:
-    """Update the persisted sizing basis AFTER execution converges without failures."""
-    if basis is None or failed:
+    """Update persisted sizing basis per converged leg despite unrelated action failures."""
+    if basis is None:
+        return
+    if failed_keys is None and failed:
         return
     for t in targets:
         key = t.key
+        if failed_keys is not None and key in failed_keys:
+            continue
         if t.qty == 0:
             mpos = master.positions.get(key)
             master_still_open = mpos is not None and mpos.qty != 0
@@ -293,6 +298,7 @@ async def post_execution_converge(
     allow_naked_positions: bool = False,
     allow_dynamic_symbols: bool = False,
     sizing_mode: str = "stop_risk",
+    flattened_reasons: dict[PositionKey, ZeroReason] | None = None,
 ) -> list:
     """Synchronously protect the authoritative post-fill remainder or flatten unsafe entries."""
     actual = await snapshot_fn()
@@ -376,6 +382,11 @@ async def post_execution_converge(
             safety_reasons.setdefault(key, ZeroReason.MARGIN_MODE_VIOLATION)
             continue
         master_stop = mpos.stop.stop_price if mpos.stop else None
+        sym_filters = filters_by_symbol.get(key.symbol)
+        if master_stop is not None and sym_filters is not None:
+            master_stop = quantize_price_to_tick(
+                master_stop, sym_filters.tick_size, round_up=is_short_leg(mpos)
+            )
         if not stop_usable_fn(mpos, master_stop) and pos.stop is None:
             if not leg_allow_naked:
                 safety_reasons.setdefault(key, ZeroReason.SAFETY_NAKED)
@@ -406,6 +417,9 @@ async def post_execution_converge(
                     safety_reasons.setdefault(key, ZeroReason.ISOLATED_MARGIN_SHORTFALL)
     if not safety_reasons:
         return results
+
+    if flattened_reasons is not None:
+        flattened_reasons.update(safety_reasons)
 
     zero_targets = [
         TargetPosition(

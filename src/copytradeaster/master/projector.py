@@ -46,6 +46,7 @@ class MasterState:
     equity_usdt: Decimal | None = None
     is_scrolled: bool = False
     visible_keys: frozenset[PositionKey] | None = None
+    stream_is_live: bool = True
 
     def snapshot_copy(self) -> MasterState:
         """Return an isolated deep copy safe to read after ``_state_lock`` releases."""
@@ -76,6 +77,7 @@ class MasterState:
             equity_usdt=self.equity_usdt,
             is_scrolled=self.is_scrolled,
             visible_keys=self.visible_keys,
+            stream_is_live=self.stream_is_live,
         )
 
 

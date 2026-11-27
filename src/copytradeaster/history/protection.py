@@ -227,7 +227,15 @@ def protection_events(
         state[(leg_key, slot)] = held
     seen: set[str] = set()
     drafts: list[EventDraft] = []
-    for fact in sorted(facts, key=lambda item: (item.observed_at, item.coid)):
+    for fact in sorted(
+        facts,
+        key=lambda item: (
+            item.observed_at,
+            item.command_created_at or "",
+            0 if item.kind in _PLACE_KINDS else 1,
+            item.coid,
+        ),
+    ):
         _require_fact(symbol, fact)
         if fact.kind in _PLACE_KINDS:
             if fact.status in _TERMINAL_PLACE_STATUS or fact.price is None:

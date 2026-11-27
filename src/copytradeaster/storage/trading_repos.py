@@ -389,7 +389,7 @@ class CommandRepo:
                 return value
             token = cache.token(cache_key)
         rows = await self.db.fetchall(
-            "SELECT command_key, payload, executed_qty FROM execution_commands"
+            "SELECT rowid AS cmd_rowid, command_key, payload, executed_qty FROM execution_commands"
             " WHERE account_id=? AND trade_id=? AND kind='MARKET_CLOSE'"
             " AND status='CONFIRMED' ORDER BY rowid DESC",
             (account_id, trade_id),
@@ -409,6 +409,33 @@ class CommandRepo:
         if cache is not None:
             cache.put_if_fresh(cache_key, matched, token)
         return matched
+
+    async def latest_confirmed_market_open_for_leg(
+        self,
+        account_id: str,
+        trade_id: int,
+        symbol: str,
+        pos_side: str,
+    ) -> Row | None:
+        """Newest confirmed engine open for one follower master episode."""
+        rows = await self.db.fetchall(
+            "SELECT rowid AS cmd_rowid, command_key, client_order_id, payload, executed_qty"
+            " FROM execution_commands"
+            " WHERE account_id=? AND trade_id=? AND kind='MARKET_OPEN'"
+            " AND status='CONFIRMED' ORDER BY rowid DESC",
+            (account_id, trade_id),
+        )
+        for row in rows:
+            try:
+                payload = json.loads(str(row["payload"]))
+            except (TypeError, ValueError):
+                continue
+            if payload.get("symbol") != symbol:
+                continue
+            if str(payload.get("positionSide", "BOTH")) != pos_side:
+                continue
+            return row
+        return None
 
 
 class NonceStore:

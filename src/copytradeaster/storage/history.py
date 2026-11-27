@@ -328,16 +328,18 @@ class HistoryRepository:
             "json_extract(c.payload,'$.symbol') symbol "
             "FROM execution_commands c LEFT JOIN history_order_checks h ON "
             "h.account_id=c.account_id AND h.environment=? AND h.command_key=c.command_key "
-            "LEFT JOIN follower_order_observations o ON o.account_id=c.account_id "
-            "AND o.environment=? AND o.client_order_id=c.client_order_id "
             "WHERE c.account_id=? AND c.status IN ('CONFIRMED','SUBMITTED') "
             "AND c.client_order_id IS NOT NULL AND json_valid(c.payload) "
             "AND json_extract(c.payload,'$.symbol') IS NOT NULL "
-            "AND (o.order_id IS NULL OR "
-            "o.status NOT IN ('FILLED','CANCELED','EXPIRED','REJECTED')) "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM follower_order_observations o "
+            "WHERE o.account_id=c.account_id AND o.environment=? "
+            "AND o.client_order_id=c.client_order_id "
+            "AND o.status IN ('FILLED','CANCELED','EXPIRED','REJECTED')"
+            ") "
             "AND (h.checked_at IS NULL OR h.checked_at<?) "
             "ORDER BY COALESCE(h.checked_at,0),c.created_at,c.command_key LIMIT 1",
-            (scope.environment, scope.environment, scope.account_id, now - 300000),
+            (scope.environment, scope.account_id, scope.environment, now - 300000),
         )
         return dict(row) if row is not None else None
 
@@ -591,6 +593,11 @@ class HistoryRepository:
         observed_at: int,
     ) -> None:
         # Cumulative order values are evidence only, never additive fills.
+        # Store CANCEL_ORDER under a distinct key so canceling a replaced stop/TP
+        # never overwrites its original PLACE_STOP/PLACE_TP observation row.
+        observation_id = (
+            f"cancel:{order.order_id}" if kind == "CANCEL_ORDER" else str(order.order_id)
+        )
         await self._db.execute_write(
             "INSERT INTO follower_order_observations VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(account_id,environment,symbol,order_id) DO UPDATE SET "
@@ -603,7 +610,7 @@ class HistoryRepository:
                 scope.account_id,
                 scope.environment,
                 order.symbol,
-                str(order.order_id),
+                observation_id,
                 order.client_order_id,
                 command_key,
                 kind,

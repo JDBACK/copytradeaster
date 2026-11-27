@@ -763,9 +763,10 @@ async def observe_external_follower_closes(
             key.pos_side.value,
             trade_id,
         )
+        already_blocked = previous is not None and bool(previous["external_close_blocked"])
+        already_own_prot = previous is not None and bool(previous["own_protective_filled"])
         if previous is not None:
             previous_qty = Decimal(str(previous["last_observed_qty"]))
-            already_blocked = bool(previous["external_close_blocked"])
             transitioned_flat = previous_qty != 0 and qty == 0
             close_cursor_advanced = (
                 close_key is not None and close_key != previous["last_engine_close_key"]
@@ -773,32 +774,94 @@ async def observe_external_follower_closes(
             engine_close_proves_flat = close_cursor_advanced and close_covers_qty(
                 close_row, previous_qty
             )
-            if transitioned_flat and not already_blocked and not engine_close_proves_flat:
-                classification = await classify_external_close_cause(
-                    account_id,
-                    key,
-                    basis=basis,
-                    trades=trades,
-                    links=links,
-                    client_lookup=client_lookup,
-                    active_trade_cache=active_trade_cache,
-                    previous_qty=previous_qty,
+        else:
+            previous_qty = Decimal(0)
+            transitioned_flat = False
+            engine_close_proves_flat = False
+
+        immediate_post_open_flat = False
+        if (
+            qty == 0
+            and not transitioned_flat
+            and not already_blocked
+            and not already_own_prot
+            and not await basis.is_zero_target(account_id, key.symbol, key.pos_side.value)
+        ):
+            latest_open_fn = getattr(commands, "latest_confirmed_market_open_for_leg", None)
+            open_row = (
+                await latest_open_fn(account_id, trade_id, key.symbol, key.pos_side.value)
+                if callable(latest_open_fn)
+                else None
+            )
+            open_qty = _safe_decimal(_row_field(open_row, "executed_qty"))
+            if open_row is not None and (open_qty is None or open_qty <= 0):
+                try:
+                    open_payload = json.loads(str(_row_field(open_row, "payload") or "{}"))
+                except (TypeError, ValueError):
+                    open_payload = {}
+                open_qty = _safe_decimal(open_payload.get("quantity"))
+            if open_row is not None and open_qty is not None and open_qty > 0:
+                open_rowid = int(_row_field(open_row, "cmd_rowid", 0) or 0)
+                close_rowid = int(_row_field(close_row, "cmd_rowid", 0) or 0)
+                open_newer_than_close = close_row is None or (
+                    open_rowid > 0 and close_rowid < open_rowid
                 )
-                if classification.category is ExternalCloseCategory.MANUAL_EXTERNAL_CLOSE:
-                    await basis.mark_external_close(
-                        account_id,
-                        key.symbol,
-                        key.pos_side.value,
-                        trade_id,
-                    )
-                    log.info(
-                        "external follower close latched account_id=%s symbol=%s side=%s"
-                        " trade_id=%s",
-                        safe_fragment(account_id),
-                        safe_fragment(key.symbol),
-                        key.pos_side.value,
-                        trade_id,
-                    )
+                if open_newer_than_close:
+                    link_floor_id = int(_row_field(previous, "reentry_link_floor_id", 0) or 0)
+                    open_after_reentry = True
+                    if link_floor_id > 0:
+                        open_coid = str(_row_field(open_row, "client_order_id") or "")
+                        trade_links = await links.by_trade(trade_id)
+                        open_after_reentry = any(
+                            _row_field(r, "account_id") == account_id
+                            and _row_field(r, "kind") == "MARKET_OPEN"
+                            and int(_row_field(r, "id", 0) or 0) > link_floor_id
+                            and (
+                                not open_coid
+                                or str(_row_field(r, "follower_client_order_id") or "") == open_coid
+                            )
+                            for r in trade_links
+                        )
+                    if open_after_reentry:
+                        immediate_post_open_flat = True
+                        previous_qty = open_qty
+
+        if (
+            transitioned_flat and not already_blocked and not engine_close_proves_flat
+        ) or immediate_post_open_flat:
+            if previous is None:
+                await basis.observe_episode_qty(
+                    account_id,
+                    key.symbol,
+                    key.pos_side.value,
+                    trade_id,
+                    qty,
+                    close_key,
+                )
+            classification = await classify_external_close_cause(
+                account_id,
+                key,
+                basis=basis,
+                trades=trades,
+                links=links,
+                client_lookup=client_lookup,
+                active_trade_cache=active_trade_cache,
+                previous_qty=previous_qty,
+            )
+            if classification.category is ExternalCloseCategory.MANUAL_EXTERNAL_CLOSE:
+                await basis.mark_external_close(
+                    account_id,
+                    key.symbol,
+                    key.pos_side.value,
+                    trade_id,
+                )
+                log.info(
+                    "external follower close latched account_id=%s symbol=%s side=%s trade_id=%s",
+                    safe_fragment(account_id),
+                    safe_fragment(key.symbol),
+                    key.pos_side.value,
+                    trade_id,
+                )
         if (
             previous is None
             or Decimal(str(previous["last_observed_qty"])) != qty

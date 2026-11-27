@@ -341,7 +341,6 @@ class FakeAster:
             # liquidation-vs-stop safety net on every leg; the fake must not
             # lie about geometry the engine is required to respect.
             side_sign = D(1) if qty > 0 else D(-1)
-            liq = (entry * (D(1) - side_sign / D(leverage))).quantize(D("0.1"))
             extra_iso = self.extra_isolated_margins.get((account, side_key), D(0))
             un_pnl = self.unrealized_profits.get((account, side_key), D(0))
             iso_wallet = (
@@ -350,6 +349,10 @@ class FakeAster:
                 else D(0)
             )
             iso_margin = iso_wallet + un_pnl if margin_type.upper() == "ISOLATED" else D(0)
+            if margin_type.upper() == "ISOLATED" and iso_wallet > 0:
+                liq = (entry - side_sign * (iso_wallet / abs(qty))).quantize(D("0.1"))
+            else:
+                liq = (entry * (D(1) - side_sign / D(leverage))).quantize(D("0.1"))
             out.append(
                 PositionDTO(
                     symbol=sym,

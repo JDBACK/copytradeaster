@@ -64,6 +64,14 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
     def ready(self) -> bool:
         return self.app.ready
 
+    async def is_entry_admitted(self) -> bool:
+        if not self.app.ready:
+            return False
+        admitted = getattr(self.app, "_master_entry_admitted", None)
+        if callable(admitted):
+            return bool(admitted())
+        return True
+
     async def is_account_registered(self, account_id: str) -> bool:
         return self.app.follower_registry.get(account_id) is not None
 
