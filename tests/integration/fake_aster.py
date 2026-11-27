@@ -79,6 +79,7 @@ class FakeAster:
         self.extra_symbols: dict[str, SymbolFilters] = {}
         self.margin_types: dict[tuple[str, str], str] = {}
         self.extra_isolated_margins: dict[tuple[str, str], Decimal] = {}
+        self.unrealized_profits: dict[tuple[str, str], Decimal] = {}
         self.deduct_used_margin: bool = False
         self.orders: dict[str, FakeOrder] = {}  # key: account|coid
         self.open_order_coids: dict[str, set[str]] = {}
@@ -169,11 +170,13 @@ class FakeAster:
             self.positions.pop(pk, None)
             self.entry_prices.pop(pk, None)
             self.extra_isolated_margins.pop(pk, None)
+            self.unrealized_profits.pop(pk, None)
             self._expire_conditionals(account, order.symbol, order.position_side, except_=order)
             return
         if old != 0 and new_qty * old < 0:
             self.entry_prices[pk] = price  # flip: remainder opened by this fill
             self.extra_isolated_margins.pop(pk, None)
+            self.unrealized_profits.pop(pk, None)
         elif abs(new_qty) > abs(old):
             ep_old = self.entry_prices.get(pk, price)
             total = abs(old) + abs(signed_delta)
@@ -340,6 +343,13 @@ class FakeAster:
             side_sign = D(1) if qty > 0 else D(-1)
             liq = (entry * (D(1) - side_sign / D(leverage))).quantize(D("0.1"))
             extra_iso = self.extra_isolated_margins.get((account, side_key), D(0))
+            un_pnl = self.unrealized_profits.get((account, side_key), D(0))
+            iso_wallet = (
+                abs(qty) * entry / D(leverage) + extra_iso
+                if margin_type.upper() == "ISOLATED"
+                else D(0)
+            )
+            iso_margin = iso_wallet + un_pnl if margin_type.upper() == "ISOLATED" else D(0)
             out.append(
                 PositionDTO(
                     symbol=sym,
@@ -349,11 +359,10 @@ class FakeAster:
                     leverage=leverage,
                     liquidationPrice=liq if liq > 0 else D(0),
                     marginType=margin_type,
-                    isolatedMargin=(abs(qty) * entry / D(leverage) + extra_iso)
-                    if margin_type.upper() == "ISOLATED"
-                    else D(0),
+                    isolatedMargin=iso_margin,
+                    isolatedWallet=iso_wallet,
                     positionSide=ps,
-                    unRealizedProfit=D(0),
+                    unRealizedProfit=un_pnl,
                 )
             )
         flat_candidates = {"BTCUSDT"}
@@ -380,6 +389,7 @@ class FakeAster:
                     liquidationPrice=D(0),
                     marginType=self.margin_types.get((account_id, flat_sym), "cross"),
                     isolatedMargin=D(0),
+                    isolatedWallet=D(0),
                     positionSide=PosSide.BOTH,
                     unRealizedProfit=D(0),
                 )
@@ -598,7 +608,9 @@ class FakeAster:
             self.extra_isolated_margins[pk] = self.extra_isolated_margins.get(pk, D(0)) + amt
         else:
             current_extra = self.extra_isolated_margins.get(pk, D(0))
-            if amt > current_extra:
+            unpnl_loss = max(D(0), -self.unrealized_profits.get(pk, D(0)))
+            withdrawable = max(D(0), current_extra - unpnl_loss)
+            if amt > withdrawable:
                 raise AsterError(-4051, "Isolated balance insufficient.")
             self.extra_isolated_margins[pk] = current_extra - amt
         self.margin_adjust_log.append((account_id, normalized_symbol, amt, add, ps_str))

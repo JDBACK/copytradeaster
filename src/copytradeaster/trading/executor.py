@@ -31,6 +31,7 @@ from copytradeaster.domain.models import (
     ExecutionPlan,
     PosSide,
     Side,
+    row_isolated_collateral,
 )
 from copytradeaster.logging_utils import get_logger
 from copytradeaster.storage.repositories import CommandRepo, OrderLinkRepo, SettingsRepo
@@ -649,15 +650,17 @@ class Executor:
         recovery_json: str | None = None
         try:
             rows = await resolved_client.position_risk(plan.account_id, symbol=symbol)
-            pre_margin = Decimal(0)
+            pre_margin: Decimal | None = None
             for row in rows:
                 if (
                     str(getattr(row, "symbol", symbol)) == symbol
                     and getattr(row, "position_side", PosSide.BOTH) == pos_side
-                    and getattr(row, "isolated_margin", None) is not None
+                    and Decimal(str(getattr(row, "position_amt", 0))) != 0
                 ):
-                    pre_margin = Decimal(str(row.isolated_margin))
+                    pre_margin = row_isolated_collateral(row)
                     break
+            if pre_margin is None:
+                return await self._degrade(plan, key, "pre-margin-unavailable:position-missing")
             signed_delta = amount if is_add else -amount
             recovery_json = json.dumps(
                 {

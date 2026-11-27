@@ -67,6 +67,7 @@ class MasterState:
                     margin_type=pos.margin_type,
                     isolated_margin=pos.isolated_margin,
                     deposit_share=pos.deposit_share,
+                    isolated_wallet=pos.isolated_wallet,
                 )
                 for key, pos in self.positions.items()
             },
@@ -369,6 +370,7 @@ class MasterProjector:
                     unrealized_profit=getattr(p, "un_realized_profit", Decimal(0)),
                     margin_type=normalize_margin_type(getattr(p, "margin_type", None)),
                     isolated_margin=getattr(p, "isolated_margin", None),
+                    isolated_wallet=getattr(p, "isolated_wallet", None),
                 )
             # E timestamps are in Aster server time. A local wall-clock cutoff
             # is unsafe within the allowed clock-drift window: a client clock
@@ -433,6 +435,7 @@ class MasterProjector:
                 position.leverage = int(dto.leverage)
                 position.margin_type = normalize_margin_type(getattr(dto, "margin_type", None))
                 position.isolated_margin = getattr(dto, "isolated_margin", None)
+                position.isolated_wallet = getattr(dto, "isolated_wallet", None)
             if refreshed_any:
                 state.event_time = int(time.time() * 1000)
             return refreshed_any

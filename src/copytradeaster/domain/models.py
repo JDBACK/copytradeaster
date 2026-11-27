@@ -177,6 +177,7 @@ class PositionState(_DecimalStrict):
     margin_type: str | None = None
     isolated_margin: Decimal | None = None
     deposit_share: Decimal | None = None
+    isolated_wallet: Decimal | None = None
 
     _DECIMAL_FIELDS: ClassVar[tuple[str, ...]] = (
         "qty",
@@ -186,7 +187,26 @@ class PositionState(_DecimalStrict):
         "unrealized_profit",
         "isolated_margin",
         "deposit_share",
+        "isolated_wallet",
     )
+
+
+def isolated_collateral(position: PositionState) -> Decimal | None:
+    """Allocated isolated collateral (prefer isolatedWallet over uPnL-bearing isolatedMargin)."""
+    if position.isolated_wallet is not None:
+        return position.isolated_wallet
+    return position.isolated_margin
+
+
+def row_isolated_collateral(row: object) -> Decimal | None:
+    """Allocated isolated collateral from a PositionDTO/positionRisk row."""
+    wallet = getattr(row, "isolated_wallet", None)
+    if wallet is not None:
+        return Decimal(str(wallet))
+    margin = getattr(row, "isolated_margin", None)
+    if margin is not None:
+        return Decimal(str(margin))
+    return None
 
 
 @dataclass(slots=True)
@@ -362,6 +382,8 @@ __all__ = [
     "TradingIdentity",
     "ZeroReason",
     "format_money",
+    "isolated_collateral",
     "normalize_margin_type",
     "parse_bool_flag",
+    "row_isolated_collateral",
 ]

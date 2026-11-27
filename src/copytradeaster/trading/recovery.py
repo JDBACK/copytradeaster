@@ -28,6 +28,7 @@ from copytradeaster.domain.models import (
     PosSide,
     Side,
     normalize_margin_type,
+    row_isolated_collateral,
 )
 from copytradeaster.logging_utils import error_category, get_logger
 from copytradeaster.storage.repositories import CommandRepo, OrderLinkRepo
@@ -633,13 +634,12 @@ async def resolve_adjust_margin_boot(
             key, "FAILED", last_error="boot-resolved:adjust-margin-position-flat"
         )
         return "not_applied"
-    current_raw = getattr(matched[0], "isolated_margin", None)
-    if current_raw is None or pre_margin is None or expected_delta is None:
+    current_margin = row_isolated_collateral(matched[0])
+    if current_margin is None or pre_margin is None or expected_delta is None:
         await commands.set_status(
             key, str(row["status"]), last_error="boot-query-unresolved:adjust-margin-context"
         )
         return "unresolved"
-    current_margin = Decimal(str(current_raw))
     observed_delta = current_margin - pre_margin
     tolerance = Decimal("0.02")
     if (expected_delta > 0 and observed_delta >= expected_delta - tolerance) or (

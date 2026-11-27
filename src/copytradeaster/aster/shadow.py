@@ -198,7 +198,7 @@ class ShadowExchange:
             present_symbols.add(position.symbol)
             mode = acct_margins.get(position.symbol, "CROSSED")
             wire_mode = "isolated" if mode == "ISOLATED" else "cross"
-            isolated_margin = (
+            isolated_wallet = (
                 abs(position.qty) * position.entry_price / Decimal(max(1, position.leverage))
                 + position.extra_isolated_margin
                 if mode == "ISOLATED"
@@ -213,7 +213,8 @@ class ShadowExchange:
                     leverage=position.leverage,
                     liquidationPrice=Decimal(0),
                     marginType=wire_mode,
-                    isolatedMargin=isolated_margin,
+                    isolatedMargin=isolated_wallet,
+                    isolatedWallet=isolated_wallet,
                     positionSide=position.position_side,
                     unRealizedProfit=Decimal(0),
                 )
@@ -239,6 +240,7 @@ class ShadowExchange:
                         liquidationPrice=Decimal(0),
                         marginType=wire_mode,
                         isolatedMargin=Decimal(0),
+                        isolatedWallet=Decimal(0),
                         positionSide=ps,
                         unRealizedProfit=Decimal(0),
                     )

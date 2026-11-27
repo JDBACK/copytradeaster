@@ -23,6 +23,7 @@ from copytradeaster.domain.models import (
     SymbolFilters,
     TargetPosition,
     ZeroReason,
+    isolated_collateral,
     normalize_margin_type,
 )
 from copytradeaster.logging_utils import get_logger
@@ -30,6 +31,7 @@ from copytradeaster.master.projector import MasterState
 from copytradeaster.risk.engine import (
     DEFAULT_DEPOSIT_SHARE_MARGIN_CAP,
     deposit_share_quantity,
+    deposit_share_scale_in_delta,
     deviation_exceeded,
     effective_deposit_share_leverage,
     entry_quantity,
@@ -188,13 +190,14 @@ def resolve_deposit_share(master: MasterState, master_pos: PositionState) -> Dec
     """Resolve leader Deposit Share fraction (margin / equity) for a position."""
     if master_pos.deposit_share is not None and master_pos.deposit_share > 0:
         return master_pos.deposit_share
+    collateral = isolated_collateral(master_pos)
     if (
-        master_pos.isolated_margin is not None
-        and master_pos.isolated_margin > 0
+        collateral is not None
+        and collateral > 0
         and master.equity_usdt is not None
         and master.equity_usdt > 0
     ):
-        return master_pos.isolated_margin / master.equity_usdt
+        return collateral / master.equity_usdt
     return None
 
 
@@ -881,6 +884,8 @@ async def _compute_existing_leg_deposit_share(
     zero_reason: ZeroReason | None = None
     dust_flat = False
 
+    actual_collateral = isolated_collateral(follower_pos)
+
     if grow_requested:
         if not ctx.master_fresh or not ctx.entries_allowed:
             grow_suppressed = True
@@ -912,14 +917,16 @@ async def _compute_existing_leg_deposit_share(
                         else follower_pos.entry_price
                     )
                 )
-                existing_margin = (
-                    follower_pos.isolated_margin
+                existing_collateral = (
+                    actual_collateral
                     if (
                         follower_pos.margin_type == "ISOLATED"
-                        and follower_pos.isolated_margin is not None
-                        and follower_pos.isolated_margin > 0
+                        and actual_collateral is not None
+                        and actual_collateral > 0
                     )
-                    else current_abs * ref_price / Decimal(max(1, follower_pos.leverage))
+                    else current_abs
+                    * max(follower_pos.entry_price, ref_price)
+                    / Decimal(max(1, follower_pos.leverage))
                 )
                 budget = (
                     ctx.remaining_margin_budget
@@ -929,35 +936,28 @@ async def _compute_existing_leg_deposit_share(
                 desired_leverage = (
                     master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
                 )
-                decision = deposit_share_quantity(
+                decision = deposit_share_scale_in_delta(
                     follower_equity_usdt(ctx.actual),
                     budget,
                     share,
                     ref_price,
                     desired_leverage,
                     filters,
+                    current_qty_abs=current_abs,
+                    existing_collateral_usdt=existing_collateral,
                     venue_max_leverage=venue_max,
                     operator_max_leverage=ctx.operator_max_leverage,
                     margin_cap=Decimal(1),
-                    existing_margin_usdt=existing_margin,
                 )
-                if decision.qty is not None and decision.qty > current_abs:
-                    delta_qty = decision.qty - current_abs
-                    if (
-                        delta_qty >= filters.min_qty
-                        and delta_qty * ref_price >= filters.min_notional
-                    ):
-                        target_abs = decision.qty
-                        leverage = actual_lev
-                        added_margin = delta_qty * ref_price / Decimal(actual_lev)
-                        if ctx.remaining_margin_budget is not None:
-                            ctx.remaining_margin_budget = max(
-                                Decimal(0), ctx.remaining_margin_budget - added_margin
-                            )
-                elif decision.reason == SkipReason.INSUFFICIENT_MARGIN or (
-                    follower_equity_usdt(ctx.actual) * share > existing_margin
-                    and budget < follower_equity_usdt(ctx.actual) * share - existing_margin
-                ):
+                if decision.qty is not None:
+                    target_abs = current_abs + decision.qty
+                    leverage = actual_lev
+                    added_margin = decision.qty * ref_price / Decimal(actual_lev)
+                    if ctx.remaining_margin_budget is not None:
+                        ctx.remaining_margin_budget = max(
+                            Decimal(0), ctx.remaining_margin_budget - added_margin
+                        )
+                elif decision.reason == SkipReason.INSUFFICIENT_MARGIN:
                     grow_suppressed = True
                     skips.append(await ctx.skip_record(key, SkipReason.INSUFFICIENT_MARGIN))
     elif prev_abs is not None and master_abs < prev_abs:
@@ -970,14 +970,68 @@ async def _compute_existing_leg_deposit_share(
         if (
             follower_pos.margin_type == "ISOLATED"
             and master_margin_type == "ISOLATED"
-            and follower_pos.isolated_margin is not None
+            and actual_collateral is not None
             and ctx.master_fresh
         ):
             share = resolve_deposit_share(ctx.master, master_pos)
             if share is not None and share > 0:
-                desired_margin = follower_equity_usdt(ctx.actual) * share
-                raw_delta = desired_margin - follower_pos.isolated_margin
-                if raw_delta > 0:
+                follower_base_margin = (
+                    current_abs * follower_pos.entry_price / Decimal(max(1, follower_pos.leverage))
+                    if follower_pos.entry_price > 0
+                    else actual_collateral
+                )
+                share_target = follower_equity_usdt(ctx.actual) * share
+                leader_collateral = isolated_collateral(master_pos)
+                leader_base = (
+                    abs(master_pos.qty) * master_pos.entry_price / Decimal(master_pos.leverage)
+                    if master_pos.entry_price > 0 and master_pos.leverage > 0
+                    else None
+                )
+                if (
+                    leader_collateral is not None
+                    and leader_collateral > 0
+                    and leader_base is not None
+                    and leader_base > 0
+                ):
+                    leader_factor = max(Decimal(1), leader_collateral / leader_base)
+                    factor_target = follower_base_margin * leader_factor
+                    if factor_target > actual_collateral:
+                        desired_margin = max(actual_collateral, min(factor_target, share_target))
+                    elif factor_target < actual_collateral:
+                        desired_margin = factor_target
+                    else:
+                        desired_margin = actual_collateral
+                else:
+                    desired_margin = share_target
+                    implied_collateral = (
+                        ctx.master.equity_usdt * share
+                        if ctx.master.equity_usdt is not None and ctx.master.equity_usdt > 0
+                        else None
+                    )
+                    if (
+                        implied_collateral is not None
+                        and leader_base is not None
+                        and leader_base > 0
+                        and abs(implied_collateral - leader_base)
+                        <= max(Decimal("0.05"), leader_base * Decimal("0.01"))
+                    ):
+                        # Leader's implied collateral equals its base initial margin:
+                        # no genuine margin top-up occurred (pure PnL/equity-ratio drift).
+                        desired_margin = follower_base_margin
+                    else:
+                        step_slack = (
+                            filters.step_size
+                            * max(follower_pos.entry_price, follower_pos.mark_price)
+                            / Decimal(max(1, follower_pos.leverage))
+                        )
+                        if (
+                            abs(actual_collateral - follower_base_margin) <= Decimal("0.02")
+                            and Decimal(0) < desired_margin - actual_collateral <= step_slack
+                        ):
+                            desired_margin = actual_collateral
+
+                raw_delta = desired_margin - actual_collateral
+                if raw_delta > 0 and ctx.entries_allowed:
                     budget = (
                         ctx.remaining_margin_budget
                         if ctx.remaining_margin_budget is not None
@@ -987,7 +1041,7 @@ async def _compute_existing_leg_deposit_share(
                     )
                     addable = floor_to_step(min(raw_delta, budget), Decimal("0.01"))
                     if addable >= ctx.margin_sync_min_delta_usdt:
-                        target_isolated_margin = follower_pos.isolated_margin + addable
+                        target_isolated_margin = actual_collateral + addable
                         if ctx.remaining_margin_budget is not None:
                             ctx.remaining_margin_budget = max(
                                 Decimal(0), ctx.remaining_margin_budget - addable
@@ -997,17 +1051,17 @@ async def _compute_existing_leg_deposit_share(
                     initial_margin = (
                         current_abs * base_price / Decimal(max(1, follower_pos.leverage))
                         if base_price > 0
-                        else follower_pos.isolated_margin
+                        else actual_collateral
                     )
                     unpnl_loss = max(Decimal(0), -follower_pos.unrealized_profit)
                     safe_floor = initial_margin + unpnl_loss
                     safe_target = max(desired_margin, safe_floor)
                     reducible = floor_to_step(
-                        max(Decimal(0), follower_pos.isolated_margin - safe_target),
+                        max(Decimal(0), actual_collateral - safe_target),
                         Decimal("0.01"),
                     )
                     if reducible >= ctx.margin_sync_min_delta_usdt:
-                        target_isolated_margin = follower_pos.isolated_margin - reducible
+                        target_isolated_margin = actual_collateral - reducible
 
     target_stop, target_stop_type = target_stop_for_existing(
         master_pos,

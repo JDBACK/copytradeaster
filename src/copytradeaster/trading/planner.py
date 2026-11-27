@@ -37,6 +37,7 @@ from copytradeaster.domain.models import (
     TargetPosition,
     TargetState,
     format_money,
+    isolated_collateral,
 )
 from copytradeaster.risk.engine import floor_to_step
 
@@ -313,17 +314,18 @@ def _plan_for_target(
         opened_or_closed = True
 
     # --- isolated margin sync (unchanged size) ----------------------------------
+    actual_collateral = isolated_collateral(actual_pos)
     if (
         not opened_or_closed
         and actual_abs > 0
         and target.target_isolated_margin is not None
-        and actual_pos.isolated_margin is not None
+        and actual_collateral is not None
         and (
             actual_pos.margin_type == "ISOLATED"
             or (actual_pos.margin_type is None and target.margin_type == "ISOLATED")
         )
     ):
-        margin_delta = target.target_isolated_margin - actual_pos.isolated_margin
+        margin_delta = target.target_isolated_margin - actual_collateral
         abs_delta = floor_to_step(abs(margin_delta), Decimal("0.01"))
         if abs_delta >= margin_sync_min_delta_usdt and abs_delta > Decimal(0):
             adjust_payload: dict[str, str] = {

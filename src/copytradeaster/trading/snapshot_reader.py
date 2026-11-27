@@ -154,6 +154,7 @@ async def read_follower_snapshot(
             unrealized_profit=getattr(p, "un_realized_profit", Decimal(0)),
             margin_type=margin_type,
             isolated_margin=getattr(p, "isolated_margin", None),
+            isolated_wallet=getattr(p, "isolated_wallet", None),
         )
 
     conditional_types = STOP_TYPES + TP_TYPES

@@ -20,6 +20,7 @@ from copytradeaster.domain.models import (
     TargetPosition,
     TargetState,
     ZeroReason,
+    isolated_collateral,
 )
 from copytradeaster.logging_utils import safe_fragment
 from copytradeaster.master.projector import MasterState
@@ -80,19 +81,16 @@ def action_actual_drifted(
     if kind == ActionKind.SET_LEVERAGE:
         return position is None or position.leverage != target.leverage
     if kind == ActionKind.ADJUST_MARGIN:
-        if (
-            position is None
-            or position.isolated_margin is None
-            or target.target_isolated_margin is None
-        ):
+        actual_collateral = isolated_collateral(position) if position is not None else None
+        if actual_collateral is None or target.target_isolated_margin is None:
             return False
         wanted_delta = Decimal(action.payload.get("amount", "0"))
         if wanted_delta <= 0:
             return False
         is_add = str(action.payload.get("type", "1")) == "1"
         if is_add:
-            return target.target_isolated_margin - position.isolated_margin >= wanted_delta
-        return position.isolated_margin - target.target_isolated_margin >= wanted_delta
+            return target.target_isolated_margin - actual_collateral >= wanted_delta
+        return actual_collateral - target.target_isolated_margin >= wanted_delta
     if kind == ActionKind.MARKET_OPEN:
         return position is None or abs(position.qty) < abs(target.qty)
     if kind == ActionKind.MARKET_CLOSE:

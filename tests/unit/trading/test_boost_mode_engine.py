@@ -276,7 +276,7 @@ async def test_deposit_share_equity_sizing_no_post_fill_shrink_and_multi_leg(tmp
         # 250 * 50x / 2500 = 5.00 XAU (NOT 750 * 0.25 * 50 / 2500 = 3.75!)
         xau = _master_pos(
             "XAUUSDT",
-            "10.0",
+            "50.0",
             entry="2500",
             leverage=50,
             isolated_margin="2500",  # fallback isolated_margin / master.equity_usdt = 0.25
@@ -785,3 +785,307 @@ async def test_multi_leg_batch_enforces_total_margin_cap_and_opt_in_naked_guard(
         assert [s.reason for s in skips] == [SkipReason.NO_STOP]
     finally:
         await guarded.db.close()
+
+
+async def test_isolated_wallet_ignores_upnl_swings_and_boot_recovery_uses_wallet(tmp_path):
+    """Regression #1: isolatedMargin = isolatedWallet + uPnL must NOT trigger ADJUST_MARGIN
+    churn, -4051 profit withdrawals, or false-CONFIRMED boot recovery on uPnL swings."""
+    stack = await _build_boost_stack(tmp_path)
+    try:
+        btc = _master_pos(
+            "BTCUSDT",
+            "1.25",
+            entry="100000",
+            leverage=50,
+            isolated_margin="2500",
+            deposit_share="0.25",
+        )
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        ms = MasterState(available_usdt=D("7500"), equity_usdt=D("10000"), positions={btc.key: btc})
+        await stack.reconciler.reconcile(ms, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # +200 positive uPnL inflates isolatedMargin to 450 while isolatedWallet remains 250.
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:BOTH")] = D("200")
+        rows = await stack.fake.position_risk("copyc1", "BTCUSDT")
+        assert rows[0].isolated_wallet == D("250")
+        assert rows[0].isolated_margin == D("450")
+        rep_up = await stack.reconciler.reconcile(ms, reason="upnl-profit")
+        assert rep_up.per_account["copyc1"] == 0
+        assert stack.fake.margin_adjust_log == []
+
+        # -100 negative uPnL shrinks isolatedMargin to 150 while isolatedWallet remains 250.
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:BOTH")] = D("-100")
+        rep_dn = await stack.reconciler.reconcile(ms, reason="upnl-loss")
+        assert rep_dn.per_account["copyc1"] == 0
+        assert stack.fake.margin_adjust_log == []
+
+        # Timeout on ADJUST_MARGIN +50: uPnL swings +120 during timeout while wallet stays 250.
+        # Boot recovery MUST prove not_applied (FAILED), NOT falsely confirm off isolatedMargin!
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:BOTH")] = D("0")
+        stack.fake.fail_next["copyc1"] = "timeout"
+        action = ExecutionAction(
+            kind=ActionKind.ADJUST_MARGIN,
+            symbol="BTCUSDT",
+            payload={"symbol": "BTCUSDT", "amount": "50", "type": "1"},
+            client_order_id=None,
+            replaces_client_order_id=None,
+            priority=1,
+            revision=10,
+        )
+        res = await stack.executor.submit(ExecutionPlan("copyc1", None, [action]))
+        assert res[0].status == "UNKNOWN"
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:BOTH")] = D("120")
+        rep_not_applied = await resolve_boot_unknowns(
+            lambda _aid: stack.fake, stack.commands, stack.links
+        )
+        assert rep_not_applied.failed_not_found == 1
+        assert rep_not_applied.confirmed == 0
+
+        # Now server actually applied +50 to isolatedWallet (300) while uPnL dropped -80
+        # (isolatedMargin=220 < 250): boot recovery MUST still CONFIRM via isolatedWallet!
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:BOTH")] = D("0")
+        stack.fake.fail_next["copyc1"] = "timeout"
+        action2 = ExecutionAction(
+            kind=ActionKind.ADJUST_MARGIN,
+            symbol="BTCUSDT",
+            payload={"symbol": "BTCUSDT", "amount": "50", "type": "1"},
+            client_order_id=None,
+            replaces_client_order_id=None,
+            priority=1,
+            revision=11,
+        )
+        res2 = await stack.executor.submit(ExecutionPlan("copyc1", None, [action2]))
+        assert res2[0].status == "UNKNOWN"
+        stack.fake.extra_isolated_margins[("copyc1", "BTCUSDT:BOTH")] = D("50")
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:BOTH")] = D("-80")
+        rep_confirmed = await resolve_boot_unknowns(
+            lambda _aid: stack.fake, stack.commands, stack.links
+        )
+        assert rep_confirmed.confirmed == 1
+        assert rep_confirmed.unresolved == 0
+    finally:
+        await stack.db.close()
+
+
+async def test_zero_command_invariant_on_step_rounding_and_clamped_leverage_pnl_drift(tmp_path):
+    """Regression #2: step-size rounding (BTC @ 60k, step=0.01) and clamped-leverage PnL
+    oscillations (BZUSDT 50x->25x, -2% dip & bounce) emit 0 ADJUST_MARGIN commands,
+    while a genuine leader margin top-up still mirrors 1:1."""
+    stack = await _build_boost_stack(tmp_path)
+    try:
+        # Part A: step-size rounding (BTC @ 60000, step=0.01 -> 0.20 BTC = 240 wallet vs 250 target)
+        stack.fake.symbol_prices["BTCUSDT"] = D("60000")
+        stack.coordinator._filters_provider = lambda: {
+            "BTCUSDT": _sym_filters("BTCUSDT", step="0.01", tick="0.1"),
+            "BZUSDT": _sym_filters("BZUSDT", step="0.1", tick="0.01"),
+        }
+        btc_round = _master_pos(
+            "BTCUSDT",
+            "2.08",
+            entry="60000",
+            leverage=50,
+            deposit_share="0.25",
+        )
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        m_round = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={btc_round.key: btc_round}
+        )
+        await stack.reconciler.reconcile(m_round, reason="open-rounded")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.20")
+        # 2nd and 3rd reconciles on the EXACT same MasterState MUST emit 0 commands!
+        assert (await stack.reconciler.reconcile(m_round, reason="steady-1")).per_account[
+            "copyc1"
+        ] == 0
+        assert (await stack.reconciler.reconcile(m_round, reason="steady-2")).per_account[
+            "copyc1"
+        ] == 0
+        assert stack.fake.margin_adjust_log == []
+
+        # Close BTC so BZUSDT starts cleanly at 1000 equity
+        m_flat = MasterState(available_usdt=D("10000"), equity_usdt=D("10000"), positions={})
+        await stack.reconciler.reconcile(m_flat, reason="close-btc")
+
+        # Part B: clamped leverage BZUSDT (leader 50x margin=2000 on 10k; follower 25x wallet=200)
+        bz_open = _master_pos(
+            "BZUSDT",
+            "1250",
+            entry="80",
+            mark="80",
+            leverage=50,
+            isolated_margin="2000",
+            deposit_share="0.20",
+        )
+        await stack.trades.open_trade("BZUSDT", "BOTH", None, direction=1)
+        m_bz_open = MasterState(
+            available_usdt=D("8000"), equity_usdt=D("10000"), positions={bz_open.key: bz_open}
+        )
+        await stack.reconciler.reconcile(m_bz_open, reason="open-bz")
+        assert stack.fake.positions[("copyc1", "BZUSDT:BOTH")] == D("62.5")
+        assert stack.fake.symbol_leverages[("copyc1", "BZUSDT")] == 25
+
+        # -2% dip: leader equity 10k->8k (share drifts 0.20->0.25) while leader wallet stays 2000;
+        # follower (25x) uPnL = -100 (equity 900). MUST emit 0 ADJUST_MARGIN commands!
+        stack.fake.symbol_prices["BZUSDT"] = D("78.4")
+        stack.fake.unrealized_profits[("copyc1", "BZUSDT:BOTH")] = D("-100")
+        bz_dip = _master_pos(
+            "BZUSDT",
+            "1250",
+            entry="80",
+            mark="78.4",
+            leverage=50,
+            isolated_margin="2000",
+            deposit_share="0.25",
+        )
+        m_bz_dip = MasterState(
+            available_usdt=D("6000"), equity_usdt=D("8000"), positions={bz_dip.key: bz_dip}
+        )
+        assert (await stack.reconciler.reconcile(m_bz_dip, reason="bz-dip")).per_account[
+            "copyc1"
+        ] == 0
+
+        # Bounce back to 80 (share returns 0.25->0.20): MUST emit 0 commands!
+        stack.fake.symbol_prices["BZUSDT"] = D("80")
+        stack.fake.unrealized_profits[("copyc1", "BZUSDT:BOTH")] = D("0")
+        assert (await stack.reconciler.reconcile(m_bz_open, reason="bz-bounce")).per_account[
+            "copyc1"
+        ] == 0
+        assert stack.fake.margin_adjust_log == []
+
+        # Genuine leader top-up 2000 -> 3000 (1.5x base) mirrors +100 once and stays 0 on next dip
+        bz_topup = _master_pos(
+            "BZUSDT",
+            "1250",
+            entry="80",
+            mark="80",
+            leverage=50,
+            isolated_margin="3000",
+            deposit_share="0.30",
+        )
+        m_bz_topup = MasterState(
+            available_usdt=D("7000"), equity_usdt=D("10000"), positions={bz_topup.key: bz_topup}
+        )
+        rep_topup = await stack.reconciler.reconcile(m_bz_topup, reason="bz-real-topup")
+        assert rep_topup.per_account["copyc1"] == 1
+        assert stack.fake.margin_adjust_log == [("copyc1", "BZUSDT", D("100"), True, None)]
+        # Subsequent pump/dip with unchanged 3000 leader wallet stays 0 commands
+        stack.fake.unrealized_profits[("copyc1", "BZUSDT:BOTH")] = D("500")
+        bz_topup_pump = _master_pos(
+            "BZUSDT",
+            "1250",
+            entry="80",
+            mark="88",
+            leverage=50,
+            isolated_margin="3000",
+            deposit_share="0.15",
+        )
+        m_bz_pump = MasterState(
+            available_usdt=D("17000"),
+            equity_usdt=D("20000"),
+            positions={bz_topup_pump.key: bz_topup_pump},
+        )
+        assert (
+            await stack.reconciler.reconcile(m_bz_pump, reason="bz-post-topup-pump")
+        ).per_account["copyc1"] == 0
+    finally:
+        await stack.db.close()
+
+
+async def test_scale_in_after_topup_and_price_drop_never_oversizes(tmp_path):
+    """Regression #3 E2E: scale-in after margin top-up sizes strictly from incremental margin
+    (no +70% explosion), and price-drop scale-in with available=0 skips cleanly."""
+    stack = await _build_boost_stack(tmp_path)
+    try:
+        btc = _master_pos("BTCUSDT", "1.25", entry="100000", leverage=50, deposit_share="0.25")
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        m1 = MasterState(available_usdt=D("7500"), equity_usdt=D("10000"), positions={btc.key: btc})
+        await stack.reconciler.reconcile(m1, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # Top up isolated margin to 400 and leave only 50 available (simulate other open margin)
+        stack.fake.extra_isolated_margins[("copyc1", "BTCUSDT:BOTH")] = D("150")
+        stack.fake.balances["copyc1"] = D("450")  # wallet 400 + avail 50
+        # Override equity=1000, available=50 via direct targets_for check AND FakeAster scale-in
+        btc_grow = _master_pos(
+            "BTCUSDT", "1.375", entry="100000", leverage=50, deposit_share="0.425"
+        )
+        m_grow = MasterState(
+            available_usdt=D("5750"), equity_usdt=D("10000"), positions={btc_grow.key: btc_grow}
+        )
+        snap = await stack.coordinator.snapshot_follower(stack.coordinator.followers[0])
+        snap.equity_usdt = D("1000")
+        snap.available_usdt = D("50")
+        targets, skips = await stack.coordinator.targets_for(
+            "copyc1",
+            m_grow,
+            snap,
+            await stack.settings.get_policy("copyc1"),
+            client=stack.fake,
+        )
+        assert skips == []
+        # Strictly incremental: +25 margin * 50 / 100000 = +0.012 -> 0.137 (NOT 0.212!)
+        assert targets[0].qty == D("0.137")
+
+        # Price drop 100k -> 90k with available=0: MUST skip with INSUFFICIENT_MARGIN, keep 0.125
+        btc_drop = _master_pos(
+            "BTCUSDT", "1.5", entry="100000", mark="90000", leverage=50, deposit_share="0.30"
+        )
+        m_drop = MasterState(
+            available_usdt=D("7000"), equity_usdt=D("10000"), positions={btc_drop.key: btc_drop}
+        )
+        snap.available_usdt = D("0")
+        snap.positions[btc.key].isolated_wallet = D("250")
+        targets_drop, skips_drop = await stack.coordinator.targets_for(
+            "copyc1",
+            m_drop,
+            snap,
+            await stack.settings.get_policy("copyc1"),
+            client=stack.fake,
+        )
+        assert targets_drop[0].qty == D("0.125")
+        assert targets_drop[0].preserve_master_ref is True
+        assert [s.reason for s in skips_drop] == [SkipReason.INSUFFICIENT_MARGIN]
+    finally:
+        await stack.db.close()
+
+
+async def test_adjust_margin_paused_gate_and_missing_pre_margin_fail_closed(tmp_path):
+    """Regression #4: (a) allow_new_entries=false blocks ADJUST_MARGIN (+);
+    (b) missing/flat pre-send position_risk fails closed without sending modify_position_margin."""
+    stack = await _build_boost_stack(tmp_path)
+    try:
+        btc = _master_pos("BTCUSDT", "1.25", entry="100000", leverage=50, deposit_share="0.25")
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        m1 = MasterState(available_usdt=D("7500"), equity_usdt=D("10000"), positions={btc.key: btc})
+        await stack.reconciler.reconcile(m1, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # Pause entries -> leader top-up MUST NOT commit new capital via ADJUST_MARGIN (+)
+        await stack.settings.set_flag("allow_new_entries", "false")
+        btc_topup = _master_pos(
+            "BTCUSDT", "1.25", entry="100000", leverage=50, deposit_share="0.45"
+        )
+        m_topup = MasterState(
+            available_usdt=D("5500"), equity_usdt=D("10000"), positions={btc_topup.key: btc_topup}
+        )
+        rep_paused = await stack.reconciler.reconcile(m_topup, reason="paused-topup")
+        assert rep_paused.per_account["copyc1"] == 0
+        assert stack.fake.margin_adjust_log == []
+
+        # Missing open position row before ADJUST_MARGIN -> Executor MUST fail closed before send
+        stack.fake.positions.clear()
+        action = ExecutionAction(
+            kind=ActionKind.ADJUST_MARGIN,
+            symbol="BTCUSDT",
+            payload={"symbol": "BTCUSDT", "amount": "50", "type": "1"},
+            client_order_id=None,
+            replaces_client_order_id=None,
+            priority=1,
+            revision=99,
+        )
+        results = await stack.executor.submit(ExecutionPlan("copyc1", None, [action]))
+        assert results[0].status == "FAILED"
+        assert results[0].error == "pre-margin-unavailable:position-missing"
+        assert stack.fake.margin_adjust_log == []
+    finally:
+        await stack.db.close()

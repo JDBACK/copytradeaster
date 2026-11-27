@@ -30,6 +30,7 @@ from copytradeaster.notifications.formatter import format_confirmed_action
 from copytradeaster.risk.engine import (
     DEFAULT_DEPOSIT_SHARE_MARGIN_CAP,
     deposit_share_quantity,
+    deposit_share_scale_in_delta,
     effective_deposit_share_leverage,
 )
 from copytradeaster.trading.snapshot_reader import read_follower_snapshot
@@ -183,6 +184,41 @@ class TestDepositShareSizingMath:
         huge = deposit_share_quantity(D("100000"), D("100000"), D("0.5"), D("100"), 20, flt)
         assert huge.reason is None
         assert huge.qty == D("10.0")
+
+    def test_scale_in_delta_strictly_incremental_after_topup_and_price_drop(self):
+        """Regression #3: incremental scale-in never re-leverages topped-up collateral
+        or exceeds available * margin_cap on a price drop."""
+        btc = _filters(symbol="BTCUSDT", step="0.001", min_qty="0.001")
+
+        # Case 1: follower holds 0.125 BTC @ 100k (50x), topped up to 400 wallet, avail=50.
+        # Leader scales in +10% (share 0.40 -> 0.425): wanted_delta_margin = 25 <= 47.5 -> +0.012
+        d1 = deposit_share_scale_in_delta(
+            follower_equity_usdt=D("1000"),
+            follower_available_usdt=D("50"),
+            deposit_share=D("0.425"),
+            reference_price=D("100000"),
+            desired_leverage=50,
+            filters=btc,
+            current_qty_abs=D("0.125"),
+            existing_collateral_usdt=D("400"),
+        )
+        assert d1.reason is None
+        assert d1.qty == D("0.012")
+        assert d1.qty * D("100000") / D("50") <= D("50") * D("0.95")
+
+        # Case 2: price dropped 100k -> 90k with available=0 -> MUST return INSUFFICIENT_MARGIN
+        d2 = deposit_share_scale_in_delta(
+            follower_equity_usdt=D("1000"),
+            follower_available_usdt=D("0"),
+            deposit_share=D("0.30"),
+            reference_price=D("90000"),
+            desired_leverage=50,
+            filters=btc,
+            current_qty_abs=D("0.125"),
+            existing_collateral_usdt=D("250"),
+        )
+        assert d2.qty is None
+        assert d2.reason == SkipReason.INSUFFICIENT_MARGIN
 
 
 class TestConfigAndModelExtensions:
