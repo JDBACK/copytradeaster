@@ -842,8 +842,8 @@ copytradeaster/
 ├── miniapp/                        # Mini App frontend (Vite+React+TS, Stage 3: 4-tab shell)
 ├── scripts/                        # operational scripts + doc-budgets.json (карта: scripts/AGENTS.md)
 ├── docs/                           # документация; карта — docs/AGENTS.md
-├── src/copytradeaster/             # backend: app.py / config.py + 14 пакетов
-│                                   # (domain, aster, master, risk, trading, history,
+├── src/copytradeaster/             # backend: app.py / config.py + 15 пакетов
+│                                   # (domain, aster, bridge, master, risk, trading, history,
 │                                   #  storage, credentials, notifications, onboarding,
 │                                   #  application, telegram, miniapp, cli)
 ├── tests/                          # unit/ + integration/ + testnet/ + replay/

@@ -66,11 +66,11 @@ except ImportError:  # any other invocation style: load sibling by path
 ROOT = Path(__file__).resolve().parent.parent
 
 EXPECTED_POST = 27
-EXPECTED_PKG = 14
+EXPECTED_PKG = 15
 EXPECTED_PNG = 20
 EXPECTED_ASSETS = 18
 EXPECTED_SECTIONS = 20
-EXPECTED_MIGR = 65
+EXPECTED_MIGR = 66
 EXPECTED_CLI = 13
 EXPECTED_TABS = 4
 

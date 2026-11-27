@@ -4,6 +4,21 @@
 кампания зафиксирована в `feature/frontend`; ветка Stage 3 части 2
 `codex/stage-3-mini-app-part2` смержена ранее.
 
+> **PentagonStream Signal Bridge, 1:1 Boost Mode, Re-Entry Prompt и Live AsterDex Testnet E2E (2026-11-27, ветка `feat/pentagon-testnet-e2e` поверх `main` @ `b5d11de`, PR #2–#5):**
+> завершена сквозная кросс-репозиторная интеграция `pentagonstream` (`PositionTracker(confirm_frames=2)` + `SignalBridgePublisher`) → аутентифицированный HTTP (`POST /bridge/v1/master-state`, `POST /bridge/v1/heartbeat`, `GET /bridge/v1/health`) → `copytradeaster` (`SignalBridgeServer` + `SignalBridgeSource` + `App` + `Stage2Process` + `NotificationRouter` + `UserApplicationService` + `AsterClient`), миграция БД #65 (`reentry_prompts` + `sync_basis.reentry_prompted_trade_id`, всего 66 миграций `0..65`), post-merge стыковка `reentry_prompt_enabled`/`reentry_prompts` в `App` и pre-initial-state guard в `AppStage2RuntimeAdapter.reconcile_all` / `is_master_position_open`.
+> **Офлайн и статические гейты (`feat/pentagon-testnet-e2e`)**: backend **1895 passed / 2 skipped / 97 deselected** (`tests/unit/risk/test_deposit_share_sizing.py`, `tests/unit/trading/test_boost_mode_engine.py`, `tests/unit/bridge/test_signal_bridge_receiver.py`, `tests/unit/trading/test_reentry_prompt.py`, `tests/unit/telegram/test_reentry_callbacks.py`, `tests/integration/test_signal_bridge_e2e_fake.py`, `tests/unit/application/test_adapters.py`); `ruff check .` / `ruff format --check .`, `check_doc_budgets.py`, `check_doc_links.py`, `check_doc_facts.py` — все PASS.
+> **Live AsterDex Testnet E2E (`CT_TESTNET=1`, `CT_ALLOW_MAINNET=false`, `https://fapi.asterdex-testnet.com`)**:
+> `tests/testnet/test_pentagon_bridge_live_e2e.py::test_pentagon_signal_bridge_full_live_e2e` — **1 passed за 174.67s** (повторный прогон на финальном отформатированном дереве; 36 `CONFIRMED` реальных команд на изолированном single-asset HEDGE фолловере `pbe-f01`, `1001.96 USDT + 1000 ASTER`, `0` ошибок):
+> S1 naked 1:1 `Deposit Share` `BTCUSDT:LONG` (`qty=0.016 == expected`, `ISOLATED 20x`, `order_id=2453348228`, `0` `SAFETY_NAKED` на sweep);
+> S2 TP/SL attach (`sl1=2453348430`, `tp=2453348435`) + replace-before-cancel (`sl2=2453348443`, `0` дублей, `0` команд в steady);
+> S3 scale-in (`0.016→0.024`) + реальный `POST /fapi/v3/positionMargin` (`isolatedWallet` `74.06408612→123.39408612`, `+49.33 USDT`, `0` команд на последующем sweep — uPnL-иммунитет подтверждён вживую) + partial close (`0.024→0.012`);
+> S4 Hedge Mode (`BTCUSDT:LONG 0.012` + `BTCUSDT:SHORT -0.012`) + динамический не-whitelist commodity `CLUSDT:LONG` (`order_id=850879`, `qty=1.164`, lazy `leverageBracket` зажал `50x→2x` с сохранением `Deposit Share`);
+> S5 scrolled-viewport freeze (`is_scrolled=True`: невидимые `BTCUSDT:LONG` и `CLUSDT:LONG` заморожены, видимый `ETHUSDT:LONG 0.462` открыт);
+> S6 ручной `External Close` `ETHUSDT:LONG` (`order_id=2669579425`) → на scale-in лидера фолловер остался `0` (flat) и `0` `REENTRY_PROMPT`;
+> S7 реальный fill защитного `STOP_MARKET` по `BTCUSDT:LONG` (`order_id=2453349747`, `FILLED`) → автоперезаход OFF, ровно 1 durable `REENTRY_PROMPT` с 2-кнопочной клавиатурой (`🔄 Перезайти обратно` / `⏭ Пропустить`) → `UserApplicationService.confirm_reentry` снял latch и немедленно перезашёл на Testnet (`order_id=2453350205`, `qty=0.020`, новый SL `2453350251`);
+> S8 реальный wall-clock stale heartbeat (`bridge_stale_seconds=4` → close-only, новый `XAUUSDT` заблокирован → восстановление `READY`) + прогон реального хронологического среза 54ч Boost-архива (`all_snapshots.json` idx `40..49` через `PositionTracker(confirm_frames=2)`: `BTCUSDT:SHORT -0.105 50x ISOLATED`, TP, `+4.04 USDT` margin sync, чистое закрытие) + независимый signed REST аудит `FLAT-ALL` (`0` позиций, `0` открытых ордеров).
+> **Mainnet остаётся строго заблокирован (`CT_ALLOW_MAINNET=false`).**
+
 > **Предмайнетный аудит, рефакторинг, hardening и live Testnet E2E (2026-11-23, `main` поверх `67acb50` → `1b1f59d` + Phase 4 docs):**
 > выполнен полный 4-фазный цикл (аудит + вердикт по Bend: `DO NOT adopt` из-за `u24`/`f24` vs `_DecimalStrict`),
 > закрыты все `SEC-01..SEC-18` (secret-safe formatter, отзыв доступа/WS `4003`, `AsterNetworkProfile.aster_chain`,

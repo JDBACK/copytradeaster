@@ -35,6 +35,8 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `trading/test_corrective_invariants.py` | Cross-component regressions from the independent pre-mainnet review over planner/executor/coordinator seams |
 | `trading/test_journal_audit.py` | P8a healing acceptance: deterministic-failure classification + intent match over journal rows |
 | `trading/test_boost_mode_engine.py` | Boost Mode E2E: 1:1 Deposit Share equity sizing, leverage clamping, no-SL fidelity, `ADJUST_MARGIN` top-up/reduction + timeout recovery, dynamic symbols (`CLUSDT`/`BZUSDT`/`XAUUSDT`) + Hedge Mode, `is_scrolled` freeze, dynamic `MarkPriceCoordinator` |
+| `trading/test_reentry_prompt.py` | External Close provenance (SL/TP/liquidation/ADL vs fail-closed manual), single durable `REENTRY_PROMPT` per episode+gen, `confirm_reentry`/`skip_reentry` atomic single-use consume |
+| `bridge/test_signal_bridge_receiver.py` | Signal Bridge v1 receiver: Bearer auth, 401/400/413/500 & NaN rejection, atomic `(epoch,seq)` watermark, scrolled freeze, offline hold, stale close-only watchdog |
 | `risk/test_engine_sizing.py` | Pure math: `floor_to_step`, `entry_quantity` (0.019 from 1000×1%), clamps/skips, `post_fill_cap`, `scaled_reduce`, `margin_check`, `deviation_exceeded` |
 | `risk/test_deposit_share_sizing.py` | 1:1 Deposit Share pure math (`deposit_share_quantity`, `deposit_share_scale_in_delta`), PR #2 config guards/redaction, `_DecimalStrict` models, `modify_position_margin` wire/shadow/fake + `isolatedWallet` equity snapshot |
 | `domain/test_models_invariants.py` | `QtyDecision` exactly-one-field, `PositionKey` hash/eq, Decimal-only (float forbidden) |
@@ -121,6 +123,7 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `telegram/test_renderers.py` | Pure renderers: dashboard/status/admin/activity/notifications/help/onboarding copy, callback byte budget, 4096 bound, secret-safety |
 | `telegram/test_access.py` | `CaptchaChallengeStore`: chat/user binding, single-use, TTL, wrong-attempt blocking, cooldown, callback budgets |
 | `telegram/test_middleware.py` | `BoundedTaskTracker` admit/release/drain, fail-closed private access, busy/unknown no-ops |
+| `telegram/test_reentry_callbacks.py` | Re-Entry Prompt 2-button inline keyboard (`<=64B` callbacks), `ReentryCallback` routing, owner check & single-use confirm/skip over `user_events_only=True` |
 | `miniapp/test_server.py` | Transport core: initData-auth/dev-mode, builder prepare/submit/recover/resume, dashboard/positions/pause/resume/confirmations, activity, notifications, static/security headers, client-log sanitize |
 | `miniapp/test_status_server.py` | Status route: auth gate, strict boolean-only body, exact safe DTO shape, secret-safe error mapping |
 | `miniapp/test_account_builder_server.py` | Account-builder + reauthorize: auth/forgery rejection, strict bodies, DTO denylist, prepare ignores client fields |
@@ -158,6 +161,7 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `test_phase2_seams.py` | Cross-track Seams A–E: `AESGCM-v2` AAD onboarding attempts, WS `4003` eviction + outbox cancellation on revoke/disconnect, closed-trade net-PnL + `non_usdt_cost` parity, first-frame WS auth, `DeltaDispatcher` pause drain |
 | `test_resume_snapshot_tuple_contract.py` | P0 tuple regression `(AccountState, captured_at)`: resume/dashboard/positions unpack before validate/render; TTL-stale |
 | `test_shadow_scale.py` | Non-certifying scale preflight (30×100 + 100×20): 0 signed requests, `FAILED=UNKNOWN=0`, <60s. `CT_LOAD=1` only |
+| `test_signal_bridge_e2e_fake.py` | Full `App(signal_bridge)` + `Stage2Process` + `SignalBridgeServer` + `FakeAster`: zero-master boot, 1:1 Boost, margin top-up, Hedge+dynamic, scrolled freeze, stale close-only, Re-Entry Prompt confirm/skip & pre-initial guard |
 
 ## replay — deterministic WS projector
 
@@ -173,22 +177,9 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `margin_call.json` | MARGIN_CALL — position intact, episode alive |
 
 ## testnet — signed live (testnet only)
-
-Gate: root `tests/conftest.py` marks every path under `tests/testnet` and skips
-without `CT_TESTNET=1`, including newly added files. Per-file markers stay explicit.
-Signed load additionally requires `CT_LOAD=1`; subprocess workers check opt-in.
-A process-wide file lock serializes signed pytest campaigns on shared accounts.
-
-Testnet accounts, balances and position mode are disposable — the faucet refills
-them (1000 test USDT/day) and the exchange holds no real value. A live scenario may
-therefore place real signed orders, switch position mode, cancel protection and end
-in any state it can explain: the standing constraints are `CT_ALLOW_MAINNET=false`,
-flat-with-no-open-orders cleanup in `finally`, and one campaign at a time per account
-(the file lock above). Do not describe these runs as needing separate authorization.
-
-Historical corrective live package: `test_engine_corrective_live.py` (LC1–LC6), with signed evidence and unconditional audited cleanup. Its append-only plan is retained for provenance; current engine acceptance (including migration #62) is in `test_one_way_engine_e2e.py` and `docs/ENGINE_TEST_STATUS_2026-08.md`.
-Protocol: `wallet.txt` at repo root (git-ignored, never commit) with section blocks `main`/`copyc1`/`copyc2`/`copyc3`/`builder`/`builder-gate`; `ensure_testnet_guard` (host + chains 714/56), pre/post `flatten` (cancel + MARKET-close to flat in `finally`), scratch DBs via `sqlite3.backup` (never touch prod).
-Format per block (parser: `src/copytradeaster/cli/main.py:parse_wallet_file`, typos are literal): label line, then `evm adress: 0x…` (user), `api wallet adress: 0x…` (signer), `privte key: 0x…` (66-hex signer key), optional `main privte key: 0x…`. Fund accounts from the testnet faucet (`https://www.asterdex-testnet.com/en/faucet`: 1000 test USDT + 1000 test ASTER once a day); example shape in `tests/unit/cli/test_wallet_parser.py:WALLET_FIXTURE`.
+Gate: root `tests/conftest.py` marks every path under `tests/testnet` and skips without `CT_TESTNET=1`. Signed load also requires `CT_LOAD=1`. A process-wide file lock serializes signed pytest campaigns on shared accounts.
+Testnet accounts, balances, and position mode are disposable (faucet refills 1000 test USDT/day, zero real value). Live runs require `CT_ALLOW_MAINNET=false`, flat-with-no-open-orders cleanup in `finally`, and one campaign at a time per account (no separate authorization needed).
+Protocol: `wallet.txt` (git-ignored; `parse_wallet_file` literal typos `evm adress`/`privte key`) or `0600` provisioned scratch DB (`scripts/provision_scale_testnet.py`); `ensure_testnet_guard` (host + chains 714/56); scratch DBs via `sqlite3.backup` (never touch prod); pre/post `flatten` in `finally`. Historical LC1–LC6: `test_engine_corrective_live.py`.
 
 | File | Scenario |
 |---|---|
@@ -224,6 +215,7 @@ Format per block (parser: `src/copytradeaster/cli/main.py:parse_wallet_file`, ty
 | `test_live_mark_partial_acceptance.py` | Merge-review corrective P1-2: per-symbol quote coverage. Testnet half proves the REST fallback covers every whitelisted symbol and only then publishes `live`; mainnet half (opt-in `MARK_PARTIAL_LIVE_MAINNET=1`) streams BTCUSDT and never ZZZUSDT and asserts the fallback keeps asking for the silent symbol only. Public unsigned market data: no credentials, no orders |
 | `test_live_net_close_card_acceptance.py` | Net close card over REAL Telegram: reuses the P2.3 isolated-copy fixture, drives the production history worker and durable delivery sweep, re-renders the row at send time and asserts the delivered text before the real Bot API leg. Default owner account pays fees in ASTER, so it pins the honest gross fallback (**1 passed 46.6s**); `NET_CARD_ACCOUNT=copyc2` exercises the proven-net path and **passed 45.1s** (net line delivered, gross line absent, so the send-time render provably ran). Three harness facts each cost a false green: the row query must be `SELECT *` (the renderer reads `account_id`/`trade_ref`; a narrow projection silently keeps the stored text), the row must be bound to this trade's episode through the follower's own close fill (`trade_ref` from `follower_episode_allocations`) because one catch-up sweep republishes several already published open/close pairs, and a retargeted follower must be flattened first — the shared fixture only flattens its own account, and a leftover 0.001 turns the close into 0.003 |
 | `test_live_channel_cadence_acceptance.py` | Merge-review correctives P1-5/P1-6 + SEC-06 first-frame WS auth: drives the REAL `/miniapp/api/live` WebSocket (`{"type":"auth","ticket":...}`, rejects `?ticket=`) over a minted stub session (`data/make_preview_init.py`). Asserts hello baseline + strictly increasing revisions, coalesced invalidation rate, bounded catch-up burst, and single-use ticket (`4001` on replay). `MINIAPP_LOCAL_URL` retargets; never sends trading commands |
+| `test_pentagon_bridge_live_e2e.py` | Full cross-repo live Testnet E2E (`pentagonstream` `PositionTracker(confirm_frames=2)` + `SignalBridgePublisher` -> HTTP -> `Stage2Process`/`App`/`AsterClient`): S1–S8 (naked Deposit Share open, TP/SL replace, scale-in + `positionMargin` top-up + uPnL immunity + partial, Hedge+dynamic `CLUSDT` clamp, scrolled freeze, manual external close, live own-SL -> `REENTRY_PROMPT` -> `confirm_reentry`, stale guard + 54h Boost slice + flat audit) |
 | `support/app_live.py` | Controlled production-App admission helper for focused signed Mini App acceptance tests that use REST rebuilds instead of the background master WS loop |
 | `support/builder_live.py` | Shared helpers: wallet.txt parsing, testnet guard, signed reads, state snapshot, flatten |
 

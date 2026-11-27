@@ -45,6 +45,7 @@ from copytradeaster.storage.repositories import (
     MasterEventRepo,
     NonceStore,
     OrderLinkRepo,
+    ReentryPromptRepo,
     SettingsRepo,
     SyncBasisRepo,
 )
@@ -180,6 +181,7 @@ class App:
         self.history_live_publish = None
         self.nonces = NonceStore(self.db)
         self.basis = SyncBasisRepo(self.db)
+        self.reentry_prompts = ReentryPromptRepo(self.db)
         self.follower_registry = FollowerRegistry(max_real_followers=cfg.max_followers)
         self.follower_snapshots = FollowerSnapshotStore()
         self.shadow_exchange = ShadowExchange(
@@ -273,6 +275,8 @@ class App:
             allow_dynamic_symbols=cfg.dynamic_symbols_enabled,
             deposit_share_margin_cap=cfg.deposit_share_margin_cap,
             margin_sync_min_delta_usdt=cfg.margin_sync_min_delta_usdt,
+            reentry_prompt_enabled=cfg.reentry_prompt_enabled,
+            reentry_prompts=self.reentry_prompts,
         )
         self.reconciler = Reconciler(self.coordinator, metrics=self.metrics)
         self.stream: UserStream | None = None
@@ -1111,6 +1115,19 @@ class App:
         return await self.reconciler.reconcile(
             self._master_state().snapshot_copy(),
             account_ids=[account_id],
+            reason=reason,
+        )
+
+    async def reconcile_all(self, reason: str = "application"):
+        if self._is_signal_bridge_mode() and (
+            self.bridge_source is None or not self.bridge_source.has_initial_state
+        ):
+            return ReconcileReport(
+                per_account={fr.account_id: 0 for fr in self.follower_registry.snapshot()},
+                authoritative=False,
+            )
+        return await self.reconciler.reconcile(
+            self._master_state().snapshot_copy(),
             reason=reason,
         )
 
