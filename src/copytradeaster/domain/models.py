@@ -61,6 +61,7 @@ def parse_bool_flag(value: object) -> bool:
 class ActionKind(StrEnum):
     SET_MARGIN_TYPE = "SET_MARGIN_TYPE"
     SET_LEVERAGE = "SET_LEVERAGE"
+    ADJUST_MARGIN = "ADJUST_MARGIN"
     MARKET_OPEN = "MARKET_OPEN"
     MARKET_CLOSE = "MARKET_CLOSE"
     PLACE_STOP = "PLACE_STOP"
@@ -175,6 +176,8 @@ class PositionState(_DecimalStrict):
     unrealized_profit: Decimal = Decimal(0)
     margin_type: str | None = None
     isolated_margin: Decimal | None = None
+    deposit_share: Decimal | None = None
+    isolated_wallet: Decimal | None = None
 
     _DECIMAL_FIELDS: ClassVar[tuple[str, ...]] = (
         "qty",
@@ -183,7 +186,27 @@ class PositionState(_DecimalStrict):
         "liquidation_price",
         "unrealized_profit",
         "isolated_margin",
+        "deposit_share",
+        "isolated_wallet",
     )
+
+
+def isolated_collateral(position: PositionState) -> Decimal | None:
+    """Allocated isolated collateral (prefer isolatedWallet over uPnL-bearing isolatedMargin)."""
+    if position.isolated_wallet is not None:
+        return position.isolated_wallet
+    return position.isolated_margin
+
+
+def row_isolated_collateral(row: object) -> Decimal | None:
+    """Allocated isolated collateral from a PositionDTO/positionRisk row."""
+    wallet = getattr(row, "isolated_wallet", None)
+    if wallet is not None:
+        return Decimal(str(wallet))
+    margin = getattr(row, "isolated_margin", None)
+    if margin is not None:
+        return Decimal(str(margin))
+    return None
 
 
 @dataclass(slots=True)
@@ -246,8 +269,15 @@ class TargetPosition(_DecimalStrict):
     # desired master-grow increase on an existing leg was suppressed by a
     # transient/admission gate so persist_refs keeps the prior master_ref_abs.
     preserve_master_ref: bool = False
+    target_isolated_margin: Decimal | None = None
+    allow_naked: bool = False
 
-    _DECIMAL_FIELDS: ClassVar[tuple[str, ...]] = ("qty", "stop_price", "tp_price")
+    _DECIMAL_FIELDS: ClassVar[tuple[str, ...]] = (
+        "qty",
+        "stop_price",
+        "tp_price",
+        "target_isolated_margin",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,6 +382,8 @@ __all__ = [
     "TradingIdentity",
     "ZeroReason",
     "format_money",
+    "isolated_collateral",
     "normalize_margin_type",
     "parse_bool_flag",
+    "row_isolated_collateral",
 ]

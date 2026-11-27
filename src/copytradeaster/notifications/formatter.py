@@ -70,6 +70,15 @@ def _fmt_set_margin_type(action: ExecutionAction, payload: dict[str, Any]) -> st
     return f"Режим маржи {action.symbol} установлен: {margin_type}"
 
 
+def _fmt_adjust_margin(action: ExecutionAction, payload: dict[str, Any]) -> str:
+    pos_side = payload.get("positionSide") or action.position_side.value
+    side_label = _pos_side_label(pos_side)
+    side_suffix = f" ({side_label})" if side_label else ""
+    amount = _format_decimal(payload.get("amount"))
+    sign = "+" if str(payload.get("type", "1")) == "1" else "-"
+    return f"💰 Изолированная маржа {action.symbol}{side_suffix}: {sign}{amount} USDT"
+
+
 def _fmt_cancel_order(action: ExecutionAction, _payload: dict[str, Any]) -> str:
     return f"🗑 Снят ордер {action.symbol}"
 
@@ -81,6 +90,7 @@ _ACTION_FORMATTERS: dict[ActionKind, Callable[[ExecutionAction, dict[str, Any]],
     ActionKind.PLACE_TP: _fmt_place_tp,
     ActionKind.SET_LEVERAGE: _fmt_set_leverage,
     ActionKind.SET_MARGIN_TYPE: _fmt_set_margin_type,
+    ActionKind.ADJUST_MARGIN: _fmt_adjust_margin,
     ActionKind.CANCEL_ORDER: _fmt_cancel_order,
 }
 

@@ -31,6 +31,7 @@ from copytradeaster.domain.models import (
     ExecutionPlan,
     PosSide,
     Side,
+    row_isolated_collateral,
 )
 from copytradeaster.logging_utils import get_logger
 from copytradeaster.storage.repositories import CommandRepo, OrderLinkRepo, SettingsRepo
@@ -59,6 +60,7 @@ from copytradeaster.trading.recovery import (
     observe_order,
     read_position_amount,
     resolution_from_order,
+    resolve_adjust_margin_boot,
     resolve_cancel_boot,
     resolve_set_leverage_boot,
     resolve_set_margin_type_boot,
@@ -161,7 +163,7 @@ def _dec_or_none(raw: str | None) -> Decimal | None:
 def _payload_for(action: ExecutionAction) -> PlaceOrderRequest:
     p = action.payload
     kind = action.kind
-    if kind in (ActionKind.SET_LEVERAGE, ActionKind.SET_MARGIN_TYPE):
+    if kind in (ActionKind.SET_LEVERAGE, ActionKind.SET_MARGIN_TYPE, ActionKind.ADJUST_MARGIN):
         raise ValueError(f"{kind.value} is not an order")
     pos_side = PosSide(p["positionSide"]) if "positionSide" in p else PosSide.BOTH
     order_type = p.get("type", "MARKET")
@@ -612,6 +614,96 @@ class Executor:
             verify_after=True,
         )
 
+    async def _submit_adjust_margin(
+        self,
+        plan: ExecutionPlan,
+        action: ExecutionAction,
+        *,
+        client: AsterClient | None = None,
+    ) -> CommandResult:
+        key = command_key_of(plan, action)
+        existing = await self._commands.get(key)
+        resolved_client = self._client_for(plan, client)
+        if existing is not None:
+            status = str(existing["status"])
+            if status == "CONFIRMED":
+                return CommandResult(key, "CONFIRMED", None)
+            if status in ("SENDING", "UNKNOWN", "SUBMITTED"):
+                outcome = await resolve_adjust_margin_boot(
+                    lambda _: resolved_client, self._commands, existing
+                )
+                if outcome == "confirmed":
+                    return CommandResult(key, "CONFIRMED", None)
+                if outcome != "not_applied":
+                    reason = "adjust-margin resolution unresolved"
+                    await self._commands.set_status(key, "UNKNOWN", last_error=reason)
+                    return CommandResult(key, "UNKNOWN", reason)
+
+        symbol = action.payload["symbol"]
+        amount = Decimal(str(action.payload["amount"]))
+        is_add = str(action.payload.get("type", "1")) == "1"
+        raw_ps = action.payload.get("positionSide")
+        pos_side = PosSide(raw_ps) if raw_ps else action.position_side
+        pos_side_arg = pos_side.value if pos_side != PosSide.BOTH else None
+
+        await self._upsert_pending(plan, action, key, existing, coid=None)
+        recovery_json: str | None = None
+        try:
+            rows = await resolved_client.position_risk(plan.account_id, symbol=symbol)
+            pre_margin: Decimal | None = None
+            for row in rows:
+                if (
+                    str(getattr(row, "symbol", symbol)) == symbol
+                    and getattr(row, "position_side", PosSide.BOTH) == pos_side
+                    and Decimal(str(getattr(row, "position_amt", 0))) != 0
+                ):
+                    pre_margin = row_isolated_collateral(row)
+                    break
+            if pre_margin is None:
+                return await self._degrade(plan, key, "pre-margin-unavailable:position-missing")
+            signed_delta = amount if is_add else -amount
+            recovery_json = json.dumps(
+                {
+                    "symbol": symbol,
+                    "position_side": pos_side.value,
+                    "pre_isolated_margin": format(pre_margin, "f"),
+                    "expected_delta": format(signed_delta, "f"),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except Exception as exc:  # noqa: BLE001 - no mutation sent yet
+            reason = f"pre-margin-unavailable:{safe_error_category(exc)}"
+            return await self._degrade(plan, key, reason)
+
+        await self._commands.set_status(
+            key,
+            "SENDING",
+            bump_attempts=True,
+            recovery_context=recovery_json,
+        )
+        try:
+            await resolved_client.modify_position_margin(
+                plan.account_id,
+                symbol,
+                amount,
+                add=is_add,
+                position_side=pos_side_arg,
+            )
+        except AsterError as exc:
+            if is_unknown_error(exc):
+                return await self._mark_unresolved(
+                    plan, key, "UNKNOWN", "adjust-margin outcome unknown"
+                )
+            return await self._fail(plan, key, exc)
+        except (TimeoutError, OSError):
+            return await self._mark_unresolved(
+                plan, key, "UNKNOWN", "adjust-margin transport outcome unknown"
+            )
+        await self._commands.set_status(key, "CONFIRMED")
+        await self._notify_confirmed(plan.account_id, action, key)
+        return CommandResult(key, "CONFIRMED", None)
+
     async def _submit_cancel(
         self,
         plan: ExecutionPlan,
@@ -708,6 +800,7 @@ class Executor:
                     ActionKind.MARKET_CLOSE.value,
                     ActionKind.SET_LEVERAGE.value,
                     ActionKind.SET_MARGIN_TYPE.value,
+                    ActionKind.ADJUST_MARGIN.value,
                 }:
                     return CommandResult(key, "BLOCKED", "unresolved account exposure")
 
@@ -1113,6 +1206,16 @@ async def _handle_margin_type(
     return await executor._submit_margin_type(plan, action, client=client)
 
 
+async def _handle_adjust_margin(
+    executor: Executor,
+    plan: ExecutionPlan,
+    action: ExecutionAction,
+    _state: _PlanState,
+    client: AsterClient | None,
+) -> CommandResult:
+    return await executor._submit_adjust_margin(plan, action, client=client)
+
+
 async def _handle_order(
     executor: Executor,
     plan: ExecutionPlan,
@@ -1127,6 +1230,7 @@ _ACTION_HANDLERS: dict[ActionKind, _ActionHandler] = {
     ActionKind.CANCEL_ORDER: _handle_cancel,
     ActionKind.SET_LEVERAGE: _handle_leverage,
     ActionKind.SET_MARGIN_TYPE: _handle_margin_type,
+    ActionKind.ADJUST_MARGIN: _handle_adjust_margin,
     ActionKind.MARKET_OPEN: _handle_order,
     ActionKind.MARKET_CLOSE: _handle_order,
     ActionKind.PLACE_STOP: _handle_order,

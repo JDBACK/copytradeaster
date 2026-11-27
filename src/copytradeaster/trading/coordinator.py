@@ -147,6 +147,11 @@ class Coordinator:
         liquidation_buffer_pct: Decimal | str | int = Decimal("0.005"),
         max_total_risk_pct: Decimal | None = None,
         snapshot_observer: Callable[[AccountState], None] | None = None,
+        sizing_mode: str = "stop_risk",
+        allow_naked_positions: bool = False,
+        allow_dynamic_symbols: bool = False,
+        deposit_share_margin_cap: Decimal = Decimal("0.95"),
+        margin_sync_min_delta_usdt: Decimal = Decimal("1.0"),
     ) -> None:
         self._registry = (
             followers if isinstance(followers, FollowerRegistry) else FollowerRegistry(followers)
@@ -158,6 +163,13 @@ class Coordinator:
         self._filters_provider = filters_provider
         self._app_flags = app_flags
         self._whitelist = set(symbol_whitelist)
+        self._sizing_mode = str(sizing_mode).strip().lower()
+        if self._sizing_mode not in {"stop_risk", "deposit_share"}:
+            raise ValueError("sizing_mode must be stop_risk or deposit_share")
+        self._allow_naked_positions = bool(allow_naked_positions)
+        self._allow_dynamic_symbols = bool(allow_dynamic_symbols) or ("*" in self._whitelist)
+        self._deposit_share_margin_cap = deposit_share_margin_cap
+        self._margin_sync_min_delta_usdt = margin_sync_min_delta_usdt
         self._fee_buffer = fee_buffer_pct
         self._working_type = working_type
         self._on_notify = on_notify
@@ -239,12 +251,23 @@ class Coordinator:
             raw = item.symbol if isinstance(item, PositionKey) else str(item or "")
             normalized = raw.strip().upper()
             if normalized == "*":
-                return set(self._snapshot_symbols) if self._snapshot_symbols else None
+                if not self._snapshot_symbols:
+                    return None
+                base = {s for s in self._snapshot_symbols if s != "*"}
+                if self._allow_dynamic_symbols:
+                    base |= {
+                        str(k.symbol).strip().upper()
+                        for k in getattr(delta.state, "positions", {})
+                        if str(k.symbol).strip()
+                    }
+                return base or None
             if normalized:
                 symbols.add(normalized)
         if symbols:
             return symbols
-        return set(self._snapshot_symbols) if self._snapshot_symbols else None
+        if not self._snapshot_symbols:
+            return None
+        return {s for s in self._snapshot_symbols if s != "*"} or None
 
     async def on_master_delta(self, delta: MasterDelta) -> None:
         self._last_master_state = delta.state
@@ -528,6 +551,7 @@ class Coordinator:
             self._filters_provider(),  # type: ignore[arg-type]
             self._coid_factory(),
             working_type=self._working_type,
+            margin_sync_min_delta_usdt=self._margin_sync_min_delta_usdt,
         )
         if not plan.actions:
             await self._persist_refs(fr.account_id, targets, failed=False, master=delta.state)
@@ -536,7 +560,12 @@ class Coordinator:
             "[%s] plan: %s",
             fr.account_id,
             [
-                (a.kind.value, a.payload.get("quantity") or a.payload.get("leverage"))
+                (
+                    a.kind.value,
+                    a.payload.get("quantity")
+                    or a.payload.get("leverage")
+                    or a.payload.get("amount"),
+                )
                 for a in plan.actions
             ],
         )
@@ -711,6 +740,11 @@ class Coordinator:
                 aid, key, active_trade_cache=active_trade_cache
             ),
             prev_master_abs=self._prev_master_abs,
+            sizing_mode=self._sizing_mode,
+            allow_naked_positions=self._allow_naked_positions,
+            allow_dynamic_symbols=self._allow_dynamic_symbols,
+            deposit_share_margin_cap=self._deposit_share_margin_cap,
+            margin_sync_min_delta_usdt=self._margin_sync_min_delta_usdt,
         )
         return await build_targets(ctx)
 
@@ -748,6 +782,9 @@ class Coordinator:
             fee_buffer=self._fee_buffer,
             whitelist=self._whitelist,
             working_type=self._working_type,
+            allow_naked_positions=self._allow_naked_positions,
+            allow_dynamic_symbols=self._allow_dynamic_symbols,
+            sizing_mode=self._sizing_mode,
         )
 
     @staticmethod
@@ -869,6 +906,8 @@ class Coordinator:
             links=self._links,
             client_lookup=self._client_for,
             active_trade_cache=active_trade_cache,
+            allow_dynamic_symbols=self._allow_dynamic_symbols,
+            filters_by_symbol=self._filters_provider(),
         )
 
     @staticmethod

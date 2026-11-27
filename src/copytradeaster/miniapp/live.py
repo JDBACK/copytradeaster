@@ -438,10 +438,35 @@ class MiniAppLiveRuntime:
                     task.cancel()
             await asyncio.gather(stream_task, refresh_task, return_exceptions=True)
 
+    def _quote_symbols(self) -> list[str]:
+        """Configured symbols plus any active master/follower dynamic position symbols."""
+        symbols: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw: object) -> None:
+            sym = str(raw or "").strip().upper()
+            if sym and sym != "*" and sym not in seen:
+                seen.add(sym)
+                symbols.append(sym)
+
+        for raw in getattr(getattr(self.app, "cfg", None), "symbol_whitelist", ()) or ():
+            _add(raw)
+        master_state = getattr(getattr(self.app, "projector", None), "state", None)
+        master_positions = getattr(master_state, "positions", None) or {}
+        for key, pos in master_positions.items():
+            if getattr(pos, "qty", 0) != 0:
+                _add(getattr(key, "symbol", None))
+        snapshots = getattr(self.app, "follower_snapshots", None)
+        active_fn = getattr(snapshots, "active_symbols", None)
+        if callable(active_fn):
+            for sym in sorted(active_fn()):
+                _add(sym)
+        return symbols
+
     async def _run_market_stream(self) -> None:
         await self._ensure_quotes().run_market_stream(
             ws_user_base=self.app.cfg.ws_user_base,
-            whitelist_fn=lambda: self.app.cfg.symbol_whitelist,
+            whitelist_fn=self._quote_symbols,
             stop=self._stop,
             ws_factory=self._market_ws_factory,
             apply_fn=self.app.follower_snapshots.apply_mark_prices,
@@ -450,7 +475,7 @@ class MiniAppLiveRuntime:
 
     async def _run_mark_fallback(self) -> None:
         await self._ensure_quotes().run_mark_fallback(
-            whitelist_fn=lambda: self.app.cfg.symbol_whitelist,
+            whitelist_fn=self._quote_symbols,
             stop=self._stop,
             fetch_fn=self._fetch_mark_prices,
             apply_fn=self.app.follower_snapshots.apply_mark_prices,
@@ -485,17 +510,17 @@ class MiniAppLiveRuntime:
         self._ensure_quotes().record_fallback_quotes(prices, at=at)
 
     def _needs_fallback_symbols(self, *, at: float | None = None) -> list[str]:
-        return self._ensure_quotes().needs_fallback_symbols(self.app.cfg.symbol_whitelist, at=at)
+        return self._ensure_quotes().needs_fallback_symbols(self._quote_symbols(), at=at)
 
     def _unhealthy_quote_symbols(self, *, at: float | None = None) -> list[str]:
-        return self._ensure_quotes().unhealthy_quote_symbols(self.app.cfg.symbol_whitelist, at=at)
+        return self._ensure_quotes().unhealthy_quote_symbols(self._quote_symbols(), at=at)
 
     def _silent_symbols(self, *, at: float | None = None) -> list[str]:
         return self._unhealthy_quote_symbols(at=at)
 
     def _refresh_health(self) -> None:
         self._ensure_quotes().refresh_health(
-            self.app.cfg.symbol_whitelist, on_change=self._publish_all_health
+            self._quote_symbols(), on_change=self._publish_all_health
         )
 
     def _publish_all_health(self) -> None:

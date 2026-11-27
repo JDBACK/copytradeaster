@@ -192,7 +192,7 @@ class App:
         )
         self.leverage = LeverageManager(
             client_for=self._client_for,
-            symbols=tuple(cfg.symbol_whitelist),
+            symbols=tuple(s for s in cfg.symbol_whitelist if s != "*"),
             accounts=self._real_follower_ids,
             catalog_account="main",
             mutation_context=self.executor.mutation_context,
@@ -217,6 +217,11 @@ class App:
             operator_max_leverage=cfg.operator_max_leverage,
             max_total_risk_pct=cfg.max_total_risk_pct,
             snapshot_observer=self.follower_snapshots.publish,
+            sizing_mode=cfg.sizing_mode,
+            allow_naked_positions=cfg.allow_naked_positions,
+            allow_dynamic_symbols=cfg.dynamic_symbols_enabled,
+            deposit_share_margin_cap=cfg.deposit_share_margin_cap,
+            margin_sync_min_delta_usdt=cfg.margin_sync_min_delta_usdt,
         )
         self.reconciler = Reconciler(self.coordinator, metrics=self.metrics)
         self.stream: UserStream | None = None

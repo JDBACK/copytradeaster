@@ -34,7 +34,9 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `trading/test_reconciler_idempotent.py` | Steady state → 0 commands ×3; drift → 1 batch → 0 (reuses coordinator fakes) |
 | `trading/test_corrective_invariants.py` | Cross-component regressions from the independent pre-mainnet review over planner/executor/coordinator seams |
 | `trading/test_journal_audit.py` | P8a healing acceptance: deterministic-failure classification + intent match over journal rows |
+| `trading/test_boost_mode_engine.py` | Boost Mode E2E: 1:1 Deposit Share equity sizing, leverage clamping, no-SL fidelity, `ADJUST_MARGIN` top-up/reduction + timeout recovery, dynamic symbols (`CLUSDT`/`BZUSDT`/`XAUUSDT`) + Hedge Mode, `is_scrolled` freeze, dynamic `MarkPriceCoordinator` |
 | `risk/test_engine_sizing.py` | Pure math: `floor_to_step`, `entry_quantity` (0.019 from 1000×1%), clamps/skips, `post_fill_cap`, `scaled_reduce`, `margin_check`, `deviation_exceeded` |
+| `risk/test_deposit_share_sizing.py` | 1:1 Deposit Share pure math (`deposit_share_quantity`, `deposit_share_scale_in_delta`), PR #2 config guards/redaction, `_DecimalStrict` models, `modify_position_margin` wire/shadow/fake + `isolatedWallet` equity snapshot |
 | `domain/test_models_invariants.py` | `QtyDecision` exactly-one-field, `PositionKey` hash/eq, Decimal-only (float forbidden) |
 | `master/test_projector_payloads.py` | `MasterProjector`: ORDER_TRADE_UPDATE lifecycle, dedup vs out-of-order TRADE, informational-only AU, margin-call/calculated triggers, `rebuild_full`, hedge legs |
 
@@ -184,10 +186,7 @@ in any state it can explain: the standing constraints are `CT_ALLOW_MAINNET=fals
 flat-with-no-open-orders cleanup in `finally`, and one campaign at a time per account
 (the file lock above). Do not describe these runs as needing separate authorization.
 
-Historical corrective live package: `test_engine_corrective_live.py` (LC1–LC6),
-with signed evidence and unconditional audited cleanup. Its append-only plan is
-retained for provenance; current engine acceptance (including migration #62) is
-in `test_one_way_engine_e2e.py` and `docs/ENGINE_TEST_STATUS_2026-08.md`.
+Historical corrective live package: `test_engine_corrective_live.py` (LC1–LC6), with signed evidence and unconditional audited cleanup. Its append-only plan is retained for provenance; current engine acceptance (including migration #62) is in `test_one_way_engine_e2e.py` and `docs/ENGINE_TEST_STATUS_2026-08.md`.
 Protocol: `wallet.txt` at repo root (git-ignored, never commit) with section blocks `main`/`copyc1`/`copyc2`/`copyc3`/`builder`/`builder-gate`; `ensure_testnet_guard` (host + chains 714/56), pre/post `flatten` (cancel + MARKET-close to flat in `finally`), scratch DBs via `sqlite3.backup` (never touch prod).
 Format per block (parser: `src/copytradeaster/cli/main.py:parse_wallet_file`, typos are literal): label line, then `evm adress: 0x…` (user), `api wallet adress: 0x…` (signer), `privte key: 0x…` (66-hex signer key), optional `main privte key: 0x…`. Fund accounts from the testnet faucet (`https://www.asterdex-testnet.com/en/faucet`: 1000 test USDT + 1000 test ASTER once a day); example shape in `tests/unit/cli/test_wallet_parser.py:WALLET_FIXTURE`.
 

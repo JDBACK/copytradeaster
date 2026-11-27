@@ -71,7 +71,10 @@ async def prepare_follower_leverage(app: App, account_id: str) -> None:
     runtime = app.follower_registry.get(account_id)
     if runtime is None or getattr(runtime, "execution_mode", "REAL") != "REAL":
         return
-    report = await manager.prepare_account(account_id, tuple(app.cfg.symbol_whitelist))
+    symbols = tuple(s for s in app.cfg.symbol_whitelist if s and s != "*")
+    if not symbols:
+        return
+    report = await manager.prepare_account(account_id, symbols)
     if report.failed:
         details = ", ".join(
             f"{symbol}:{category}" for symbol, category in sorted(report.failed.items())

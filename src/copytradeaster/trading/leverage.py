@@ -136,7 +136,10 @@ class LeverageManager:
         self._client_for = client_for
         self._mutation_context = mutation_context
         self._operator_max_leverage = operator_max_leverage
-        self._symbols = tuple(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+        self._symbols = tuple(
+            dict.fromkeys(sym for s in symbols if (sym := s.strip().upper()) and sym != "*")
+        )
+        self._dynamic_symbols: set[str] = set()
         self._accounts = accounts
         self._catalog_account = catalog_account
         self._refresh_after_s = refresh_after_s
@@ -146,6 +149,7 @@ class LeverageManager:
         self._confirmed: dict[tuple[str, str], ConfirmedLeverage] = {}
         self._revision = 0
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._catalog_locks: dict[str, asyncio.Lock] = {}
         self._pending: set[tuple[str, str]] = set()
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self._catalog_attempted_at: float | None = None
@@ -160,6 +164,44 @@ class LeverageManager:
     def confirmed(self, account_id: str, symbol: str) -> int | None:
         item = self._confirmed.get((account_id, symbol))
         return item.leverage if item is not None else None
+
+    def venue_max(self, symbol: str) -> int | None:
+        """Cached exchange maximum leverage for ``symbol`` (pure RAM read)."""
+        candidate = self._candidate.get(symbol.strip().upper())
+        return candidate.leverage if candidate is not None else None
+
+    def register_symbol(self, symbol: str) -> None:
+        """Track a dynamically discovered symbol for catalog refresh & maintenance."""
+        normalized = str(symbol or "").strip().upper()
+        if not normalized or normalized == "*" or normalized in self._symbols:
+            return
+        self._dynamic_symbols.add(normalized)
+
+    def tracked_symbols(self) -> tuple[str, ...]:
+        """Configured symbols plus any dynamically discovered symbols."""
+        if not self._dynamic_symbols:
+            return self._symbols
+        return tuple(dict.fromkeys([*self._symbols, *sorted(self._dynamic_symbols)]))
+
+    async def ensure_symbol_max_leverage(self, symbol: str) -> int | None:
+        """Return cached venue max leverage or lazily fetch & cache ``leverageBracket``."""
+        normalized = str(symbol or "").strip().upper()
+        if not normalized or normalized == "*":
+            return None
+        candidate = self._candidate.get(normalized)
+        if candidate is not None:
+            return candidate.leverage
+        self.register_symbol(normalized)
+        lock = self._catalog_locks.get(normalized)
+        if lock is None:
+            lock = self._catalog_locks.setdefault(normalized, asyncio.Lock())
+        async with lock:
+            candidate = self._candidate.get(normalized)
+            if candidate is not None:
+                return candidate.leverage
+            await self.refresh_catalog([normalized])
+            candidate = self._candidate.get(normalized)
+            return candidate.leverage if candidate is not None else None
 
     def is_ready(self, account_id: str, symbol: str) -> bool:
         """True when the confirmation belongs to the current catalog generation."""
@@ -236,7 +278,11 @@ class LeverageManager:
 
     def request_prepare(self, account_id: str, symbol: str) -> None:
         """Enqueue a background preparation; safe to call from the hot path."""
-        self._pending.add((account_id, symbol))
+        normalized = str(symbol or "").strip().upper()
+        if not normalized or normalized == "*":
+            return
+        self.register_symbol(normalized)
+        self._pending.add((account_id, normalized))
 
     # --- control plane (background/explicit; never called while planning) ----------
 
@@ -247,7 +293,8 @@ class LeverageManager:
         expires); entries simply stay unready for generations they cannot be
         validated against.
         """
-        wanted = list(symbols) if symbols is not None else list(self._symbols)
+        raw_wanted = list(symbols) if symbols is not None else list(self.tracked_symbols())
+        wanted = [sym for s in raw_wanted if (sym := str(s or "").strip().upper()) and sym != "*"]
         try:
             client = self._client_for(self._catalog_account)
         except Exception as exc:  # noqa: BLE001 - catalog probe is best-effort
@@ -531,8 +578,9 @@ class LeverageManager:
             await self.refresh_catalog()
         work: list[tuple[str, str]] = list(self._pending)
         self._pending.clear()
+        tracked = self.tracked_symbols()
         for account_id in self._accounts():
-            for symbol in self._symbols:
+            for symbol in tracked:
                 if (account_id, symbol) in work:
                     continue
                 if not self.is_ready(account_id, symbol):
@@ -553,7 +601,7 @@ class LeverageManager:
                 )
 
     def _catalog_due(self) -> bool:
-        if not self._symbols or self._catalog_attempted_at is None:
+        if not self.tracked_symbols() or self._catalog_attempted_at is None:
             return True
         jittered = self._refresh_after_s * (0.8 + 0.4 * random.random())
         return time.monotonic() - self._catalog_attempted_at >= jittered

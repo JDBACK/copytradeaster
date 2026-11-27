@@ -520,10 +520,14 @@ async def sweep_snapshot_scope(app: Any) -> set[str] | None:
         return None
     master_symbols = [str(key.symbol) for key in app.projector.state.positions]
     episode_symbols = [str(row["symbol"]) for row in open_rows]
+    snapshots = getattr(app, "follower_snapshots", None)
+    active_fn = getattr(snapshots, "active_symbols", None)
+    follower_symbols = active_fn() if callable(active_fn) else ()
     scope = build_snapshot_scope(
         whitelist=app.cfg.symbol_whitelist,
         master_symbols=master_symbols,
         episode_symbols=episode_symbols,
+        follower_symbols=follower_symbols,
     )
     return scope or None
 
@@ -582,6 +586,7 @@ async def sweep_hold_reason(app: Any, report: Any) -> str | None:
             not app.leverage.is_ready(aid, symbol)
             for aid in app._real_follower_ids()
             for symbol in app.cfg.symbol_whitelist
+            if symbol and symbol != "*"
         ):
             return "leverage-not-ready"
         pending = app.leverage.pending_count()

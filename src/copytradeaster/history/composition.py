@@ -35,7 +35,7 @@ def build_history_worker(app: App) -> HistoryWorker:
                 "WHERE account_id=? AND json_valid(payload)",
                 (scope.account_id, environment, scope.account_id, environment, scope.account_id),
             )
-            symbols = set(app.cfg.symbol_whitelist)
+            symbols = {s for s in app.cfg.symbol_whitelist if s and s != "*"}
             symbols.update(row["symbol"] for row in rows if row["symbol"])
             for symbol in sorted(symbols):
                 jobs.append(HistoryJob(scope, symbol))

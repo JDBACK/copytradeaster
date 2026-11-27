@@ -44,12 +44,15 @@ def build_snapshot_scope(
     whitelist: Iterable[str],
     master_symbols: Iterable[str],
     episode_symbols: Iterable[str],
+    follower_symbols: Iterable[str] = (),
 ) -> set[str]:
     """Union the cheap scope sources into normalized symbols (may be empty)."""
     scope: set[str] = set()
-    for raw in list(whitelist) + list(master_symbols) + list(episode_symbols):
+    for raw in (
+        list(whitelist) + list(master_symbols) + list(episode_symbols) + list(follower_symbols)
+    ):
         symbol = str(raw or "").strip().upper()
-        if symbol:
+        if symbol and symbol != "*":
             scope.add(symbol)
     return scope
 

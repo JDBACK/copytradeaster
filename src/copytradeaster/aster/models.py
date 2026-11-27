@@ -156,6 +156,7 @@ class PositionDTO(BaseModel):
     liquidation_price: Decimal = Field(alias="liquidationPrice")
     margin_type: str = Field(alias="marginType")
     isolated_margin: Decimal | None = Field(default=None, alias="isolatedMargin")
+    isolated_wallet: Decimal | None = Field(default=None, alias="isolatedWallet")
     position_side: PosSide = Field(alias="positionSide")
     un_realized_profit: Decimal = Field(alias="unRealizedProfit")
 

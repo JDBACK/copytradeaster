@@ -43,6 +43,9 @@ class MasterState:
     event_time: int = 0
     """Monotonic process-local generation of the last authoritative REST boundary."""
     generation: int = 0
+    equity_usdt: Decimal | None = None
+    is_scrolled: bool = False
+    visible_keys: frozenset[PositionKey] | None = None
 
     def snapshot_copy(self) -> MasterState:
         """Return an isolated deep copy safe to read after ``_state_lock`` releases."""
@@ -63,11 +66,16 @@ class MasterState:
                     unrealized_profit=pos.unrealized_profit,
                     margin_type=pos.margin_type,
                     isolated_margin=pos.isolated_margin,
+                    deposit_share=pos.deposit_share,
+                    isolated_wallet=pos.isolated_wallet,
                 )
                 for key, pos in self.positions.items()
             },
             event_time=self.event_time,
             generation=self.generation,
+            equity_usdt=self.equity_usdt,
+            is_scrolled=self.is_scrolled,
+            visible_keys=self.visible_keys,
         )
 
 
@@ -300,9 +308,19 @@ class MasterProjector:
 
             balances = await client.balance(account_id)
             available = Decimal(0)
+            equity = Decimal(0)
+            has_total_margin_balance = False
             for b in balances:
                 if b.asset == "USDT":
                     available = b.available_balance
+                    total_margin_balance = getattr(b, "total_margin_balance", None)
+                    if total_margin_balance is not None:
+                        equity = Decimal(str(total_margin_balance))
+                        has_total_margin_balance = True
+                    else:
+                        equity = getattr(b, "balance", available) + getattr(
+                            b, "cross_un_pnl", Decimal(0)
+                        )
                     break
             position_rows = await client.position_risk(account_id)
             # The copy engine mirrors held state, not pending master entry orders.
@@ -352,16 +370,28 @@ class MasterProjector:
                     unrealized_profit=getattr(p, "un_realized_profit", Decimal(0)),
                     margin_type=normalize_margin_type(getattr(p, "margin_type", None)),
                     isolated_margin=getattr(p, "isolated_margin", None),
+                    isolated_wallet=getattr(p, "isolated_wallet", None),
                 )
             # E timestamps are in Aster server time. A local wall-clock cutoff
             # is unsafe within the allowed clock-drift window: a client clock
             # behind Aster could accept a delayed pre-snapshot fill as new.
             completed_at_ms = await client.server_time()
+            if not has_total_margin_balance:
+                isolated_un_pnl = sum(
+                    (
+                        pos.unrealized_profit
+                        for pos in positions.values()
+                        if pos.qty != 0 and pos.margin_type == "ISOLATED"
+                    ),
+                    Decimal(0),
+                )
+                equity += isolated_un_pnl
             snapshot_state = MasterState(
                 available_usdt=available,
                 positions=positions,
                 event_time=completed_at_ms,
                 generation=generation,
+                equity_usdt=equity,
             )
             await self._sync_episodes_from_snapshot(held_keys, state=snapshot_state)
             self.state = snapshot_state
@@ -405,6 +435,7 @@ class MasterProjector:
                 position.leverage = int(dto.leverage)
                 position.margin_type = normalize_margin_type(getattr(dto, "margin_type", None))
                 position.isolated_margin = getattr(dto, "isolated_margin", None)
+                position.isolated_wallet = getattr(dto, "isolated_wallet", None)
             if refreshed_any:
                 state.event_time = int(time.time() * 1000)
             return refreshed_any

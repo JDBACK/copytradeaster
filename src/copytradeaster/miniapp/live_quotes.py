@@ -47,7 +47,11 @@ def _fresh(stamp: float | None, now: float, window_s: float) -> bool:
 
 
 def _normalize_symbols(symbols: Sequence[str]) -> list[str]:
-    return [str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()]
+    return list(
+        dict.fromkeys(
+            sym for symbol in symbols if (sym := str(symbol).strip().upper()) and sym != "*"
+        )
+    )
 
 
 def _mark_prices(payload: str | bytes, whitelist: set[str]) -> dict[str, Decimal]:
@@ -227,13 +231,38 @@ class MarkPriceCoordinator:
         url = ws_user_base.rstrip("/")
         while not stop.is_set():
             whitelist = _normalize_symbols(whitelist_fn())
+            if not whitelist:
+                self.refresh_health(whitelist, on_change=on_health_change)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=self._timings().fallback_interval_s)
+                    break
+                except TimeoutError:
+                    continue
             params = [f"{symbol.lower()}@markPrice@1s" for symbol in whitelist]
+            subscribed = set(whitelist)
+            subscribe_id = 1
             try:
                 async with ws_factory(url) as ws:
-                    await ws.send(json.dumps({"method": "SUBSCRIBE", "params": params, "id": 1}))
+                    await ws.send(
+                        json.dumps({"method": "SUBSCRIBE", "params": params, "id": subscribe_id})
+                    )
                     timings = self._timings()
                     deadline = time.monotonic() + timings.ack_timeout_s
                     while not stop.is_set():
+                        current_list = _normalize_symbols(whitelist_fn())
+                        added = [sym for sym in current_list if sym not in subscribed]
+                        if added:
+                            subscribe_id += 1
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "method": "SUBSCRIBE",
+                                        "params": [f"{s.lower()}@markPrice@1s" for s in added],
+                                        "id": subscribe_id,
+                                    }
+                                )
+                            )
+                            subscribed.update(added)
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError("mark-price stream produced no frame")
@@ -255,6 +284,21 @@ class MarkPriceCoordinator:
                         if receive not in done:
                             raise TimeoutError("mark-price stream produced no frame")
                         current_whitelist = set(_normalize_symbols(whitelist_fn()))
+                        new_after_recv = sorted(current_whitelist - subscribed)
+                        if new_after_recv:
+                            subscribe_id += 1
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "method": "SUBSCRIBE",
+                                        "params": [
+                                            f"{s.lower()}@markPrice@1s" for s in new_after_recv
+                                        ],
+                                        "id": subscribe_id,
+                                    }
+                                )
+                            )
+                            subscribed.update(new_after_recv)
                         prices = _mark_prices(receive.result(), current_whitelist)
                         timings = self._timings()
                         if prices:
