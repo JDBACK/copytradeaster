@@ -1056,17 +1056,22 @@ async def _place_gtx_with_retries(
     pos_side: PosSide,
     quantity: D,
     tick_size: D,
-    max_attempts: int = 3,
+    max_attempts: int = 12,
     per_attempt_timeout_s: float = 5.0,
+    total_timeout_s: float = 45.0,
+    repeg_drift_s: float = 1.2,
     allow_market_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Place a Post-Only (GTX) limit order at top-of-book with bounded retries."""
+    """Place a Post-Only (GTX) limit order at top-of-book with active drift re-peg."""
     enforce_qty_cap(symbol, quantity)
     started = time.perf_counter()
+    overall_deadline = time.monotonic() + total_timeout_s
     attempts_log: list[dict[str, Any]] = []
     filled_order = None
 
     for attempt in range(1, max_attempts + 1):
+        if time.monotonic() >= overall_deadline:
+            break
         bid, ask = await _fetch_book_ticker(pub_http, symbol)
         raw_px = bid if side == Side.BUY else ask
         px = round_tick(raw_px, tick_size, down=(side == Side.BUY))
@@ -1102,30 +1107,30 @@ async def _place_gtx_with_retries(
                 }
             )
             if exc.code == -5022:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.25)
                 continue
             raise
 
-        attempts_log.append(
-            {
-                "attempt": attempt,
-                "order_id": int(placed.order_id),
-                "price": format(px, "f"),
-                "bid": format(bid, "f"),
-                "ask": format(ask, "f"),
-                "initial_status": placed.status,
-            }
-        )
+        attempt_rec: dict[str, Any] = {
+            "attempt": attempt,
+            "order_id": int(placed.order_id),
+            "price": format(px, "f"),
+            "bid": format(bid, "f"),
+            "ask": format(ask, "f"),
+            "initial_status": placed.status,
+        }
+        attempts_log.append(attempt_rec)
         if placed.status == "FILLED":
             filled_order = placed
             break
         if placed.status in {"EXPIRED", "CANCELED", "REJECTED"}:
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.25)
             continue
 
-        deadline = time.monotonic() + per_attempt_timeout_s
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.5)
+        attempt_deadline = min(time.monotonic() + per_attempt_timeout_s, overall_deadline)
+        drift_since: float | None = None
+        while time.monotonic() < attempt_deadline:
+            await asyncio.sleep(0.4)
             queried = await client.query_order(
                 account_id, symbol, orig_client_order_id=placed.client_order_id
             )
@@ -1134,6 +1139,19 @@ async def _place_gtx_with_retries(
                 break
             if queried is not None and queried.status in {"EXPIRED", "CANCELED", "REJECTED"}:
                 break
+            live_bid, live_ask = await _fetch_book_ticker(pub_http, symbol)
+            drifted = (side == Side.BUY and live_bid > px) or (side == Side.SELL and live_ask < px)
+            now_mono = time.monotonic()
+            if drifted:
+                if drift_since is None:
+                    drift_since = now_mono
+                elif (now_mono - drift_since) >= repeg_drift_s:
+                    attempt_rec["repeg_reason"] = (
+                        f"book_drift bid={format(live_bid, 'f')} ask={format(live_ask, 'f')}"
+                    )
+                    break
+            else:
+                drift_since = None
         if filled_order is not None:
             break
 
@@ -1342,8 +1360,10 @@ async def run_mainnet_e2e() -> dict[str, Any]:
                 pos_side=PosSide.LONG,
                 quantity=D("0.001"),
                 tick_size=btc_tick,
-                max_attempts=4,
+                max_attempts=12,
                 per_attempt_timeout_s=5.0,
+                total_timeout_s=45.0,
+                repeg_drift_s=1.2,
                 allow_market_fallback=False,
             )
             assert gtx_open["filled"] is True, f"S0 GTX open did not fill: {gtx_open}"
@@ -1357,8 +1377,10 @@ async def run_mainnet_e2e() -> dict[str, Any]:
                 pos_side=PosSide.LONG,
                 quantity=D(gtx_open["executed_qty"]),
                 tick_size=btc_tick,
-                max_attempts=3,
+                max_attempts=12,
                 per_attempt_timeout_s=5.0,
+                total_timeout_s=45.0,
+                repeg_drift_s=1.2,
                 allow_market_fallback=True,
             )
             assert gtx_close["filled"] is True, f"S0 GTX close failed: {gtx_close}"
