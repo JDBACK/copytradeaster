@@ -355,7 +355,7 @@ async def test_signal_bridge_full_lifecycle_e2e_fake(tmp_path: Path):
             cl_long = _pos(
                 "CLUSDT",
                 "LONG",
-                "50",
+                "500",
                 entry="70",
                 leverage=50,
                 margin_usdt="700",
@@ -401,7 +401,7 @@ async def test_signal_bridge_full_lifecycle_e2e_fake(tmp_path: Path):
             xau_wire = _pos(
                 "XAUUSDT",
                 "LONG",
-                "2",
+                "20",
                 entry="2500",
                 leverage=50,
                 margin_usdt="1000",

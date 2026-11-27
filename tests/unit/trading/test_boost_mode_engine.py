@@ -1089,3 +1089,131 @@ async def test_adjust_margin_paused_gate_and_missing_pre_margin_fail_closed(tmp_
         assert stack.fake.margin_adjust_log == []
     finally:
         await stack.db.close()
+
+
+async def test_mid_profit_hedge_join_exact_qty_and_instant_liquidation_parity(tmp_path):
+    """Joining a profitable Hedge Mode Boost lock mid-stream matches leader 1:1 qty
+    (never turning extra isolated margin into excess exposure), immediately tops up
+    isolatedWallet by leader_margin + entry_offset so liquidation matches leader,
+    stays 0-command steady on subsequent price moves, and allows scale-in / partial close."""
+    stack = await _build_boost_stack(tmp_path, balance="2561.73")
+    try:
+        # Match Rast Day 5 live state: 0.2 BTC Long @ 59,770.2 (margin 273.18, +$375 uPnL)
+        # + 0.2 BTC Short @ 61,694.9 (margin 254.33), live Aster fill = 61,646.0
+        await stack.settings.upsert_policy(
+            RiskPolicy(
+                risk_percent=D("0.01"),
+                max_leverage=50,
+                max_entry_deviation_pct=D("0.05"),
+                enabled=True,
+            ),
+            "copyc1",
+        )
+        await stack.fake.set_position_mode("copyc1", True)
+        stack.fake.symbol_prices["BTCUSDT"] = D("61646.0")
+
+        long_leg = _master_pos(
+            "BTCUSDT",
+            "0.2",
+            entry="59770.2",
+            mark="61646.0",
+            leverage=50,
+            pos_side=PosSide.LONG,
+            isolated_margin="273.18",
+            deposit_share="0.10663887",
+            stop="59400.0",
+            tp="66666.0",
+        )
+        short_leg = _master_pos(
+            "BTCUSDT",
+            "-0.2",
+            entry="61694.9",
+            mark="61646.0",
+            leverage=50,
+            pos_side=PosSide.SHORT,
+            isolated_margin="254.33",
+            deposit_share="0.09928056",
+            stop="62270.0",
+            tp="59700.0",
+        )
+        await stack.trades.open_trade("BTCUSDT", "LONG", None, direction=1)
+        await stack.trades.open_trade("BTCUSDT", "SHORT", None, direction=-1)
+
+        m1 = MasterState(
+            available_usdt=D("1649.26"),
+            equity_usdt=D("2561.73"),
+            positions={long_leg.key: long_leg, short_leg.key: short_leg},
+        )
+        await stack.reconciler.reconcile(m1, reason="mid-profit-join")
+
+        # 1. Exact 1:1 qty on BOTH legs (NOT oversized 0.221 / 0.206!)
+        assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.200")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:SHORT")] == D("-0.200")
+
+        # 2. Immediate post-open ADJUST_MARGIN applied liquidation-parity collateral
+        # Long desired = 273.18 + 0.2 * (61646.0 - 59770.2) = 648.34 (base IM = 246.584 -> +401.75)
+        # Short desired = 254.33 + 0.2 * (61694.9 - 61646.0) = 264.11 (base IM = 246.584 -> +17.52)
+        rows = {p.position_side: p for p in await stack.fake.position_risk("copyc1", "BTCUSDT")}
+        assert abs(rows["LONG"].isolated_wallet - D("648.34")) <= D("0.02")
+        assert abs(rows["SHORT"].isolated_wallet - D("264.11")) <= D("0.02")
+        assert len(stack.fake.margin_adjust_log) == 2
+
+        # 3. Price moves to 63,500 (+uPnL) and 60,000 (-uPnL): MUST emit 0 commands!
+        for new_px in ("63500.0", "60000.0"):
+            stack.fake.symbol_prices["BTCUSDT"] = D(new_px)
+            m_tick = MasterState(
+                available_usdt=D("1649.26"),
+                equity_usdt=D("2561.73"),
+                positions={
+                    long_leg.key: _master_pos(
+                        "BTCUSDT",
+                        "0.2",
+                        entry="59770.2",
+                        mark=new_px,
+                        leverage=50,
+                        pos_side=PosSide.LONG,
+                        isolated_margin="273.18",
+                        deposit_share="0.10663887",
+                        stop="59400.0",
+                        tp="66666.0",
+                    ),
+                    short_leg.key: _master_pos(
+                        "BTCUSDT",
+                        "-0.2",
+                        entry="61694.9",
+                        mark=new_px,
+                        leverage=50,
+                        pos_side=PosSide.SHORT,
+                        isolated_margin="254.33",
+                        deposit_share="0.09928056",
+                        stop="62270.0",
+                        tp="59700.0",
+                    ),
+                },
+            )
+            rep_tick = await stack.reconciler.reconcile(m_tick, reason=f"tick-{new_px}")
+            assert rep_tick.per_account["copyc1"] == 0
+
+        # 4. Scale-in on mid-profit Long (0.2 -> 0.4 BTC) MUST NOT be blocked by elevated wallet!
+        stack.fake.symbol_prices["BTCUSDT"] = D("61646.0")
+        long_scaled = _master_pos(
+            "BTCUSDT",
+            "0.4",
+            entry="60708.1",
+            mark="61646.0",
+            leverage=50,
+            pos_side=PosSide.LONG,
+            isolated_margin="546.36",
+            deposit_share="0.21327775",
+            stop="59400.0",
+            tp="66666.0",
+        )
+        m_scale = MasterState(
+            available_usdt=D("1376.08"),
+            equity_usdt=D("2561.73"),
+            positions={long_scaled.key: long_scaled, short_leg.key: short_leg},
+        )
+        await stack.reconciler.reconcile(m_scale, reason="scale-in-mid-profit")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.400")
+    finally:
+        await stack.db.close()
