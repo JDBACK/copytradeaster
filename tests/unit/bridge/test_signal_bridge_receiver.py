@@ -780,3 +780,87 @@ class TestSignalBridgeHttpServer:
                 await server.stop()
         finally:
             await db.close()
+
+    async def test_retry_after_transient_sync_episodes_failure_applies_and_does_not_wedge_boot(
+        self, tmp_path
+    ):
+        db, _, source, deltas, contacts, _ = await _make_source(tmp_path)
+        orig_sync = source._sync_episodes
+        fail_once = {"armed": True}
+
+        async def flaky_sync(*args, **kwargs):
+            if fail_once["armed"]:
+                fail_once["armed"] = False
+                raise RuntimeError("transient sqlite busy")
+            return await orig_sync(*args, **kwargs)
+
+        source._sync_episodes = flaky_sync  # type: ignore[method-assign]
+        server = SignalBridgeServer(source, token=SECRET_TOKEN, host="127.0.0.1", port=0)
+        await server.start()
+        try:
+            auth = {"Authorization": f"Bearer {SECRET_TOKEN}"}
+            payload = _wire_master_state(epoch="ep-retry", seq=1)
+            async with httpx.AsyncClient(base_url=server.base_url, timeout=5.0) as client:
+                r_fail = await client.post(MASTER_STATE_PATH, headers=auth, json=payload)
+                assert r_fail.status_code == 500
+                assert source.has_initial_state is False
+                assert source.epoch is None
+                assert source.last_seq == 0
+                assert source.generation == 0
+                assert source.last_contact_monotonic is None
+                assert deltas == []
+                assert contacts == []
+
+                # Retrying exact same (epoch, seq=1) must apply cleanly, NOT return duplicate!
+                r_retry = await client.post(MASTER_STATE_PATH, headers=auth, json=payload)
+                assert r_retry.status_code == 200
+                assert r_retry.json() == {
+                    "ok": True,
+                    "status": "applied",
+                    "epoch": "ep-retry",
+                    "seq": 1,
+                    "active_positions": 1,
+                }
+                assert source.has_initial_state is True
+                assert source.is_fresh() is True
+                assert source.epoch == "ep-retry"
+                assert source.last_seq == 1
+                assert source.generation == 1
+                assert len(deltas) == 1
+                assert contacts == [(True, False)]
+        finally:
+            await server.stop()
+            await db.close()
+
+    async def test_signal_bridge_requires_hedge_position_mode(self, tmp_path):
+        for extra in ({}, {"position_mode": "ONE_WAY"}):
+            with pytest.raises(
+                ValueError,
+                match=r"CT_MASTER_SOURCE=signal_bridge requires CT_POSITION_MODE=HEDGE",
+            ):
+                App(
+                    Settings(
+                        _env_file=None,
+                        encryption_key="ab" * 32,
+                        db_path=tmp_path / "oneway.sqlite3",
+                        master_source="signal_bridge",
+                        bridge_token=SECRET_TOKEN,
+                        **extra,
+                    )
+                )
+
+        app = App(
+            Settings(
+                _env_file=None,
+                encryption_key="ab" * 32,
+                db_path=tmp_path / "hedge.sqlite3",
+                master_source="signal_bridge",
+                position_mode="HEDGE",
+                bridge_token=SECRET_TOKEN,
+            )
+        )
+        try:
+            assert app.bridge_source is not None
+            assert app.bridge_server is not None
+        finally:
+            await app.stop()

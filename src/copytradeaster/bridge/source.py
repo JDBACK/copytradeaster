@@ -308,15 +308,7 @@ class SignalBridgeSource:
                 )
             else:
                 new_epoch = self._epoch is None or payload.epoch != self._epoch
-                if new_epoch:
-                    self._epoch = payload.epoch
-                    self._last_seq = payload.seq
-                    self._generation += 1
-                else:
-                    self._last_seq = payload.seq
-
-                self._last_contact_monotonic = now_mono
-                self._stream_is_live = payload.stream_is_live
+                next_generation = self._generation + 1 if new_epoch else self._generation
 
                 prev_state = self.state
                 prev_positions = prev_state.positions
@@ -380,7 +372,7 @@ class SignalBridgeSource:
                     available_usdt=next_available,
                     positions=next_positions,
                     event_time=now_ms,
-                    generation=self._generation,
+                    generation=next_generation,
                     equity_usdt=next_equity,
                     is_scrolled=next_is_scrolled,
                     visible_keys=next_visible_keys,
@@ -392,6 +384,13 @@ class SignalBridgeSource:
                     reset_keys=reset_keys,
                 )
 
+                # Commit watermark, contact, and projected state atomically ONLY after
+                # durable episode sync succeeds so a transient DB error never drops retries.
+                self._epoch = payload.epoch
+                self._last_seq = payload.seq
+                self._generation = next_generation
+                self._last_contact_monotonic = now_mono
+                self._stream_is_live = payload.stream_is_live
                 self.state = next_state
                 self._has_initial_state = True
                 if self._on_state_change is not None:

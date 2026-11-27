@@ -222,6 +222,8 @@ class App:
         self.bridge_server: SignalBridgeServer | None = None
         if is_bridge:
             bridge_token = cfg.bridge_token_value()
+            if cfg.position_mode != "HEDGE":
+                raise ValueError("CT_MASTER_SOURCE=signal_bridge requires CT_POSITION_MODE=HEDGE")
             self.bridge_source = SignalBridgeSource(
                 trades=self.trades,
                 on_delta=self._on_bridge_delta,
@@ -1107,7 +1109,7 @@ class App:
         ):
             return ReconcileReport(per_account={account_id: 0}, authoritative=False)
         return await self.reconciler.reconcile(
-            self._master_state(),
+            self._master_state().snapshot_copy(),
             account_ids=[account_id],
             reason=reason,
         )
