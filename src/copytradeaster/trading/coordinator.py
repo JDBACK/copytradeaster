@@ -626,7 +626,76 @@ class Coordinator:
         await self._notify_command_results(fr.account_id, results)
         failed = any(r.status != "CONFIRMED" for r in results)
         await self._persist_refs(fr.account_id, targets, failed=failed, master=delta.state)
+        if (
+            self._sizing_mode == "deposit_share"
+            and not failed
+            and any(
+                action.kind == ActionKind.MARKET_OPEN and result.status == "CONFIRMED"
+                for action, result in zip(plan.actions, results[: len(plan.actions)], strict=True)
+            )
+        ):
+            margin_results = await self._sync_post_open_isolated_margin(
+                fr,
+                delta.state,
+                policy,
+                master_fresh=master_fresh,
+                active_trade_cache=trade_cache,
+            )
+            results.extend(margin_results)
         return len(results)
+
+    async def _sync_post_open_isolated_margin(
+        self,
+        fr: FollowerRuntime,
+        master: MasterState,
+        policy: RiskPolicy,
+        *,
+        master_fresh: bool | None = None,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+    ) -> list:
+        """Immediately apply isolated-margin parity top-ups after a MARKET_OPEN fill.
+
+        In Deposit Share mode, joining a leader position that holds extra isolated
+        collateral or existing unrealized profit requires topping up ``isolatedWallet``
+        right after the market open so liquidation price matches the leader without
+        waiting for the next periodic reconcile sweep.
+        """
+        actual = await self._snapshot(fr)
+        post_targets, _ = await self._targets_for(
+            fr.account_id,
+            master,
+            actual,
+            policy,
+            client=fr.client,
+            master_fresh=master_fresh,
+            active_trade_cache=active_trade_cache,
+        )
+        post_plan = build_plan(
+            actual,
+            TargetState(account_id=fr.account_id, targets=post_targets),
+            self._filters_provider(),  # type: ignore[arg-type]
+            self._coid_factory(),
+            working_type=self._working_type,
+            margin_sync_min_delta_usdt=self._margin_sync_min_delta_usdt,
+        )
+        margin_actions = [a for a in post_plan.actions if a.kind == ActionKind.ADJUST_MARGIN]
+        if not margin_actions:
+            return []
+        margin_plan = ExecutionPlan(fr.account_id, master.event_time, margin_actions)
+        margin_plan = await self._bind_plan_context(
+            fr.account_id, post_targets, margin_plan, actual, active_trade_cache=active_trade_cache
+        )
+        log.info(
+            "[%s] post-open isolated margin parity plan: %s",
+            fr.account_id,
+            [
+                (a.symbol, a.position_side.value, a.payload.get("type"), a.payload.get("amount"))
+                for a in margin_plan.actions
+            ],
+        )
+        margin_results = await self._executor.submit(margin_plan, client=fr.client)
+        await self._notify_command_results(fr.account_id, margin_results)
+        return margin_results
 
     async def _emit_skips(
         self, account_id: str, skips: list[SkipRecord], master: MasterState

@@ -18,6 +18,7 @@ from copytradeaster.domain.models import (
     PositionKey,
     PositionState,
     PosSide,
+    QtyDecision,
     RiskPolicy,
     SkipReason,
     SymbolFilters,
@@ -467,18 +468,70 @@ async def _compute_fresh_entry_target(
         desired_leverage = (
             master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
         )
-        decision = deposit_share_quantity(
-            follower_equity_usdt(ctx.actual),
-            budget,
-            share,
-            expected,
-            desired_leverage,
-            filters_for(ctx.filters_by_symbol, key.symbol),
-            venue_max_leverage=venue_max,
-            operator_max_leverage=ctx.operator_max_leverage,
-            margin_cap=Decimal(1),
-            existing_margin_usdt=Decimal(0),
+        filters = filters_for(ctx.filters_by_symbol, key.symbol)
+        leader_collateral = isolated_collateral(master_pos)
+        leader_base = (
+            abs(master_pos.qty) * master_pos.entry_price / Decimal(desired_leverage)
+            if abs(master_pos.qty) > 0 and master_pos.entry_price > 0 and desired_leverage > 0
+            else None
         )
+        if (
+            leader_collateral is not None
+            and leader_collateral > 0
+            and leader_base is not None
+            and leader_base > 0
+            and ctx.master.equity_usdt is not None
+            and ctx.master.equity_usdt > 0
+        ):
+            # Exact 1:1 exposure scaling from leader qty * (follower_equity / master_equity)
+            # * (actual_leverage / desired_leverage), avoiding quantized deposit_share
+            # round-trip truncation and preventing defensive extra margin from inflating qty.
+            follower_eq = follower_equity_usdt(ctx.actual)
+            if follower_eq <= 0 or budget <= 0:
+                decision = QtyDecision(None, SkipReason.INSUFFICIENT_MARGIN)
+            elif expected <= 0:
+                decision = QtyDecision(None, SkipReason.BELOW_MIN_QTY)
+            else:
+                raw_qty = (abs(master_pos.qty) * follower_eq * Decimal(actual_leverage)) / (
+                    ctx.master.equity_usdt * Decimal(desired_leverage)
+                )
+                target_qty = floor_to_step(raw_qty, filters.step_size)
+                max_affordable = floor_to_step(
+                    max(Decimal(0), budget) * Decimal(actual_leverage) / expected,
+                    filters.step_size,
+                )
+                qty_final = min(target_qty, max_affordable)
+                if filters.market_max_qty > 0 and qty_final > filters.market_max_qty:
+                    qty_final = floor_to_step(filters.market_max_qty, filters.step_size)
+                if qty_final < filters.min_qty:
+                    decision = QtyDecision(
+                        None,
+                        SkipReason.INSUFFICIENT_MARGIN
+                        if target_qty >= filters.min_qty and max_affordable < target_qty
+                        else SkipReason.BELOW_MIN_QTY,
+                    )
+                elif qty_final * expected < filters.min_notional:
+                    decision = QtyDecision(
+                        None,
+                        SkipReason.INSUFFICIENT_MARGIN
+                        if max_affordable < target_qty
+                        else SkipReason.BELOW_MIN_NOTIONAL,
+                    )
+                else:
+                    decision = QtyDecision(qty_final, None)
+        else:
+            decision = deposit_share_quantity(
+                follower_equity_usdt(ctx.actual),
+                budget,
+                share,
+                expected,
+                desired_leverage,
+                filters,
+                venue_max_leverage=venue_max,
+                operator_max_leverage=ctx.operator_max_leverage,
+                margin_cap=Decimal(1),
+                existing_margin_usdt=Decimal(0),
+            )
         if decision.reason is not None:
             log.debug(
                 "deposit_share entry skip %s %s: eq=%s avail=%s share=%s entry=%s reason=%s",
@@ -936,19 +989,65 @@ async def _compute_existing_leg_deposit_share(
                 desired_leverage = (
                     master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
                 )
-                decision = deposit_share_scale_in_delta(
-                    follower_equity_usdt(ctx.actual),
-                    budget,
-                    share,
-                    ref_price,
-                    desired_leverage,
-                    filters,
-                    current_qty_abs=current_abs,
-                    existing_collateral_usdt=existing_collateral,
-                    venue_max_leverage=venue_max,
-                    operator_max_leverage=ctx.operator_max_leverage,
-                    margin_cap=Decimal(1),
-                )
+                leader_collateral_grow = isolated_collateral(master_pos)
+                if (
+                    leader_collateral_grow is not None
+                    and leader_collateral_grow > 0
+                    and ctx.master.equity_usdt is not None
+                    and ctx.master.equity_usdt > 0
+                    and actual_lev == desired_leverage
+                    and master_abs > 0
+                ):
+                    desired_total = floor_to_step(
+                        master_abs * (follower_equity_usdt(ctx.actual) / ctx.master.equity_usdt),
+                        filters.step_size,
+                    )
+                    wanted_delta = floor_to_step(
+                        max(Decimal(0), desired_total - current_abs),
+                        filters.step_size,
+                    )
+                    max_affordable = (
+                        floor_to_step(
+                            max(Decimal(0), budget) * Decimal(actual_lev) / ref_price,
+                            filters.step_size,
+                        )
+                        if ref_price > 0
+                        else Decimal(0)
+                    )
+                    delta_qty = min(wanted_delta, max_affordable)
+                    if filters.market_max_qty > 0:
+                        rem_cap = max(Decimal(0), filters.market_max_qty - current_abs)
+                        delta_qty = min(delta_qty, floor_to_step(rem_cap, filters.step_size))
+                    if delta_qty < filters.min_qty:
+                        decision = QtyDecision(
+                            None,
+                            SkipReason.INSUFFICIENT_MARGIN
+                            if wanted_delta >= filters.min_qty and max_affordable < wanted_delta
+                            else SkipReason.BELOW_MIN_QTY,
+                        )
+                    elif ref_price > 0 and delta_qty * ref_price < filters.min_notional:
+                        decision = QtyDecision(
+                            None,
+                            SkipReason.INSUFFICIENT_MARGIN
+                            if max_affordable < wanted_delta
+                            else SkipReason.BELOW_MIN_NOTIONAL,
+                        )
+                    else:
+                        decision = QtyDecision(delta_qty, None)
+                else:
+                    decision = deposit_share_scale_in_delta(
+                        follower_equity_usdt(ctx.actual),
+                        budget,
+                        share,
+                        ref_price,
+                        desired_leverage,
+                        filters,
+                        current_qty_abs=current_abs,
+                        existing_collateral_usdt=existing_collateral,
+                        venue_max_leverage=venue_max,
+                        operator_max_leverage=ctx.operator_max_leverage,
+                        margin_cap=Decimal(1),
+                    )
                 if decision.qty is not None:
                     target_abs = current_abs + decision.qty
                     leverage = actual_lev
@@ -987,22 +1086,41 @@ async def _compute_existing_leg_deposit_share(
                     if master_pos.entry_price > 0 and master_pos.leverage > 0
                     else None
                 )
+                entry_offset = Decimal(0)
+                if master_pos.entry_price > 0 and follower_pos.entry_price > 0:
+                    side_sign = Decimal(-1) if is_short_leg(master_pos) else Decimal(1)
+                    entry_offset = max(
+                        Decimal(0),
+                        side_sign
+                        * current_abs
+                        * (follower_pos.entry_price - master_pos.entry_price),
+                    )
                 if (
                     leader_collateral is not None
                     and leader_collateral > 0
                     and leader_base is not None
                     and leader_base > 0
                 ):
-                    leader_factor = max(Decimal(1), leader_collateral / leader_base)
-                    factor_target = follower_base_margin * leader_factor
-                    if factor_target > actual_collateral:
-                        desired_margin = max(actual_collateral, min(factor_target, share_target))
-                    elif factor_target < actual_collateral:
-                        desired_margin = factor_target
+                    if follower_pos.leverage == master_pos.leverage and abs(master_pos.qty) > 0:
+                        # Exact static liquidation-parity collateral per contract plus
+                        # entry-price offset compensation (zero mark/uPnL tick jitter).
+                        desired_margin = (current_abs * leader_collateral) / abs(
+                            master_pos.qty
+                        ) + entry_offset
                     else:
-                        desired_margin = actual_collateral
+                        leader_factor = max(Decimal(1), leader_collateral / leader_base)
+                        factor_target = follower_base_margin * leader_factor + entry_offset
+                        if factor_target > actual_collateral:
+                            desired_margin = max(
+                                actual_collateral,
+                                min(factor_target, share_target + entry_offset),
+                            )
+                        elif factor_target < actual_collateral:
+                            desired_margin = factor_target
+                        else:
+                            desired_margin = actual_collateral
                 else:
-                    desired_margin = share_target
+                    desired_margin = share_target + entry_offset
                     implied_collateral = (
                         ctx.master.equity_usdt * share
                         if ctx.master.equity_usdt is not None and ctx.master.equity_usdt > 0
@@ -1017,8 +1135,8 @@ async def _compute_existing_leg_deposit_share(
                     ):
                         # Leader's implied collateral equals its base initial margin:
                         # no genuine margin top-up occurred (pure PnL/equity-ratio drift).
-                        desired_margin = follower_base_margin
-                    else:
+                        desired_margin = follower_base_margin + entry_offset
+                    elif entry_offset == 0:
                         step_slack = (
                             filters.step_size
                             * max(follower_pos.entry_price, follower_pos.mark_price)

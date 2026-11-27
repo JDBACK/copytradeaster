@@ -1248,6 +1248,92 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
         # After idx 48 & 49 (2-frame confirmed NO_POSITIONS close), follower MUST be 100% FLAT!
         await _assert_all_flat(audit, fid)
 
+        # =====================================================================
+        # SCENARIO 9: Mid-Profit Hedge Mode 1:1 Join & Liquidation Parity
+        # (Mirrors Rast live Day 5 Boost: deep-profit 50x Long + near-entry 50x Short)
+        # =====================================================================
+        btc_mark_s9 = await _fetch_live_mark(pub_http, "BTCUSDT")
+        bal_s9 = await audit.balance(fid)
+        eq_s9 = next(b.balance for b in bal_s9 if b.asset == "USDT")
+        # Leader has identical equity to follower (1:1 deposit ratio) with:
+        # - Long entered 3.0% below live mark, 1.14x extra isolated margin, SL 3.6% below live mark
+        # - Short entered 0.1% above live mark, 1.03x margin cushion, SL 1.0% above live mark
+        s9_qty = D("0.100")
+        long_entry_s9 = _round_tick(btc_mark_s9 * D("0.970"), btc_flt.tick_size)
+        long_sl_s9 = _round_tick(btc_mark_s9 * D("0.964"), btc_flt.tick_size, down=True)
+        long_tp_s9 = _round_tick(btc_mark_s9 * D("1.080"), btc_flt.tick_size)
+        long_margin_s9 = float((s9_qty * long_entry_s9 / D(50) * D("1.14")).quantize(D("0.01")))
+
+        short_entry_s9 = _round_tick(btc_mark_s9 * D("1.001"), btc_flt.tick_size)
+        short_sl_s9 = _round_tick(btc_mark_s9 * D("1.010"), btc_flt.tick_size)
+        short_tp_s9 = _round_tick(btc_mark_s9 * D("0.968"), btc_flt.tick_size, down=True)
+        short_margin_s9 = float((s9_qty * short_entry_s9 / D(50) * D("1.03")).quantize(D("0.01")))
+
+        s9_long = make_pos(
+            "BTCUSDT",
+            PentagonSide.LONG,
+            leverage=50,
+            margin_usdt=long_margin_s9,
+            entry_price=float(long_entry_s9),
+            mark_price=float(btc_mark_s9),
+            size=float(s9_qty),
+            sl_price=float(long_sl_s9),
+            tp_price=float(long_tp_s9),
+        )
+        s9_short = make_pos(
+            "BTCUSDT",
+            PentagonSide.SHORT,
+            leverage=50,
+            margin_usdt=short_margin_s9,
+            entry_price=float(short_entry_s9),
+            mark_price=float(btc_mark_s9),
+            size=float(s9_qty),
+            sl_price=float(short_sl_s9),
+            tp_price=float(short_tp_s9),
+        )
+        await push_confirmed([s9_long, s9_short], assets_value_usdt=float(eq_s9))
+
+        p9_long = await _find_pos(audit, fid, "BTCUSDT", PosSide.LONG)
+        p9_short = await _find_pos(audit, fid, "BTCUSDT", PosSide.SHORT)
+        assert p9_long is not None and p9_short is not None
+        # 1. Exact 1:1 Hedge lock qty (0.100 vs 0.100 — NOT inflated by 1.14x extra margin!)
+        assert p9_long.position_amt == s9_qty, f"S9 long qty={p9_long.position_amt} != {s9_qty}"
+        assert p9_short.position_amt == -s9_qty, (
+            f"S9 short qty={p9_short.position_amt} != {-s9_qty}"
+        )
+        assert p9_long.leverage == 50 and p9_short.leverage == 50
+        # 2. Immediate post-open isolatedWallet top-up moved Long liquidation BELOW leader SL!
+        assert p9_long.isolated_wallet is not None
+        base_long_im = s9_qty * p9_long.entry_price / D(50)
+        assert p9_long.isolated_wallet > base_long_im + D("100"), (
+            f"S9 Long isolatedWallet was NOT topped up: wallet={p9_long.isolated_wallet} "
+            f"vs base_im={base_long_im}"
+        )
+        assert p9_long.liquidation_price > 0 and p9_long.liquidation_price < long_sl_s9, (
+            f"S9 Long liq={p9_long.liquidation_price} MUST be safely below SL={long_sl_s9}"
+        )
+        assert p9_short.liquidation_price > short_sl_s9, (
+            f"S9 Short liq={p9_short.liquidation_price} MUST be safely above SL={short_sl_s9}"
+        )
+        # 3. Steady-state sweep emits 0 commands (zero margin stripping / zero tick jitter!)
+        await asyncio.sleep(1.5)
+        rep_s9 = await app.reconcile_all(reason="s9-mid-join-steady")
+        assert rep_s9.per_account == {fid: 0}, f"S9 steady sweep emitted commands: {rep_s9}"
+
+        evidence["s9"] = {
+            "long_qty": str(p9_long.position_amt),
+            "short_qty": str(p9_short.position_amt),
+            "long_entry": str(p9_long.entry_price),
+            "long_sl": str(long_sl_s9),
+            "long_liq": str(p9_long.liquidation_price),
+            "long_isolated_wallet": str(p9_long.isolated_wallet),
+            "short_entry": str(p9_short.entry_price),
+            "short_sl": str(short_sl_s9),
+            "short_liq": str(p9_short.liquidation_price),
+            "short_isolated_wallet": str(p9_short.isolated_wallet),
+        }
+        print(f"[S9 PASS] Mid-Profit Hedge 1:1 Join & Liquidation Parity: {evidence['s9']}")
+
         # 8c. Explicit final empty unscrolled frame + zero-command steady check
         await push_confirmed([], screen_state=ScreenState.NO_POSITIONS, position_count=0)
         rep_final = await app.reconcile_all(reason="s8-final-flat")
