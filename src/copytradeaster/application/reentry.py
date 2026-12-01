@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 from copytradeaster.application.audit import (
     _SAFE_ERRORS,
@@ -18,8 +19,28 @@ from copytradeaster.application.models import (
     ServiceUnavailableError,
     StaleOperationError,
 )
+from copytradeaster.domain.models import PositionKey, PosSide, format_money
+from copytradeaster.trading.target_builder import resolve_deposit_share, stop_usable
 
 REENTRY_TOKEN_MAX_BYTES = 32
+
+
+@dataclass(frozen=True, slots=True)
+class ReentryCandidateDTO:
+    """Active protective-blocked episode eligible for on-demand operator re-entry."""
+
+    token: str
+    account_id: str
+    symbol: str
+    pos_side: str
+    trade_id: int
+    generation: int
+    cause: str
+    leader_entry: str | None
+    leader_sl: str | None
+    leader_tp: str | None
+    deposit_share: str | None
+    sl_valid: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,9 +216,131 @@ class ReentryMixin:
         except Exception:
             raise ServiceUnavailableError("re-entry skip is unavailable") from None
 
+    @_control_audit_boundary("list_reentry_prompts")
+    async def list_reentry_prompts(self, user_id: int) -> list[ReentryCandidateDTO]:
+        """List protective-blocked active leader episodes and mint fresh operator tokens."""
+        try:
+            if self._reentry_prompts is None or self._basis is None or self._trades is None:
+                raise ServiceUnavailableError("re-entry storage is unavailable")
+
+            context, _, _ = await self._owned_account(user_id)
+            account_id = str(context.account_id)
+            master = await self._call_optional(self._runtime, "current_master_state")
+            if master is None or not hasattr(master, "positions"):
+                return []
+
+            blocked_rows = await self._basis.list_own_protective_blocked(account_id)
+            if not blocked_rows:
+                return []
+
+            ttl_seconds = int(
+                getattr(
+                    getattr(self._runtime, "cfg", None),
+                    "reentry_prompt_ttl_s",
+                    self._reentry_prompts.DEFAULT_TTL_SECONDS,
+                )
+                or self._reentry_prompts.DEFAULT_TTL_SECONDS
+            )
+            now = self._now()
+            candidates: list[ReentryCandidateDTO] = []
+            async with self._account_lock(account_id):
+                for row in blocked_rows:
+                    symbol = str(row["symbol"]).strip().upper()
+                    pos_side = str(row["pos_side"]).strip().upper()
+                    trade_id = int(row["episode_trade_id"])
+                    try:
+                        last_qty = Decimal(str(row["last_observed_qty"] or "0"))
+                    except (InvalidOperation, TypeError, ValueError):
+                        last_qty = Decimal(0)
+                    if last_qty != 0:
+                        continue
+
+                    active = await self._trades.active_trade(symbol, pos_side)
+                    if active is None or int(active["trade_id"]) != trade_id:
+                        continue
+
+                    try:
+                        key = PositionKey(symbol, PosSide(pos_side))
+                    except ValueError:
+                        continue
+                    master_pos = master.positions.get(key)
+                    if master_pos is None or master_pos.qty == 0:
+                        continue
+
+                    raw_mark = await self._call_optional(
+                        self._runtime, "follower_mark_price", account_id, symbol
+                    )
+                    venue_mark = raw_mark if isinstance(raw_mark, Decimal) else None
+                    sl_valid = (
+                        True
+                        if master_pos.stop is None
+                        else stop_usable(
+                            master_pos,
+                            master_pos.stop.stop_price,
+                            venue_mark_price=venue_mark,
+                        )
+                    )
+                    cause = str(row["own_protective_cause"] or "SL").strip().upper() or "SL"
+                    min_gen = int(row["reentry_generation"] or 0)
+                    leader_entry = (
+                        format_money(master_pos.entry_price) if master_pos.entry_price > 0 else None
+                    )
+                    leader_sl = (
+                        format_money(master_pos.stop.stop_price)
+                        if master_pos.stop is not None
+                        else None
+                    )
+                    leader_tp = (
+                        format_money(master_pos.take_profit.stop_price)
+                        if master_pos.take_profit is not None
+                        else None
+                    )
+                    share = resolve_deposit_share(master, master_pos)
+                    deposit_share_str = format_money(share) if share is not None else None
+
+                    prompt, _ = await self._reentry_prompts.create_refresh_prompt(
+                        account_id=account_id,
+                        symbol=symbol,
+                        pos_side=pos_side,
+                        trade_id=trade_id,
+                        min_generation=min_gen,
+                        cause=cause,
+                        ttl_seconds=ttl_seconds,
+                        telegram_user_id=context.user_id,
+                        leader_entry=leader_entry,
+                        leader_sl=leader_sl,
+                        leader_tp=leader_tp,
+                        deposit_share=deposit_share_str,
+                        allow_after_skip=True,
+                        reuse_pending_if_unchanged=True,
+                        now=now,
+                    )
+                    candidates.append(
+                        ReentryCandidateDTO(
+                            token=prompt.token,
+                            account_id=account_id,
+                            symbol=symbol,
+                            pos_side=pos_side,
+                            trade_id=trade_id,
+                            generation=prompt.generation,
+                            cause=cause,
+                            leader_entry=leader_entry,
+                            leader_sl=leader_sl,
+                            leader_tp=leader_tp,
+                            deposit_share=deposit_share_str,
+                            sl_valid=sl_valid,
+                        )
+                    )
+            return candidates
+        except _SAFE_ERRORS:
+            raise
+        except Exception:
+            raise ServiceUnavailableError("re-entry list is unavailable") from None
+
 
 __all__ = [
     "REENTRY_TOKEN_MAX_BYTES",
+    "ReentryCandidateDTO",
     "ReentryDecisionDTO",
     "ReentryMixin",
 ]

@@ -366,6 +366,7 @@ def format_reentry_prompt(
     leader_sl: Any | None = None,
     leader_tp: Any | None = None,
     deposit_share: Any | None = None,
+    sl_valid: bool = True,
 ) -> str:
     """Render an operator Re-Entry Prompt card in Russian plain text."""
     side = str(pos_side or "").strip().upper()
@@ -389,6 +390,8 @@ def format_reentry_prompt(
     share_text = _percent(deposit_share)
     if share_text is not None:
         lines.append(f"Доля депозита: {share_text}")
+    if not sl_valid:
+        lines.append("⚠️ Внимание: текущий SL лидера уже пробит рыночной ценой.")
     lines.append("Перезайти обратно в текущую сделку лидера?")
     return "\n".join(lines)
 

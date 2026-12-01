@@ -78,12 +78,16 @@ class _RuntimeForCallbacks:
     testnet = True
     ready = True
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, master_state: Any | None = None) -> None:
         self.db = db
         self.reconciled: list[str] = []
+        self.master_state = master_state
 
     async def reconcile_account(self, account_id: str) -> None:
         self.reconciled.append(account_id)
+
+    async def current_master_state(self) -> Any | None:
+        return self.master_state
 
 
 async def _setup_callback_env(tmp_path, *, clock_box: list[datetime] | None = None):
@@ -445,5 +449,124 @@ async def test_callback_rejects_expired_token_and_stale_episode(tmp_path):
         edits = [c for c in api.calls if type(c).__name__ == "EditMessageText"]
         assert len(edits) == 2
         assert "уже закрыта" in edits[-1].text
+    finally:
+        await db.close()
+
+
+async def test_reentry_command_lists_blocked_episodes_mints_fresh_token_and_confirms(tmp_path):
+    """On-demand `/reentry` shows empty notice or mints a fresh token and confirms via button."""
+    from copytradeaster.domain.models import (
+        PositionKey,
+        PositionState,
+        PosSide,
+        ProtectiveOrder,
+        Side,
+    )
+    from copytradeaster.master.projector import MasterState
+
+    now_box = [datetime(2026, 11, 27, 12, 0, tzinfo=UTC)]
+    (
+        db,
+        _trades,
+        _basis,
+        prompts,
+        prompt,
+        runtime,
+        _app_service,
+        bot,
+        dispatcher,
+        api,
+        _now,
+    ) = await _setup_callback_env(tmp_path, clock_box=now_box)
+    try:
+        # 1. With no live master positions -> clean empty notice.
+        cmd_update_empty = {
+            "update_id": 10,
+            "message": {
+                "message_id": 600,
+                "date": 0,
+                "chat": {"id": 101, "type": "private"},
+                "from": {"id": 101, "is_bot": False, "first_name": "User101"},
+                "text": "/reentry",
+                "entities": [{"offset": 0, "length": 8, "type": "bot_command"}],
+            },
+        }
+        await dispatcher.feed_raw_update(bot, cmd_update_empty)
+        sent = [c for c in api.calls if type(c).__name__ == "SendMessage"]
+        assert len(sent) == 1
+        assert "Нет заблокированных позиций" in sent[0].text
+
+        # 2. Expire initial prompt, attach active leader BTCUSDT LONG with updated SL 97,500.
+        now_box[0] = now_box[0] + timedelta(minutes=20)
+        key = PositionKey("BTCUSDT", PosSide.LONG)
+        runtime.master_state = MasterState(
+            available_usdt=D("7500"),
+            equity_usdt=D("10000"),
+            positions={
+                key: PositionState(
+                    key=key,
+                    qty=D("1.0"),
+                    entry_price=D("100000"),
+                    leverage=50,
+                    mark_price=D("99500"),
+                    liquidation_price=D("0"),
+                    stop=ProtectiveOrder(
+                        order_id=1,
+                        client_order_id="sl1",
+                        type="STOP_MARKET",
+                        side=Side.SELL,
+                        stop_price=D("97500"),
+                        reduce_only=True,
+                        close_position=True,
+                        working_type="MARK_PRICE",
+                    ),
+                    take_profit=ProtectiveOrder(
+                        order_id=2,
+                        client_order_id="tp1",
+                        type="TAKE_PROFIT_MARKET",
+                        side=Side.SELL,
+                        stop_price=D("106000"),
+                        reduce_only=True,
+                        close_position=True,
+                        working_type="MARK_PRICE",
+                    ),
+                    margin_type="ISOLATED",
+                    deposit_share=D("0.30"),
+                )
+            },
+        )
+
+        cmd_update = {
+            "update_id": 11,
+            "message": {
+                "message_id": 601,
+                "date": 0,
+                "chat": {"id": 101, "type": "private"},
+                "from": {"id": 101, "is_bot": False, "first_name": "User101"},
+                "text": "/reentry",
+                "entities": [{"offset": 0, "length": 8, "type": "bot_command"}],
+            },
+        }
+        await dispatcher.feed_raw_update(bot, cmd_update)
+        sent = [c for c in api.calls if type(c).__name__ == "SendMessage"]
+        assert len(sent) == 2
+        card = sent[-1]
+        assert "Запрос перезахода" in card.text
+        assert "97 500" in card.text or "97500" in card.text
+        markup = card.reply_markup
+        assert markup is not None
+        confirm_cb = markup.inline_keyboard[0][0].callback_data
+        assert confirm_cb.startswith("reentry:confirm:")
+        fresh_token = confirm_cb.split(":")[-1]
+        assert fresh_token != prompt.token
+
+        # 3. Clicking the freshly minted button confirms and triggers reconcile!
+        await dispatcher.feed_raw_update(
+            bot,
+            _reentry_callback_update(12, user_id=101, chat_id=101, message_id=602, data=confirm_cb),
+        )
+        assert runtime.reconciled == ["copyc1"]
+        fresh_rec = await prompts.get(fresh_token)
+        assert fresh_rec is not None and fresh_rec.status == "CONFIRMED"
     finally:
         await db.close()

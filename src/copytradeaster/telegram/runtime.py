@@ -98,10 +98,10 @@ def create_dispatcher(
     admin_router = create_admin_router()
     fallback = _create_fallback_router()
     dispatcher.include_router(access)
+    dispatcher.include_router(reentry_router)
     dispatcher.include_router(common)
     dispatcher.include_router(flow)
     dispatcher.include_router(settings_router)
-    dispatcher.include_router(reentry_router)
     dispatcher.include_router(admin_router)
     dispatcher.include_router(fallback)
 
@@ -194,6 +194,7 @@ async def register_commands(bot: Bot, *, web_app_url: str | None = None) -> None
         [
             BotCommand(command="start", description="Запустить бота"),
             BotCommand(command="menu", description="Открыть меню"),
+            BotCommand(command="reentry", description="Перезаход после стопа"),
             BotCommand(command="cancel", description="Отменить ввод"),
             BotCommand(command="help", description="Помощь"),
         ],

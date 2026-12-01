@@ -807,6 +807,16 @@ class SyncBasisRepo:
             return None
         return int(row["reentry_prompted_trade_id"])
 
+    async def list_own_protective_blocked(self, account_id: str) -> list[Row]:
+        """Return episode rows blocked by own SL/TP/liquidation (never manual external close)."""
+        return await self.db.fetchall(
+            "SELECT * FROM sync_basis"
+            " WHERE account_id=? AND own_protective_filled<>0"
+            " AND external_close_blocked=0 AND episode_trade_id IS NOT NULL"
+            " ORDER BY updated_at DESC",
+            (account_id,),
+        )
+
     async def clear_episode_reentry_block(
         self,
         account_id: str,
@@ -861,18 +871,28 @@ class SyncBasisRepo:
                     ack_items.append(ev_str)
             ack_json = json.dumps(ack_items) if ack_items else None
 
+            gen_row = await _conn_fetchone(
+                conn,
+                "SELECT COALESCE(MAX(generation), -1) AS max_gen FROM reentry_prompts"
+                " WHERE account_id=? AND symbol=? AND pos_side=? AND trade_id=?",
+                (account_id, symbol, pos_side, int(trade_id)),
+            )
+            max_prompt_gen = int(gen_row["max_gen"]) if gen_row is not None else -1
+            next_reentry_gen = max(int(row["reentry_generation"] or 0) + 1, max_prompt_gen + 1)
+
             rowcount, _ = await _conn_execute(
                 conn,
                 "UPDATE sync_basis SET external_close_blocked=0, external_close_reason=NULL,"
                 " own_protective_filled=0, own_protective_cause=NULL,"
                 " own_protective_evidence=NULL, zero_target=0, issued_target=NULL,"
                 " last_observed_qty='0', reentry_link_floor_id=?, reentry_ack_evidence=?,"
-                " reentry_generation=reentry_generation+1, reentry_prompted_trade_id=?,"
+                " reentry_generation=?, reentry_prompted_trade_id=?,"
                 " updated_at=?"
                 " WHERE account_id=? AND symbol=? AND pos_side=? AND episode_trade_id=?",
                 (
                     next_floor,
                     ack_json,
+                    next_reentry_gen,
                     int(trade_id),
                     now,
                     account_id,
@@ -1166,6 +1186,115 @@ class ReentryPromptRepo:
                 (record.token,),
             )
             return None if updated is None else _row_to_reentry_prompt(updated)
+
+    async def create_refresh_prompt(
+        self,
+        *,
+        account_id: str,
+        symbol: str,
+        pos_side: str,
+        trade_id: int,
+        min_generation: int = 0,
+        cause: str,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        telegram_user_id: int | None = None,
+        leader_entry: str | None = None,
+        leader_sl: str | None = None,
+        leader_tp: str | None = None,
+        deposit_share: str | None = None,
+        allow_after_skip: bool = False,
+        reuse_pending_if_unchanged: bool = True,
+        now: datetime | None = None,
+    ) -> tuple[ReentryPromptRecord, bool]:
+        """Atomically issue a fresh prompt generation for refreshed terms or manual /reentry."""
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        now_dt = _parse_utc(now) if now is not None else datetime.now(UTC)
+        created_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(seconds=int(ttl_seconds))).isoformat()
+        cause_norm = str(cause).strip().upper() or "SL"
+
+        async with self.db.transaction() as conn:
+            prior_row = await _conn_fetchone(
+                conn,
+                "SELECT * FROM reentry_prompts"
+                " WHERE account_id=? AND symbol=? AND pos_side=? AND trade_id=?"
+                " ORDER BY generation DESC LIMIT 1",
+                (account_id, symbol, pos_side, int(trade_id)),
+            )
+            prior = None if prior_row is None else _row_to_reentry_prompt(prior_row)
+            if prior is not None:
+                if prior.status == "SKIPPED" and not allow_after_skip:
+                    return prior, False
+                if prior.status == "PENDING":
+                    if prior.expires_at > now_dt:
+                        same_terms = (
+                            prior.leader_entry == leader_entry
+                            and prior.leader_sl == leader_sl
+                            and prior.leader_tp == leader_tp
+                            and prior.deposit_share == deposit_share
+                        )
+                        if reuse_pending_if_unchanged and same_terms:
+                            return prior, False
+                        if not allow_after_skip:
+                            return prior, False
+                    await _conn_execute(
+                        conn,
+                        "UPDATE reentry_prompts SET status='EXPIRED', decided_at=?"
+                        " WHERE token=? AND status='PENDING'",
+                        (created_iso, prior.token),
+                    )
+
+            next_generation = max(int(min_generation), (prior.generation + 1) if prior else 0)
+            resolved_user_id = telegram_user_id
+            if resolved_user_id is None:
+                owner = await _conn_fetchone(
+                    conn,
+                    "SELECT telegram_user_id FROM telegram_users WHERE account_id=?",
+                    (account_id,),
+                )
+                if owner is not None:
+                    resolved_user_id = int(owner["telegram_user_id"])
+
+            token = secrets.token_urlsafe(12)
+            await _conn_execute(
+                conn,
+                "INSERT INTO reentry_prompts("
+                "token, account_id, telegram_user_id, symbol, pos_side, trade_id, generation,"
+                " cause, status, leader_entry, leader_sl, leader_tp, deposit_share,"
+                " created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)",
+                (
+                    token,
+                    account_id,
+                    resolved_user_id,
+                    symbol,
+                    pos_side,
+                    int(trade_id),
+                    int(next_generation),
+                    cause_norm,
+                    leader_entry,
+                    leader_sl,
+                    leader_tp,
+                    deposit_share,
+                    created_iso,
+                    expires_iso,
+                ),
+            )
+            await _conn_execute(
+                conn,
+                "UPDATE sync_basis SET reentry_prompted_trade_id=?, updated_at=?"
+                " WHERE account_id=? AND symbol=? AND pos_side=? AND episode_trade_id=?",
+                (int(trade_id), created_iso, account_id, symbol, pos_side, int(trade_id)),
+            )
+            created = await _conn_fetchone(
+                conn,
+                "SELECT * FROM reentry_prompts WHERE token=?",
+                (token,),
+            )
+            if created is None:
+                raise RuntimeError("reentry prompt disappeared after refresh insert")
+            return _row_to_reentry_prompt(created), True
 
     async def mark_expired(self, token: str, *, now: datetime | None = None) -> bool:
         now_iso = (_parse_utc(now) if now is not None else datetime.now(UTC)).isoformat()

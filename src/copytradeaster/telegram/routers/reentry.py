@@ -8,6 +8,7 @@ from typing import Any
 
 from aiogram import Bot, Router
 from aiogram.exceptions import AiogramError
+from aiogram.filters import Command
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -21,7 +22,11 @@ from copytradeaster.application.models import (
     StaleOperationError,
     UserContext,
 )
-from copytradeaster.notifications.trade_cards import format_reentry_decision
+from copytradeaster.notifications.trade_cards import (
+    format_reentry_decision,
+    format_reentry_prompt,
+)
+from copytradeaster.notifications.worker import reentry_keyboard
 from copytradeaster.telegram.confirmations import validate_reentry_token
 
 
@@ -57,8 +62,47 @@ async def _edit_reentry_message(bot: Bot, query: CallbackQuery, text: str) -> No
 
 
 def create_reentry_router() -> Router:
-    """Create the Telegram callback router for ``reentry:confirm:<t>`` and ``reentry:skip:<t>``."""
+    """Create the Telegram router for ``/reentry`` and ``reentry:{confirm|skip}:<t>``."""
     router = Router(name="telegram_reentry")
+
+    @router.message(Command("reentry"))
+    async def handle_reentry_command(
+        message: Message,
+        state: FSMContext,
+        user_context: UserContext,
+        application: Any | None,
+    ) -> None:
+        await state.clear()
+        if application is None:
+            await message.answer("⚠️ Операция перезахода временно недоступна.")
+            return
+        lister = getattr(application, "list_reentry_prompts", None)
+        if not callable(lister):
+            await message.answer("⚠️ Операция перезахода временно недоступна.")
+            return
+        try:
+            candidates = await lister(user_context.user_id)
+        except AuthorizationError:
+            await message.answer("⛔ Нет прав для просмотра перезаходов.")
+            return
+        except ApplicationError:
+            await message.answer("⚠️ Не удалось получить список позиций для перезахода.")
+            return
+        if not candidates:
+            await message.answer("✅ Нет заблокированных позиций, ожидающих перезахода.")
+            return
+        for item in candidates:
+            text = format_reentry_prompt(
+                symbol=item.symbol,
+                pos_side=item.pos_side,
+                cause=item.cause,
+                leader_entry=item.leader_entry,
+                leader_sl=item.leader_sl,
+                leader_tp=item.leader_tp,
+                deposit_share=item.deposit_share,
+                sl_valid=item.sl_valid,
+            )
+            await message.answer(text, reply_markup=reentry_keyboard(item.token))
 
     @router.callback_query(ReentryCallback.filter())
     async def handle_reentry_callback(

@@ -354,6 +354,29 @@ class AppStage2RuntimeAdapter(Stage2RuntimeAdapter):
         position = state.positions.get(key)
         return position is not None and position.qty != 0
 
+    async def current_master_state(self) -> Any | None:
+        state = self._current_master_state()
+        if state is None:
+            return None
+        snapshot_copy = getattr(state, "snapshot_copy", None)
+        return snapshot_copy() if callable(snapshot_copy) else state
+
+    async def follower_mark_price(self, account_id: str, symbol: str) -> Decimal | None:
+        runtime = self.app.follower_registry.get(account_id)
+        if runtime is None:
+            return None
+        mark_prices_fn = getattr(runtime.client, "mark_prices", None)
+        if not callable(mark_prices_fn):
+            return None
+        try:
+            marks = await mark_prices_fn([symbol])
+            if isinstance(marks, dict) and marks.get(symbol) is not None:
+                val = Decimal(str(marks[symbol]))
+                return val if val.is_finite() and val > 0 else None
+        except Exception:  # noqa: BLE001 - best-effort venue mark lookup
+            return None
+        return None
+
 
 class AppEmergencyStateAdapter:
     """Persist emergency pause state through the existing settings repository."""

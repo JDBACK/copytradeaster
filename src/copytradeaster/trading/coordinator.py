@@ -21,6 +21,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -576,6 +577,7 @@ class Coordinator:
                 actual,
                 policy,
                 skips,
+                client=fr.client,
                 active_trade_cache=trade_cache,
             )
 
@@ -962,13 +964,19 @@ class Coordinator:
         policy: RiskPolicy,
         skips: list[SkipRecord],
         *,
+        client: Any | None = None,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
+        now: datetime | None = None,
     ) -> None:
-        """Emit at most one operator Re-Entry Prompt per own-SL/TP/liquidation stop-out."""
+        """Emit Re-Entry Prompts on valid stop-outs and refresh expired prompts on new terms."""
         if self._basis is None or self._reentry_prompts is None:
+            return
+        if not master.stream_is_live:
             return
         if not policy.enabled or not await self._entries_allowed(policy):
             return
+        now_dt = now if now is not None else datetime.now(UTC)
+        mark_prices_fn = getattr(client, "mark_prices", None) if client is not None else None
         for skip in skips:
             if skip.reason is not SkipReason.OWN_PROTECTIVE_FILLED:
                 continue
@@ -998,9 +1006,32 @@ class Coordinator:
                 continue
             if bool(obs["external_close_blocked"]) or not bool(obs["own_protective_filled"]):
                 continue
-            prompted_tid = obs["reentry_prompted_trade_id"]
-            if prompted_tid is not None and int(prompted_tid) == trade_id:
-                continue
+
+            # Never emit an automatic Re-Entry Prompt while the leader's SL is already breached.
+            if master_pos.stop is not None:
+                venue_mark: Decimal | None = None
+                if callable(mark_prices_fn):
+                    try:
+                        marks = await mark_prices_fn([key.symbol])
+                        if isinstance(marks, dict):
+                            raw_mark = marks.get(key.symbol)
+                            if raw_mark is not None:
+                                venue_mark = Decimal(str(raw_mark))
+                    except Exception:  # noqa: BLE001 - fall back to master mark_price
+                        venue_mark = None
+                if not stop_usable(
+                    master_pos, master_pos.stop.stop_price, venue_mark_price=venue_mark
+                ):
+                    log.info(
+                        "reentry prompt deferred (breached leader SL) account_id=%s symbol=%s"
+                        " side=%s trade_id=%s leader_sl=%s",
+                        safe_fragment(account_id),
+                        safe_fragment(key.symbol),
+                        key.pos_side.value,
+                        trade_id,
+                        format_money(master_pos.stop.stop_price),
+                    )
+                    continue
 
             cause = str(obs["own_protective_cause"] or ExternalCloseCause.SL.value).upper()
             generation = int(obs["reentry_generation"] or 0)
@@ -1018,19 +1049,48 @@ class Coordinator:
             share = resolve_deposit_share(master, master_pos)
             deposit_share_str = format_money(share) if share is not None else None
 
-            prompt, created = await self._reentry_prompts.create_if_absent(
-                account_id=account_id,
-                symbol=key.symbol,
-                pos_side=key.pos_side.value,
-                trade_id=trade_id,
-                generation=generation,
-                cause=cause,
-                ttl_seconds=self._reentry_prompt_ttl_s,
-                leader_entry=leader_entry,
-                leader_sl=leader_sl,
-                leader_tp=leader_tp,
-                deposit_share=deposit_share_str,
+            latest = await self._reentry_prompts.latest_for_leg(
+                account_id, key.symbol, key.pos_side.value, trade_id
             )
+            if latest is None or (latest.status == "CONFIRMED" and generation > latest.generation):
+                prompt, created = await self._reentry_prompts.create_if_absent(
+                    account_id=account_id,
+                    symbol=key.symbol,
+                    pos_side=key.pos_side.value,
+                    trade_id=trade_id,
+                    generation=generation,
+                    cause=cause,
+                    ttl_seconds=self._reentry_prompt_ttl_s,
+                    leader_entry=leader_entry,
+                    leader_sl=leader_sl,
+                    leader_tp=leader_tp,
+                    deposit_share=deposit_share_str,
+                    now=now_dt,
+                )
+            elif (
+                latest.status == "EXPIRED"
+                or (latest.status == "PENDING" and latest.expires_at <= now_dt)
+            ) and (leader_sl != latest.leader_sl or leader_entry != latest.leader_entry):
+                # Prior prompt expired (not explicitly SKIPPED) and leader changed SL or entry.
+                prompt, created = await self._reentry_prompts.create_refresh_prompt(
+                    account_id=account_id,
+                    symbol=key.symbol,
+                    pos_side=key.pos_side.value,
+                    trade_id=trade_id,
+                    min_generation=generation,
+                    cause=cause,
+                    ttl_seconds=self._reentry_prompt_ttl_s,
+                    leader_entry=leader_entry,
+                    leader_sl=leader_sl,
+                    leader_tp=leader_tp,
+                    deposit_share=deposit_share_str,
+                    allow_after_skip=False,
+                    reuse_pending_if_unchanged=True,
+                    now=now_dt,
+                )
+            else:
+                continue
+
             if not created:
                 continue
 
@@ -1046,15 +1106,16 @@ class Coordinator:
             safe_account = safe_fragment(account_id)
             safe_symbol = safe_fragment(key.symbol)
             safe_pos_side = safe_fragment(key.pos_side.value)
+            prompt_gen = prompt.generation
             event_key = (
-                f"reentry:{safe_account}:{safe_symbol}:{safe_pos_side}:{trade_id}:g{generation}"
+                f"reentry:{safe_account}:{safe_symbol}:{safe_pos_side}:{trade_id}:g{prompt_gen}"
             )
             metadata = {
                 "account_id": account_id,
                 "symbol": key.symbol,
                 "pos_side": key.pos_side.value,
                 "trade_id": trade_id,
-                "generation": generation,
+                "generation": prompt.generation,
                 "cause": cause,
                 "leader_entry": leader_entry,
                 "leader_sl": leader_sl,

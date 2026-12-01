@@ -63,7 +63,11 @@ from copytradeaster.application.dashboard import DashboardMixin
 from copytradeaster.application.history_views import HistoryViewsMixin
 from copytradeaster.application.models import ServiceUnavailableError
 from copytradeaster.application.onboarding_flows import OnboardingFlowsMixin
-from copytradeaster.application.reentry import ReentryDecisionDTO, ReentryMixin
+from copytradeaster.application.reentry import (
+    ReentryCandidateDTO,
+    ReentryDecisionDTO,
+    ReentryMixin,
+)
 from copytradeaster.application.status import STATUS_RULES, StatusMixin, StatusRule
 from copytradeaster.logging_utils import log_control_audit, log_onboarding_audit
 from copytradeaster.onboarding.models import DirectOnboardingRequest
@@ -445,6 +449,7 @@ __all__ = [
     "MAX_PENDING_ACCESS_REQUESTS",
     "OnboardingPort",
     "PERMISSION_TTL_SECONDS",
+    "ReentryCandidateDTO",
     "ReentryDecisionDTO",
     "ROUTINE_DEGRADED_GRACE_MS",
     "ROUTINE_MAINTENANCE_PREFIXES",

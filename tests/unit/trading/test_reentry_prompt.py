@@ -125,6 +125,9 @@ class _ReentryRuntimeStub:
         self.reconciled_accounts.append(account_id)
         await self._reconciler.reconcile(self._master_box[0], reason="reentry_confirm")
 
+    async def current_master_state(self) -> MasterState:
+        return self._master_box[0]
+
 
 async def _build_stack(
     tmp_path,
@@ -826,5 +829,183 @@ async def test_missing_open_anchor_with_zero_update_time_fails_closed_to_manual(
         )
         assert valid_ts_result.category is ExternalCloseCategory.OWN_PROTECTIVE_OR_LIQ_CLOSE
         assert valid_ts_result.cause is ExternalCloseCause.LIQUIDATION
+    finally:
+        await stack.db.close()
+
+
+async def test_breached_sl_and_offline_stream_defer_auto_prompt_until_leader_updates_sl(tmp_path):
+    """2026-12-01 BTCUSDT Short regression:
+    1) When stream is offline or leader SL is already breached by live mark price, automatic
+       Re-Entry Prompt is deferred (no dead prompt with breached SL);
+    2) Once stream is live and leader moves SL to a valid level, prompt emits immediately."""
+    stack = await _build_stack(tmp_path, reentry_prompt_enabled=True)
+    try:
+        pos_open = _master_btc(
+            qty="-0.2",
+            entry="59652",
+            mark="59652",
+            pos_side=PosSide.SHORT,
+            stop="60600",
+            tp="43210",
+            deposit_share="0.14",
+        )
+        stack.fake.fill_price = D("59652")
+        stack.fake.symbol_prices["BTCUSDT"] = D("59652")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "SHORT", None, direction=-1)
+        master_open = MasterState(
+            available_usdt=D("8600"), equity_usdt=D("10000"), positions={pos_open.key: pos_open}
+        )
+        stack.master_box[0] = master_open
+        await stack.reconciler.reconcile(master_open, reason="open-short")
+        assert ("copyc1", "BTCUSDT:SHORT") in stack.fake.positions
+
+        # Follower hits SL 60,600 while live mark moved above 60,600 (60,620).
+        stack.fake.trigger_stop_fill("copyc1")
+        pos_breached = _master_btc(
+            qty="-0.2",
+            entry="59652",
+            mark="60620",
+            pos_side=PosSide.SHORT,
+            stop="60600",
+            tp="43210",
+            deposit_share="0.14",
+        )
+        master_breached = MasterState(
+            available_usdt=D("8600"),
+            equity_usdt=D("10000"),
+            positions={pos_breached.key: pos_breached},
+            stream_is_live=True,
+        )
+        stack.master_box[0] = master_breached
+        await stack.reconciler.reconcile(master_breached, reason="sl-breached")
+        assert [e for e in stack.events if e.kind == "REENTRY_PROMPT"] == []
+
+        # Stream offline with valid SL also defers automatic prompt.
+        pos_valid_offline = _master_btc(
+            qty="-0.3",
+            entry="60107",
+            mark="60620",
+            pos_side=PosSide.SHORT,
+            stop="61900",
+            tp="58600",
+            deposit_share="0.37",
+        )
+        master_offline = MasterState(
+            available_usdt=D("6300"),
+            equity_usdt=D("10000"),
+            positions={pos_valid_offline.key: pos_valid_offline},
+            stream_is_live=False,
+        )
+        stack.master_box[0] = master_offline
+        await stack.reconciler.reconcile(master_offline, reason="offline-valid-sl")
+        assert [e for e in stack.events if e.kind == "REENTRY_PROMPT"] == []
+
+        # Stream back LIVE with valid SL 61,900 -> automatic Re-Entry Prompt emits once!
+        master_live = MasterState(
+            available_usdt=D("6300"),
+            equity_usdt=D("10000"),
+            positions={pos_valid_offline.key: pos_valid_offline},
+            stream_is_live=True,
+        )
+        stack.master_box[0] = master_live
+        await stack.reconciler.reconcile(master_live, reason="live-valid-sl")
+        prompts = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(prompts) == 1
+        assert prompts[0].metadata is not None
+        assert prompts[0].metadata["trade_id"] == trade_id
+        assert prompts[0].metadata["leader_sl"] == "61900"
+        assert prompts[0].metadata["leader_entry"] == "60107"
+    finally:
+        await stack.db.close()
+
+
+async def test_expired_prompt_refreshes_once_on_new_leader_sl_respects_skip_and_reenters_cleanly(
+    tmp_path,
+):
+    """Expired prompt auto-refreshes when leader updates SL/entry, dedupes if terms stay unchanged,
+    never auto-refreshes after explicit SKIP, and supports a fresh stop-out after confirming g1."""
+    now_box = [datetime(2026, 12, 1, 4, 30, tzinfo=UTC)]
+    stack = await _build_stack(
+        tmp_path,
+        reentry_prompt_enabled=True,
+        reentry_prompt_ttl_s=600,
+        clock_box=now_box,
+    )
+    try:
+        pos0 = _master_btc(stop="98500", tp="105000", deposit_share="0.25")
+        trade_id = await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master0 = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos0.key: pos0}
+        )
+        stack.master_box[0] = master0
+        await stack.reconciler.reconcile(master0, reason="open")
+        stack.fake.trigger_stop_fill("copyc1")
+
+        # Initial g0 prompt fires.
+        await stack.reconciler.reconcile(master0, reason="stop-g0")
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 1
+        token_g0 = str(reentry_events[0].trade_ref)
+
+        # Expire g0 explicitly (simulating operator asleep past 10-min TTL).
+        await stack.prompts.mark_expired(token_g0, now=now_box[0] + timedelta(minutes=11))
+
+        # Same SL/entry -> NO spam refresh!
+        await stack.reconciler.reconcile(master0, reason="expired-same-terms")
+        assert len([e for e in stack.events if e.kind == "REENTRY_PROMPT"]) == 1
+
+        # Leader updates SL 98,500 -> 98,800 (within 50x collateral) -> emits ONE fresh g1 prompt!
+        pos1 = _master_btc(stop="98800", tp="105000", deposit_share="0.25")
+        master1 = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos1.key: pos1}
+        )
+        stack.master_box[0] = master1
+        await stack.reconciler.reconcile(master1, reason="new-sl-1")
+        await stack.reconciler.reconcile(master1, reason="new-sl-2")
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 2
+        assert reentry_events[1].metadata is not None
+        assert reentry_events[1].metadata["generation"] == 1
+        assert reentry_events[1].metadata["leader_sl"] == "98800"
+        token_g1 = str(reentry_events[1].trade_ref)
+
+        # Operator confirms g1 -> re-enters and bumps sync_basis.reentry_generation past g1 (>= 2).
+        now_box[0] = datetime.now(UTC)
+        decision = await stack.service.confirm_reentry(777, token_g1)
+        assert decision.decision == "confirmed"
+        assert ("copyc1", "BTCUSDT:BOTH") in stack.fake.positions
+        basis_row = await stack.basis.get("copyc1", "BTCUSDT", "BOTH")
+        assert basis_row is not None and int(basis_row["reentry_generation"]) >= 2
+
+        # Fresh second stop-out in the same trade_id -> emits g2 cleanly!
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master1, reason="second-stop")
+        reentry_events = [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
+        assert len(reentry_events) == 3
+        token_g2 = str(reentry_events[2].trade_ref)
+        assert reentry_events[2].metadata is not None
+        assert reentry_events[2].metadata["generation"] >= 2
+
+        # Operator explicitly SKIPS g2 -> even if leader changes SL again, auto-prompt stays silent!
+        skip_dec = await stack.service.skip_reentry(777, token_g2)
+        assert skip_dec.decision == "skipped"
+        pos2 = _master_btc(stop="98900", tp="105000", deposit_share="0.25")
+        master2 = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos2.key: pos2}
+        )
+        stack.master_box[0] = master2
+        await stack.reconciler.reconcile(master2, reason="after-explicit-skip")
+        assert len([e for e in stack.events if e.kind == "REENTRY_PROMPT"]) == 3
+
+        # On-demand list_reentry_prompts (/reentry) still lets operator reconsider and re-enter!
+        candidates = await stack.service.list_reentry_prompts(777)
+        assert len(candidates) == 1
+        cand = candidates[0]
+        assert cand.trade_id == trade_id
+        assert cand.leader_sl == "98900"
+        assert cand.sl_valid is True
+        dec3 = await stack.service.confirm_reentry(777, cand.token)
+        assert dec3.decision == "confirmed"
+        assert ("copyc1", "BTCUSDT:BOTH") in stack.fake.positions
     finally:
         await stack.db.close()
