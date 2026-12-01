@@ -134,9 +134,6 @@ reduce-only close follower, restart Coordinator, реальную новую mas
 
 ## Остаточное ограничение
 
-Пользовательского same-episode re-arm пока нет в Telegram/Mini App/CLI. До появления
-отдельного подтверждаемого control-plane action нормальный путь — ждать следующую
-master-сделку. Liquidation/ADL безопасно попадают в `EXTERNAL_OR_UNKNOWN` и не
-переоткрываются, но отдельная user-facing классификация этих причин не реализована.
+Пользовательского same-episode re-arm для **ручного** закрытия (`EXTERNAL_OR_UNKNOWN`) пока нет в Telegram/Mini App/CLI — нормальный путь остаётся ждать следующую master-сделку. Для закрытия по **собственному защитному ордеру/ликвидации** (`OWN_PROTECTIVE_FILLED`) в ветке `pentagon-boost` (`CT_REENTRY_PROMPT_ENABLED=true`) действует подтверждаемый `Re-Entry Prompt` (с отсрочкой при оффлайне или уже пробитом SL лидера, однократным автообновлением просроченного запроса при обновлении SL/входа лидера и ручной командой `/reentry` в Telegram).
 Полный `App`/OS-process restart остаётся отдельным P2 proof gap: проверена
 пересборка Coordinator/Executor с той же SQLite, не полная перезагрузка процесса.

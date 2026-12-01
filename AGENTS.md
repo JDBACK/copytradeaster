@@ -179,6 +179,8 @@ node scripts/audit_miniapp_browser.mjs smoke|series|nested|jitter|churn|swipe|st
 - **Dependency Injection**: Explicit protocols (`typing.Protocol`) and constructor injection. No service locators. Ports: `aster/ports.py`, `onboarding/providers.py`, `application/service.py` (+ `control.py`/`engine.py`), `notifications/protocol.py`; `application/adapters.py` is the concrete composition seam.
 - **Error Handling**: Typed exceptions (`AsterError`/`ManagementError`/`RateLimitError`, `OnboardingError(Code)` secret-safe, `ApplicationError` with `public_code` → HTTP 400/403/409/503; 401 is the session-auth `invalid_session` path). Transport errors classified; unknown outcomes marked `UNKNOWN` and resolved via exchange queries before retrying (`resolve_boot_unknowns`).
 - **Concurrency & Storage**: `Database.write_lock` serializes SQLite writes; `NonceStore` persist-before-send. Per-account `asyncio.Lock` serializes execution pipelines. ExecutionPlan uses DAG dependencies (`depends_on_action_id`). New migrations appended to `MIGRATIONS` in `storage/database.py`.
+- **Telegram Router Order (`telegram/runtime.py`)**: Include command routers (such as `reentry_router` for `/reentry`) BEFORE `common`; `common`'s catch-all text handler silently swallows commands registered after it.
+- **Optional Runtime Port (`application/service.py`)**: `_call_optional()` returns an opaque `_MISSING` sentinel (not `None`) when a stub omits a method; guard return values explicitly (`isinstance(..., Decimal)` / `hasattr(...)`).
 
 ### Frontend (Mini App)
 - **Framework & Linting**: React 19 + TypeScript (`tsconfig.app.json`, `erasableSyntaxOnly`, `noUnused*`). Oxlint for linting (ESLint is NOT used).

@@ -35,7 +35,7 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `trading/test_corrective_invariants.py` | Cross-component regressions from the independent pre-mainnet review over planner/executor/coordinator seams |
 | `trading/test_journal_audit.py` | P8a healing acceptance: deterministic-failure classification + intent match over journal rows |
 | `trading/test_boost_mode_engine.py` | Boost Mode E2E: 1:1 Deposit Share equity sizing, leverage clamping, no-SL fidelity, `ADJUST_MARGIN` top-up/reduction + timeout recovery, dynamic symbols (`CLUSDT`/`BZUSDT`/`XAUUSDT`) + Hedge Mode, `is_scrolled` freeze, dynamic `MarkPriceCoordinator` |
-| `trading/test_reentry_prompt.py` | External Close provenance (SL/TP/liquidation/ADL vs fail-closed manual), single durable `REENTRY_PROMPT` per episode+gen, `confirm_reentry`/`skip_reentry` atomic single-use consume |
+| `trading/test_reentry_prompt.py` | External Close provenance (SL/TP/liquidation/ADL vs fail-closed manual), SL/live deferral via `stop_usable`, expired-prompt single auto-refresh on SL/entry update + generation floor bump, `list_reentry_prompts`, `confirm_reentry`/`skip_reentry` atomic single-use consume |
 | `bridge/test_signal_bridge_receiver.py` | Signal Bridge v1 receiver: Bearer auth, 401/400/413/500 & NaN rejection, atomic `(epoch,seq)` watermark, scrolled freeze, offline hold, stale close-only watchdog |
 | `risk/test_engine_sizing.py` | Pure math: `floor_to_step`, `entry_quantity` (0.019 from 1000×1%), clamps/skips, `post_fill_cap`, `scaled_reduce`, `margin_check`, `deviation_exceeded` |
 | `risk/test_deposit_share_sizing.py` | 1:1 Deposit Share pure math (`deposit_share_quantity`, `deposit_share_scale_in_delta`), PR #2 config guards/redaction, `_DecimalStrict` models, `modify_position_margin` wire/shadow/fake + `isolatedWallet` equity snapshot |
@@ -123,7 +123,7 @@ cd miniapp && pnpm test                                 # frontend Vitest; count
 | `telegram/test_renderers.py` | Pure renderers: dashboard/status/admin/activity/notifications/help/onboarding copy, callback byte budget, 4096 bound, secret-safety |
 | `telegram/test_access.py` | `CaptchaChallengeStore`: chat/user binding, single-use, TTL, wrong-attempt blocking, cooldown, callback budgets |
 | `telegram/test_middleware.py` | `BoundedTaskTracker` admit/release/drain, fail-closed private access, busy/unknown no-ops |
-| `telegram/test_reentry_callbacks.py` | Re-Entry Prompt 2-button inline keyboard (`<=64B` callbacks), `ReentryCallback` routing, owner check & single-use confirm/skip over `user_events_only=True` |
+| `telegram/test_reentry_callbacks.py` | Re-Entry Prompt 2-button inline keyboard (`<=64B` callbacks), `/reentry` command + `ReentryCallback` routing (before `common` catch-all), owner check & single-use confirm/skip over `user_events_only=True` |
 | `miniapp/test_server.py` | Transport core: initData-auth/dev-mode, builder prepare/submit/recover/resume, dashboard/positions/pause/resume/confirmations, activity, notifications, static/security headers, client-log sanitize |
 | `miniapp/test_status_server.py` | Status route: auth gate, strict boolean-only body, exact safe DTO shape, secret-safe error mapping |
 | `miniapp/test_account_builder_server.py` | Account-builder + reauthorize: auth/forgery rejection, strict bodies, DTO denylist, prepare ignores client fields |
@@ -228,3 +228,4 @@ Protocol: `wallet.txt` (git-ignored; `parse_wallet_file` literal typos `evm adre
 - **Verification labels**: every verification claim states where it ran (offline suite / testnet / full gate) and how a narrower run is weaker than the full one. Bare "verified" is forbidden.
 - **Secret-safety**: no secrets/signatures in asserts; the `privte`/`adress` wallet typos are literals — do not "fix".
 - **Living docs**: after suite changes update counters only in `docs/ENGINE_TEST_STATUS_2026-08.md`, never duplicate them.
+- **Live `.env` isolation (`pentagon-boost`)**: Pydantic `Settings()` reads cwd `.env` (`CT_MASTER_SOURCE=signal_bridge`, `CT_ALLOW_DYNAMIC_SYMBOLS=true`); override `CT_MASTER_SOURCE=aster_ws CT_ALLOW_DYNAMIC_SYMBOLS=false` for full offline pytest inside `~/copytradeaster-rast`.
