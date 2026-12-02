@@ -1217,3 +1217,55 @@ async def test_mid_profit_hedge_join_exact_qty_and_instant_liquidation_parity(tm
         assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.400")
     finally:
         await stack.db.close()
+
+
+async def test_deposit_share_liquidation_beyond_leader_stop_holds_leg_1to1(tmp_path):
+    """The leader holds a leg whose stop sits beyond the follower's liquidation price.
+
+    Live case (2026-11-30 22:41Z, Testnet): after a leader scale-in the follower closed its whole
+    0.318 BTC leg with ``LIQUIDATION_VIOLATION`` while the leader kept the position. In Deposit
+    Share mode the follower mirrors the leader 1:1, so the leg must be kept, not flattened, and
+    no unsafe-entry latch may block the next sync.
+    """
+    stack = await _build_boost_stack(tmp_path, balance="5000")
+    try:
+        await stack.settings.upsert_policy(
+            RiskPolicy(
+                risk_percent=D("0.01"),
+                max_leverage=50,
+                max_entry_deviation_pct=D("0.05"),
+                enabled=True,
+            ),
+            "copyc1",
+        )
+        await stack.fake.set_position_mode("copyc1", True)
+        stack.fake.symbol_prices["BTCUSDT"] = D("100000")
+        leg = _master_pos(
+            "BTCUSDT",
+            "0.2",
+            entry="100000",
+            mark="100000",
+            leverage=50,
+            pos_side=PosSide.LONG,
+            isolated_margin="400",
+            deposit_share="0.08",
+            stop="97000",
+        )
+        await stack.trades.open_trade("BTCUSDT", "LONG", None, direction=1)
+        master = MasterState(
+            available_usdt=D("4600"),
+            equity_usdt=D("5000"),
+            positions={leg.key: leg},
+        )
+
+        await stack.reconciler.reconcile(master, reason="open-stop-beyond-liquidation")
+
+        rows = {p.position_side: p for p in await stack.fake.position_risk("copyc1", "BTCUSDT")}
+        assert rows["LONG"].liquidation_price >= D("97000")  # the violating geometry is real
+        assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.200")
+        assert not stack.coordinator._unsafe_entry_latches
+
+        await stack.reconciler.reconcile(master, reason="steady-after-open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.200")
+    finally:
+        await stack.db.close()

@@ -723,7 +723,8 @@ async def test_fix4_fix5_fix6_capped_scalein_parity_budget_notional_bracket_and_
     )
     assert all(a.kind.value != "SET_LEVERAGE" for a in plan_t2.actions)
 
-    # Fix 5D: BZUSDT 1.50% MMR @ 50x where exchange liq (79.59) > SL (79.00) flattens immediately.
+    # Fix 5D (revised 2026-12-02): BZUSDT 1.50% MMR @ 50x where exchange liq (79.59) > SL (79.00)
+    # keeps the 1:1 leg while the leader holds it (report only, no flatten, no unsafe latch).
     bz_filter = SymbolFilters("BZUSDT", D("0.01"), D("0.1"), D("0.1"), D("1000"), D("100"), D("5"))
     fake_bz = FakeAster(fill_price=D("80.00"))
     fake_bz.add_account("f1", D("100"))
@@ -770,7 +771,8 @@ async def test_fix4_fix5_fix6_capped_scalein_parity_budget_notional_bracket_and_
             },
         )
         await coord_bz.recompute_follower(fr_bz, MasterDelta(frozenset({"BZUSDT"}), m_bz))
-        assert fake_bz.positions.get(("f1", "BZUSDT:LONG"), D(0)) == D(0)
+        assert fake_bz.positions.get(("f1", "BZUSDT:LONG"), D(0)) > D(0)
+        assert not coord_bz._unsafe_entry_latches
     finally:
         await db_bz.close()
 

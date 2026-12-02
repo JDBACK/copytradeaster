@@ -683,22 +683,12 @@ class Coordinator:
                 active_trade_cache=trade_cache,
             )
             results.extend(margin_results)
-            liq_flattened: dict[PositionKey, ZeroReason] = {}
-            liq_results = await self._enforce_post_open_deposit_share_liquidation(
+            await self._report_post_open_deposit_share_liquidation(
                 fr,
                 delta.state,
                 confirmed_open_keys,
-                flattened_reasons=liq_flattened,
                 active_trade_cache=trade_cache,
             )
-            results.extend(liq_results)
-            if liq_flattened:
-                safety_flattened.update(liq_flattened)
-                if self._basis is not None:
-                    for flat_key in liq_flattened:
-                        await self._basis.clear(
-                            fr.account_id, flat_key.symbol, flat_key.pos_side.value
-                        )
 
         if safety_flattened:
             await self._record_unsafe_entry_latches(
@@ -710,25 +700,28 @@ class Coordinator:
 
         return len(results)
 
-    async def _enforce_post_open_deposit_share_liquidation(
+    async def _report_post_open_deposit_share_liquidation(
         self,
         fr: FollowerRuntime,
         master: MasterState,
         opened_keys: set[PositionKey],
         *,
-        flattened_reasons: dict[PositionKey, ZeroReason],
         active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> list:
-        """Flatten newly opened Deposit Share legs if exchange liquidation STILL breaches SL
-        after immediate isolated-margin parity top-up (e.g. high-MMR commodities at 50x)."""
+    ) -> None:
+        """Report, never flatten, Deposit Share legs whose liquidation breaches the leader SL.
+
+        The follower mirrors the leader 1:1 (same margin share), so the leader is exposed the same
+        way. Flattening here dropped a leg the leader still held (2026-11-30 BTCUSDT, Testnet) and
+        latched the episode as ``INSUFFICIENT_MARGIN``.
+        """
         if not opened_keys:
-            return []
+            return
         verified = await self._snapshot(fr)
         await self._observe_external_follower_closes(
             fr, master, verified, active_trade_cache=active_trade_cache
         )
         filters_by_symbol = self._filters_provider()
-        violated: dict[PositionKey, ZeroReason] = {}
+        breaches: list[str] = []
         for key in sorted(opened_keys, key=lambda k: (k.symbol, k.pos_side.value)):
             pos = verified.positions.get(key)
             if pos is None or pos.qty == 0:
@@ -748,57 +741,29 @@ class Coordinator:
                 else (pos.stop.stop_price if pos.stop is not None else None)
             )
             if effective is not None and liquidation_violated(pos, effective, Decimal(0)):
-                violated[key] = ZeroReason.LIQUIDATION_VIOLATION
-        if not violated:
-            return []
-
-        flattened_reasons.update(violated)
-        zero_targets = [
-            TargetPosition(
-                key=key,
-                qty=Decimal(0),
-                stop_price=None,
-                tp_price=None,
-                leverage=verified.positions[key].leverage,
-                hold_flat_until_episode_end=False,
-                zero_reason=violated[key],
-            )
-            for key in sorted(violated, key=lambda k: (k.symbol, k.pos_side.value))
-            if key in verified.positions and verified.positions[key].qty != 0
-        ]
-        results: list = []
-        if zero_targets:
-            close_plan = build_plan(
-                verified,
-                TargetState(account_id=fr.account_id, targets=zero_targets),
-                filters_by_symbol,  # type: ignore[arg-type]
-                self._coid_factory(),
-                working_type=self._working_type,
-            )
-            close_plan = await self._bind_plan_context(
-                fr.account_id,
-                zero_targets,
-                close_plan,
-                verified,
-                active_trade_cache=active_trade_cache,
-            )
-            results = await self._executor.submit(close_plan, client=fr.client)
-            await self._notify_command_results(fr.account_id, results)
-        reason = ",".join(f"{key.symbol}:{key.pos_side.value}" for key in violated)
-        await self._app_flags.set_flag(
-            "degraded", f"{fr.account_id}:unprotected-entry-flattened:{reason}"
-        )
+                log.warning(
+                    "[%s] %s:%s liquidation %s breaches leader stop %s; holding 1:1 (no flatten)",
+                    fr.account_id,
+                    key.symbol,
+                    key.pos_side.value,
+                    pos.liquidation_price,
+                    effective,
+                )
+                breaches.append(f"{key.symbol}:{key.pos_side.value}")
+        if not breaches:
+            return
+        reason = ",".join(breaches)
         safe_account = safe_fragment(fr.account_id)
         safe_reason = safe_fragment(reason)
         master_stamp = safe_fragment(master.event_time, "snapshot")
         await self._notify(
-            f"Follower {safe_account}: небезопасный вход закрыт ({safe_reason}).",
-            event_key=f"unsafe:{safe_account}:{master_stamp}:{safe_reason}",
+            f"Follower {safe_account}: ликвидация ближе стопа лидера ({safe_reason}); "
+            "позиция оставлена 1:1, как у лидера.",
+            event_key=f"liq-beyond-stop:{safe_account}:{master_stamp}:{safe_reason}",
             account_id=fr.account_id,
-            kind="risk.unsafe_flatten",
-            severity=NotificationSeverity.CRITICAL,
+            kind="risk.liquidation_beyond_stop",
+            severity=NotificationSeverity.WARN,
         )
-        return results
 
     async def _record_unsafe_entry_latches(
         self,
