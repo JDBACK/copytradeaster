@@ -21,7 +21,9 @@ from copytradeaster.bridge.source import (
     BridgeApplyResult,
     BridgeHealthStatus,
     BridgeHeartbeatResult,
+    BridgeSymbolAlias,
     SignalBridgeSource,
+    parse_bridge_symbol_aliases,
 )
 
 __all__ = [
@@ -39,7 +41,9 @@ __all__ = [
     "BridgeHeartbeatResult",
     "BridgeMasterStatePayload",
     "BridgePositionPayload",
+    "BridgeSymbolAlias",
     "SignalBridgeServer",
     "SignalBridgeSource",
     "create_bridge_app",
+    "parse_bridge_symbol_aliases",
 ]

@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     bridge_port: int = 8091
     bridge_token: SecretStr | None = None
     bridge_stale_seconds: int = 45
+    bridge_symbol_aliases: str = ""
     reentry_prompt_enabled: bool = False
     auto_reentry_on_stop_out: bool = False
     auto_reentry_max_attempts_per_episode: int = 3
@@ -377,6 +378,10 @@ class Settings(BaseSettings):
             self.bridge_token is None or not self.bridge_token.get_secret_value().strip()
         ):
             raise ValueError("CT_BRIDGE_ENABLED requires a non-empty CT_BRIDGE_TOKEN")
+        if self.bridge_symbol_aliases.strip():
+            from copytradeaster.bridge.source import parse_bridge_symbol_aliases
+
+            parse_bridge_symbol_aliases(self.bridge_symbol_aliases)
         if not Decimal(0) <= self.fee_buffer_pct < Decimal(1):
             raise ValueError("CT_FEE_BUFFER_PCT must be in [0, 1)")
         if not self.symbol_whitelist and not self.allow_dynamic_symbols:

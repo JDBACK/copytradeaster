@@ -9,10 +9,11 @@ Translates authenticated ``POST /bridge/v1/master-state`` and
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal
 
 from copytradeaster.bridge.protocol import (
@@ -30,11 +31,60 @@ from copytradeaster.domain.models import (
 )
 from copytradeaster.logging_utils import get_logger
 from copytradeaster.master.projector import MasterDelta, MasterState
-from copytradeaster.storage.repositories import CopyTradeRepo
+from copytradeaster.storage.repositories import CopyTradeRepo, SettingsRepo
 
 log = get_logger(__name__)
 
 _EPISODE_RESET_EVENT_TYPES = frozenset({"closed", "reversed"})
+_ALIAS_RATIO_QUANT = Decimal("0.0001")
+_ALIAS_RATIO_MIN_FACTOR = Decimal("0.85")
+_ALIAS_RATIO_MAX_FACTOR = Decimal("1.15")
+_ALIAS_RATIOS_FLAG_KEY = "bridge_episode_alias_ratios_json"
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeSymbolAlias:
+    """Explicit symbol/price alias applied when the source symbol is unlisted on AsterDex."""
+
+    target_symbol: str
+    price_divisor: Decimal = Decimal("1")
+
+
+def parse_bridge_symbol_aliases(raw: str) -> dict[str, BridgeSymbolAlias]:
+    """Parse ``SRC:DST[:PRICE_DIVISOR]`` alias rules (e.g. ``SP500USDT:SPYUSDT:10``)."""
+    aliases: dict[str, BridgeSymbolAlias] = {}
+    text = (raw or "").strip()
+    if not text:
+        return aliases
+    for entry in text.split(","):
+        part = entry.strip()
+        if not part:
+            continue
+        fields = [f.strip() for f in part.split(":")]
+        if len(fields) not in (2, 3):
+            raise ValueError(
+                f"invalid CT_BRIDGE_SYMBOL_ALIASES entry {part!r}; "
+                "expected SRC:DST or SRC:DST:PRICE_DIVISOR"
+            )
+        src = fields[0].upper()
+        dst = fields[1].upper()
+        if not src or not dst or src == dst:
+            raise ValueError(f"invalid CT_BRIDGE_SYMBOL_ALIASES symbols in {part!r}")
+        if len(fields) == 3:
+            try:
+                divisor = Decimal(fields[2])
+            except InvalidOperation as exc:
+                raise ValueError(
+                    f"invalid price divisor in CT_BRIDGE_SYMBOL_ALIASES {part!r}"
+                ) from exc
+            if not divisor.is_finite() or divisor <= 0:
+                raise ValueError(
+                    f"price divisor must be positive in CT_BRIDGE_SYMBOL_ALIASES {part!r}"
+                )
+        else:
+            divisor = Decimal("1")
+        aliases[src] = BridgeSymbolAlias(target_symbol=dst, price_divisor=divisor)
+    return aliases
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,16 +241,34 @@ class SignalBridgeSource:
         on_contact: Callable[[bool, bool], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock_ms: Callable[[], int] | None = None,
+        symbol_aliases: Mapping[str, BridgeSymbolAlias] | None = None,
+        known_symbols_provider: Callable[[], Collection[str]] | None = None,
+        live_mark_provider: Callable[[str], Awaitable[Decimal | None]] | None = None,
+        settings: SettingsRepo | None = None,
     ) -> None:
         if stale_seconds <= 0:
             raise ValueError("stale_seconds must be positive")
         self._trades = trades
+        if settings is None:
+            trades_db = getattr(trades, "db", None)
+            self._settings: SettingsRepo | None = (
+                SettingsRepo(trades_db) if trades_db is not None else None
+            )
+        else:
+            self._settings = settings
         self._on_delta = on_delta
         self._stale_seconds = float(stale_seconds)
         self._on_state_change = on_state_change
         self._on_contact = on_contact
         self._clock = clock
         self._wall_clock_ms = wall_clock_ms or (lambda: int(time.time() * 1000))
+        self._symbol_aliases: dict[str, BridgeSymbolAlias] = {
+            k.strip().upper(): v for k, v in (symbol_aliases or {}).items()
+        }
+        self._known_symbols_provider = known_symbols_provider
+        self._live_mark_provider = live_mark_provider
+        self._episode_alias_ratios: dict[PositionKey, Decimal] = {}
+        self._alias_ratios_loaded: bool = False
 
         self.state = MasterState()
         self._lock = asyncio.Lock()
@@ -211,6 +279,179 @@ class SignalBridgeSource:
         self._last_contact_monotonic: float | None = None
         self._stream_is_live: bool = False
         self._resync_required: bool = False
+
+    def _resolve_alias(self, symbol: str) -> tuple[str, Decimal]:
+        sym = symbol.strip().upper()
+        alias = self._symbol_aliases.get(sym)
+        if alias is None:
+            return sym, Decimal("1")
+        if self._known_symbols_provider is not None:
+            known = {s.strip().upper() for s in self._known_symbols_provider() if s}
+            if known:
+                if sym in known:
+                    return sym, Decimal("1")
+                if alias.target_symbol not in known:
+                    return sym, Decimal("1")
+        return alias.target_symbol, alias.price_divisor
+
+    async def _ensure_alias_ratios_loaded(self) -> None:
+        """Lazily restore episode-latched alias ratios for still-open episodes from SQLite."""
+        if self._alias_ratios_loaded:
+            return
+        self._alias_ratios_loaded = True
+        if self._settings is None or not self._symbol_aliases:
+            return
+        try:
+            raw = await self._settings.get_flag(_ALIAS_RATIOS_FLAG_KEY)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("failed loading persisted alias ratios: %s", exc)
+            return
+        if not raw:
+            return
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(parsed, dict):
+            return
+        for raw_key, raw_val in parsed.items():
+            if not isinstance(raw_key, str) or ":" not in raw_key:
+                continue
+            sym, side_str = raw_key.rsplit(":", 1)
+            try:
+                pos_side = PosSide(side_str)
+                ratio = Decimal(str(raw_val))
+            except (ValueError, InvalidOperation):
+                continue
+            if not ratio.is_finite() or ratio <= 0:
+                continue
+            key = PositionKey(symbol=sym, pos_side=pos_side)
+            if key in self._episode_alias_ratios:
+                continue
+            try:
+                active = await self._trades.active_trade(sym, pos_side.value)
+            except Exception:  # noqa: BLE001
+                active = None
+            if active is not None:
+                self._episode_alias_ratios[key] = ratio
+
+    async def _persist_alias_ratios(self, ratios: Mapping[PositionKey, Decimal]) -> None:
+        if self._settings is None or not self._symbol_aliases:
+            return
+        payload = {
+            f"{k.symbol}:{k.pos_side.value}": format(v, "f")
+            for k, v in sorted(ratios.items(), key=lambda kv: (kv[0].symbol, kv[0].pos_side.value))
+        }
+        await self._settings.set_flag(_ALIAS_RATIOS_FLAG_KEY, json.dumps(payload, sort_keys=True))
+
+    async def _fetch_alias_marks_locked(
+        self,
+        positions: Collection[BridgePositionPayload],
+        *,
+        reset_keys: Collection[PositionKey],
+        staged_ratios: Mapping[PositionKey, Decimal],
+    ) -> dict[str, Decimal]:
+        """Fetch live venue mark prices under ``self._lock`` for unlatched/reset aliased targets."""
+        if self._live_mark_provider is None or not self._symbol_aliases or not positions:
+            return {}
+        needed_targets: set[str] = set()
+        for item in positions:
+            target, _ = self._resolve_alias(item.symbol)
+            if target == item.symbol:
+                continue
+            pos_side = PosSide.LONG if item.pos_side == "LONG" else PosSide.SHORT
+            key = PositionKey(symbol=target, pos_side=pos_side)
+            if key not in staged_ratios or key in reset_keys:
+                needed_targets.add(target)
+        marks: dict[str, Decimal] = {}
+        for target in sorted(needed_targets):
+            try:
+                px = await self._live_mark_provider(target)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("alias live mark fetch failed for %s: %s", target, exc)
+                continue
+            if px is not None and px.is_finite() and px > 0:
+                marks[target] = px
+        return marks
+
+    def _alias_position(
+        self,
+        item: BridgePositionPayload,
+        *,
+        prefetched_marks: Mapping[str, Decimal],
+        reset_keys: Collection[PositionKey],
+        staged_ratios: dict[PositionKey, Decimal],
+    ) -> BridgePositionPayload:
+        target, fallback_divisor = self._resolve_alias(item.symbol)
+        if target == item.symbol and fallback_divisor == Decimal("1"):
+            return item
+        pos_side = PosSide.LONG if item.pos_side == "LONG" else PosSide.SHORT
+        key = PositionKey(symbol=target, pos_side=pos_side)
+        if key in reset_keys:
+            staged_ratios.pop(key, None)
+        divisor = staged_ratios.get(key)
+        if divisor is None:
+            venue_mark = prefetched_marks.get(target)
+            if venue_mark is not None and venue_mark > 0 and item.mark_price > 0:
+                candidate = (item.mark_price / venue_mark).quantize(
+                    _ALIAS_RATIO_QUANT, rounding=ROUND_HALF_UP
+                )
+                lo = fallback_divisor * _ALIAS_RATIO_MIN_FACTOR
+                hi = fallback_divisor * _ALIAS_RATIO_MAX_FACTOR
+                if lo <= candidate <= hi:
+                    divisor = candidate
+                    log.info(
+                        "latched alias ratio %s->%s (%s): %s (leader=%s venue=%s)",
+                        item.symbol,
+                        target,
+                        pos_side.value,
+                        divisor,
+                        item.mark_price,
+                        venue_mark,
+                    )
+                else:
+                    log.warning(
+                        "alias live ratio %s->%s=%s outside sanity band [%s, %s]; "
+                        "latching fallback %s for episode",
+                        item.symbol,
+                        target,
+                        candidate,
+                        lo,
+                        hi,
+                        fallback_divisor,
+                    )
+                    divisor = fallback_divisor
+            else:
+                log.info(
+                    "latched fallback alias ratio %s->%s (%s): %s",
+                    item.symbol,
+                    target,
+                    pos_side.value,
+                    fallback_divisor,
+                )
+                divisor = fallback_divisor
+            staged_ratios[key] = divisor
+        scale_px = lambda v: (v / divisor) if v is not None else None  # noqa: E731
+        return item.model_copy(
+            update={
+                "symbol": target,
+                "qty": item.qty * divisor,
+                "entry_price": item.entry_price / divisor,
+                "mark_price": item.mark_price / divisor,
+                "tp_price": scale_px(item.tp_price),
+                "sl_price": scale_px(item.sl_price),
+                "est_liq_price": scale_px(item.est_liq_price),
+            }
+        )
+
+    def _alias_events(self, events: list[BridgeEventPayload]) -> list[BridgeEventPayload]:
+        if not self._symbol_aliases or not events:
+            return events
+        out: list[BridgeEventPayload] = []
+        for ev in events:
+            target, _ = self._resolve_alias(ev.symbol)
+            out.append(ev.model_copy(update={"symbol": target}) if target != ev.symbol else ev)
+        return out
 
     # --- read-only state & health ----------------------------------------------
 
@@ -314,6 +555,7 @@ class SignalBridgeSource:
                     recovered_from_stale=recovered,
                 )
             else:
+                await self._ensure_alias_ratios_loaded()
                 new_epoch = self._epoch is None or payload.epoch != self._epoch
                 next_generation = self._generation + 1 if new_epoch else self._generation
 
@@ -321,53 +563,72 @@ class SignalBridgeSource:
                 prev_positions = prev_state.positions
                 prev_equity = prev_state.equity_usdt
 
-                incoming: dict[PositionKey, PositionState] = {}
-                for item in payload.positions:
-                    key, pos = _to_position_state(item)
-                    incoming[key] = pos
-
                 if payload.assets_value_usdt is not None and payload.assets_value_usdt > 0:
                     next_equity: Decimal | None = payload.assets_value_usdt
                 else:
                     next_equity = prev_equity
 
                 close_missing_episodes = False
-                closed_event_keys = _reset_keys_from_events(payload.events)
-                reset_keys = closed_event_keys & set(incoming)
                 explicit_close_keys: set[PositionKey] = set()
+                staged_ratios = dict(self._episode_alias_ratios)
 
-                if not payload.stream_is_live:
-                    # Overnight offline: preserve all active MasterState.positions unchanged
-                    # (never close positions just because the Twitch/Kick stream is offline).
-                    if was_initial:
-                        next_positions = {k: v for k, v in prev_positions.items() if v.qty != 0}
-                        next_is_scrolled = prev_state.is_scrolled
-                        next_visible_keys = prev_state.visible_keys
-                    else:
+                if not payload.stream_is_live and was_initial:
+                    # Overnight offline: preserve active positions and latched alias ratios
+                    # unchanged (never mutate ratios from stale offline events).
+                    aliased_events: list[BridgeEventPayload] = []
+                    next_positions = {k: v for k, v in prev_positions.items() if v.qty != 0}
+                    next_is_scrolled = prev_state.is_scrolled
+                    next_visible_keys = prev_state.visible_keys
+                    reset_keys: set[PositionKey] = set()
+                else:
+                    aliased_events = self._alias_events(payload.events)
+                    closed_event_keys = _reset_keys_from_events(aliased_events)
+                    effective_reset_keys = closed_event_keys if payload.stream_is_live else set()
+                    prefetched_marks = await self._fetch_alias_marks_locked(
+                        payload.positions,
+                        reset_keys=effective_reset_keys,
+                        staged_ratios=staged_ratios,
+                    )
+                    incoming: dict[PositionKey, PositionState] = {}
+                    for raw_item in payload.positions:
+                        item = self._alias_position(
+                            raw_item,
+                            prefetched_marks=prefetched_marks,
+                            reset_keys=effective_reset_keys,
+                            staged_ratios=staged_ratios,
+                        )
+                        key, pos = _to_position_state(item)
+                        incoming[key] = pos
+
+                    reset_keys = effective_reset_keys & set(incoming)
+
+                    if not payload.stream_is_live:
                         # Initial offline frame after boot: freeze unseen follower legs as
                         # scrolled so an empty offline boot never closes open follower positions.
                         next_positions = dict(incoming)
                         next_is_scrolled = True
                         next_visible_keys = frozenset(incoming.keys())
-                    reset_keys = set()
-                elif payload.is_scrolled:
-                    # Scrolled viewport: freeze previously active unseen positions, upsert
-                    # incoming visible positions, and honor explicit closed/reversed events.
-                    explicit_close_keys = closed_event_keys - set(incoming)
-                    next_positions = {
-                        k: v
-                        for k, v in prev_positions.items()
-                        if v.qty != 0 and k not in explicit_close_keys
-                    }
-                    next_positions.update(incoming)
-                    next_is_scrolled = True
-                    next_visible_keys = frozenset(incoming.keys()) | frozenset(explicit_close_keys)
-                else:
-                    # Unscrolled live frame: incoming positions is complete authoritative truth.
-                    next_positions = dict(incoming)
-                    next_is_scrolled = False
-                    next_visible_keys = None
-                    close_missing_episodes = True
+                        reset_keys = set()
+                    elif payload.is_scrolled:
+                        # Scrolled viewport: freeze previously active unseen positions, upsert
+                        # incoming visible positions, and honor explicit closed/reversed events.
+                        explicit_close_keys = closed_event_keys - set(incoming)
+                        next_positions = {
+                            k: v
+                            for k, v in prev_positions.items()
+                            if v.qty != 0 and k not in explicit_close_keys
+                        }
+                        next_positions.update(incoming)
+                        next_is_scrolled = True
+                        next_visible_keys = frozenset(incoming.keys()) | frozenset(
+                            explicit_close_keys
+                        )
+                    else:
+                        # Unscrolled live frame: incoming positions is complete authoritative truth.
+                        next_positions = dict(incoming)
+                        next_is_scrolled = False
+                        next_visible_keys = None
+                        close_missing_episodes = True
 
                 used_margin = sum(
                     (
@@ -400,14 +661,23 @@ class SignalBridgeSource:
                     close_keys=explicit_close_keys,
                 )
 
+                next_ratios = {
+                    k: v
+                    for k, v in staged_ratios.items()
+                    if k in next_positions and next_positions[k].qty != 0
+                }
+                if next_ratios != self._episode_alias_ratios:
+                    await self._persist_alias_ratios(next_ratios)
+
                 # Commit watermark, contact, and projected state atomically ONLY after
-                # durable episode sync succeeds so a transient DB error never drops retries.
+                # durable episode sync and ratio persistence succeed.
                 self._epoch = payload.epoch
                 self._last_seq = payload.seq
                 self._generation = next_generation
                 self._last_contact_monotonic = now_mono
                 self._stream_is_live = payload.stream_is_live
                 self._resync_required = False
+                self._episode_alias_ratios = next_ratios
                 self.state = next_state
                 self._has_initial_state = True
                 if self._on_state_change is not None:
@@ -423,7 +693,7 @@ class SignalBridgeSource:
                         next_positions,
                         prev_equity=prev_equity,
                         next_equity=next_equity,
-                        events=payload.events if payload.stream_is_live else [],
+                        events=aliased_events if payload.stream_is_live else [],
                     )
 
                 if is_initial or recovered:

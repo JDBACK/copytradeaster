@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from decimal import Decimal as D
 from pathlib import Path
@@ -864,3 +865,342 @@ class TestSignalBridgeHttpServer:
             assert app.bridge_server is not None
         finally:
             await app.stop()
+
+    async def test_bridge_symbol_alias_maps_sp500_to_spy_with_divisor_and_venue_guard(
+        self, tmp_path
+    ):
+        from decimal import Decimal
+
+        from copytradeaster.bridge.source import parse_bridge_symbol_aliases
+
+        aliases = parse_bridge_symbol_aliases("SP500USDT:SPYUSDT:10")
+        assert aliases["SP500USDT"].target_symbol == "SPYUSDT"
+        assert aliases["SP500USDT"].price_divisor == Decimal("10")
+
+        with pytest.raises(ValueError):
+            parse_bridge_symbol_aliases("SP500USDT:SPYUSDT:0")
+
+        # 1) Mainnet: SP500USDT absent, SPYUSDT present -> SP500USDT -> SPYUSDT (/10 px, *10 qty)
+        db = Database(tmp_path / "alias_mainnet.sqlite3")
+        await db.connect()
+        await db.migrate()
+        trades = CopyTradeRepo(db)
+        deltas: list[MasterDelta] = []
+
+        async def on_delta(d: MasterDelta) -> None:
+            deltas.append(d)
+
+        try:
+            source = SignalBridgeSource(
+                trades=trades,
+                on_delta=on_delta,
+                symbol_aliases=aliases,
+                known_symbols_provider=lambda: ("BTCUSDT", "SPYUSDT"),
+            )
+            await source.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=1,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.777",
+                                entry_price="7346.4",
+                                mark_price="7340.0",
+                                margin_usdt="114.2",
+                                deposit_share="0.06000000",
+                                tp_price="6700.0",
+                                sl_price="7495.0",
+                                est_liq_price="7490.0",
+                            )
+                        ],
+                    )
+                )
+            )
+            key = PositionKey("SPYUSDT", PosSide.SHORT)
+            assert key in source.state.positions
+            pos = source.state.positions[key]
+            assert pos.qty == Decimal("-7.770")
+            assert pos.entry_price == Decimal("734.64")
+            assert pos.mark_price == Decimal("734.0")
+            assert pos.stop is not None and pos.stop.stop_price == Decimal("749.5")
+            assert pos.take_profit is not None and pos.take_profit.stop_price == Decimal("670.0")
+            assert pos.isolated_margin == Decimal("114.2")
+            assert pos.deposit_share == Decimal("0.06000000")
+            assert await trades.active_trade("SPYUSDT", "SHORT") is not None
+
+            # Closed event on SP500USDT cleanly closes SPYUSDT episode
+            await source.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=2,
+                        positions=[],
+                        events=[
+                            {
+                                "event_type": "closed",
+                                "symbol": "SP500USDT",
+                                "pos_side": "SHORT",
+                                "occurred_at_ms": 1795692605000,
+                            }
+                        ],
+                    )
+                )
+            )
+            assert await trades.active_trade("SPYUSDT", "SHORT") is None
+
+            # 2) Testnet: neither SP500USDT nor SPYUSDT listed -> leaves symbol untouched
+            source_tn = SignalBridgeSource(
+                trades=trades,
+                on_delta=on_delta,
+                symbol_aliases=aliases,
+                known_symbols_provider=lambda: ("BTCUSDT", "CLUSDT"),
+            )
+            await source_tn.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=1,
+                        positions=[_wire_position(symbol="SP500USDT", pos_side="SHORT", qty="0.5")],
+                    )
+                )
+            )
+            assert PositionKey("SP500USDT", PosSide.SHORT) in source_tn.state.positions
+            assert PositionKey("SPYUSDT", PosSide.SHORT) not in source_tn.state.positions
+
+            # 3) Live episode-latched ratio tracks dividend/basis drift (10.20) with zero churn
+            mark_calls: list[str] = []
+            live_spy = Decimal("720.00")  # 7344 / 720 = 10.2000 (+2% drift vs fixed 10)
+
+            async def fake_mark(sym: str) -> Decimal | None:
+                mark_calls.append(sym)
+                return live_spy
+
+            source_live = SignalBridgeSource(
+                trades=trades,
+                on_delta=on_delta,
+                symbol_aliases=aliases,
+                known_symbols_provider=lambda: ("BTCUSDT", "SPYUSDT"),
+                live_mark_provider=fake_mark,
+            )
+            await source_live.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=1,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.5",
+                                entry_price="7344.0",
+                                mark_price="7344.0",
+                                margin_usdt="100.0",
+                                deposit_share="0.05000000",
+                                sl_price="7497.0",  # 7497 / 10.20 = 735.00
+                            )
+                        ],
+                    )
+                )
+            )
+            assert mark_calls == ["SPYUSDT"]
+            pos_live = source_live.state.positions[PositionKey("SPYUSDT", PosSide.SHORT)]
+            assert pos_live.entry_price == Decimal("720")
+            assert pos_live.stop is not None and pos_live.stop.stop_price == Decimal("735")
+
+            # Subsequent tick: venue mark moves, ratio stays latched (0 fetches, 0 SL drift)
+            live_spy = Decimal("710.00")
+            await source_live.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=2,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.5",
+                                entry_price="7344.0",
+                                mark_price="7242.0",
+                                margin_usdt="100.0",
+                                deposit_share="0.05000000",
+                                sl_price="7497.0",
+                            )
+                        ],
+                    )
+                )
+            )
+            assert mark_calls == ["SPYUSDT"]
+            pos_live2 = source_live.state.positions[PositionKey("SPYUSDT", PosSide.SHORT)]
+            assert pos_live2.stop is not None and pos_live2.stop.stop_price == Decimal("735")
+
+            # Close clears latch; next episode re-latches fresh ratio (and rejects wild glitch)
+            await source_live.apply_master_state(
+                BridgeMasterStatePayload.model_validate(_wire_master_state(seq=3, positions=[]))
+            )
+            live_spy = Decimal("100.00")  # ratio 73.44 outside [8.5, 11.5] -> fallback 10
+            await source_live.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=4,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.5",
+                                entry_price="7340.0",
+                                mark_price="7340.0",
+                                sl_price="7490.0",
+                            )
+                        ],
+                    )
+                )
+            )
+            assert mark_calls == ["SPYUSDT", "SPYUSDT"]
+            pos_fb = source_live.state.positions[PositionKey("SPYUSDT", PosSide.SHORT)]
+            assert pos_fb.entry_price == Decimal("734")
+            assert pos_fb.stop is not None and pos_fb.stop.stop_price == Decimal("749")
+
+            # 4) Fallback divisor latches for the episode AND survives restart via SQLite (#15)
+            live_spy = Decimal("737.67")  # valid live mark returns on frame 2 -> must NOT shift!
+            await source_live.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=5,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.5",
+                                entry_price="7340.0",
+                                mark_price="7340.0",
+                                sl_price="7490.0",
+                            )
+                        ],
+                    )
+                )
+            )
+            assert mark_calls == ["SPYUSDT", "SPYUSDT"]
+            pos_fb2 = source_live.state.positions[PositionKey("SPYUSDT", PosSide.SHORT)]
+            assert pos_fb2.entry_price == Decimal("734")
+            assert pos_fb2.stop is not None and pos_fb2.stop.stop_price == Decimal("749")
+
+            source_restarted = SignalBridgeSource(
+                trades=trades,
+                on_delta=on_delta,
+                symbol_aliases=aliases,
+                known_symbols_provider=lambda: ("BTCUSDT", "SPYUSDT"),
+                live_mark_provider=fake_mark,
+            )
+            await source_restarted.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=6,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.5",
+                                entry_price="7340.0",
+                                mark_price="7340.0",
+                                sl_price="7490.0",
+                            )
+                        ],
+                    )
+                )
+            )
+            assert mark_calls == ["SPYUSDT", "SPYUSDT"]
+            pos_restarted = source_restarted.state.positions[PositionKey("SPYUSDT", PosSide.SHORT)]
+            assert pos_restarted.entry_price == Decimal("734")
+            assert pos_restarted.stop is not None
+            assert pos_restarted.stop.stop_price == Decimal("749")
+
+            # 5) Offline frame (stream_is_live=False) with stale closed event preserves ratio (#16)
+            await source_restarted.apply_master_state(
+                BridgeMasterStatePayload.model_validate(
+                    _wire_master_state(
+                        seq=7,
+                        stream_is_live=False,
+                        positions=[
+                            _wire_position(
+                                symbol="SP500USDT",
+                                pos_side="SHORT",
+                                leverage=50,
+                                qty="0.5",
+                                entry_price="7340.0",
+                                mark_price="7340.0",
+                                sl_price="7490.0",
+                            )
+                        ],
+                        events=[
+                            {
+                                "event_type": "closed",
+                                "symbol": "SP500USDT",
+                                "pos_side": "SHORT",
+                                "occurred_at_ms": 1795692610000,
+                            }
+                        ],
+                    )
+                )
+            )
+            assert source_restarted._episode_alias_ratios == {
+                PositionKey("SPYUSDT", PosSide.SHORT): Decimal("10")
+            }
+
+            # 6) Concurrent close -> reopen executes live mark fetch under lock (no TOCTOU) (#16)
+            reopen_fetches = 0
+
+            async def _reopen_mark(sym: str) -> Decimal | None:
+                nonlocal reopen_fetches
+                reopen_fetches += 1
+                return Decimal("700.00") if sym == "SPYUSDT" else None
+
+            source_restarted._live_mark_provider = _reopen_mark
+            orig_sync = source_restarted._sync_episodes
+            in_lock = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _paused_sync(*args, **kwargs):
+                if not in_lock.is_set():
+                    in_lock.set()
+                    await release.wait()
+                return await orig_sync(*args, **kwargs)
+
+            source_restarted._sync_episodes = _paused_sync  # type: ignore[method-assign]
+            t_close = asyncio.create_task(
+                source_restarted.apply_master_state(
+                    BridgeMasterStatePayload.model_validate(_wire_master_state(seq=8, positions=[]))
+                )
+            )
+            await in_lock.wait()
+            t_reopen = asyncio.create_task(
+                source_restarted.apply_master_state(
+                    BridgeMasterStatePayload.model_validate(
+                        _wire_master_state(
+                            seq=9,
+                            positions=[
+                                _wire_position(
+                                    symbol="SP500USDT",
+                                    pos_side="SHORT",
+                                    leverage=50,
+                                    qty="0.5",
+                                    entry_price="7340.0",
+                                    mark_price="7340.0",
+                                )
+                            ],
+                        )
+                    )
+                )
+            )
+            await asyncio.sleep(0.01)
+            release.set()
+            await asyncio.gather(t_close, t_reopen)
+            assert reopen_fetches == 1
+            assert source_restarted._episode_alias_ratios == {
+                PositionKey("SPYUSDT", PosSide.SHORT): Decimal("10.4857")
+            }
+        finally:
+            await db.close()

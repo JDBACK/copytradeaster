@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from decimal import Decimal
 
 import httpx
 
@@ -226,6 +227,8 @@ class App:
             bridge_token = cfg.bridge_token_value()
             if cfg.position_mode != "HEDGE":
                 raise ValueError("CT_MASTER_SOURCE=signal_bridge requires CT_POSITION_MODE=HEDGE")
+            from copytradeaster.bridge.source import parse_bridge_symbol_aliases
+
             self.bridge_source = SignalBridgeSource(
                 trades=self.trades,
                 on_delta=self._on_bridge_delta,
@@ -233,6 +236,10 @@ class App:
                 on_state_change=self._sync_bridge_state_to_projector,
                 on_contact=self._on_bridge_contact,
                 clock=bridge_clock or time.monotonic,
+                symbol_aliases=parse_bridge_symbol_aliases(cfg.bridge_symbol_aliases),
+                known_symbols_provider=lambda: self._filters().keys(),
+                live_mark_provider=self._fetch_bridge_alias_mark,
+                settings=self.settings,
             )
             self.bridge_server = SignalBridgeServer(
                 self.bridge_source,
@@ -358,6 +365,11 @@ class App:
 
     def _filters(self) -> dict:
         return self._filters_cache
+
+    async def _fetch_bridge_alias_mark(self, symbol: str) -> Decimal | None:
+        sym = symbol.strip().upper()
+        prices = await self.master_client.mark_prices([sym])
+        return prices.get(sym)
 
     def _master_entry_admitted(self) -> bool:
         if self._is_signal_bridge_mode():

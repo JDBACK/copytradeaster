@@ -134,12 +134,14 @@ async def _build_stack(
     *,
     reentry_prompt_enabled: bool = True,
     reentry_prompt_ttl_s: int = 600,
+    allow_naked_positions: bool = True,
     auto_reentry_on_stop_out: bool = False,
     auto_reentry_max_attempts_per_episode: int = 3,
     auto_reentry_cooldown_s: int = 30,
     owner_user_id: int = 777,
     clock_box: list[datetime] | None = None,
 ):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     db = Database(tmp_path / "reentry.sqlite3")
     await db.connect()
     await db.migrate()
@@ -201,7 +203,7 @@ async def _build_stack(
         basis=basis,
         leverage=leverage,
         sizing_mode="deposit_share",
-        allow_naked_positions=True,
+        allow_naked_positions=allow_naked_positions,
         reentry_prompt_enabled=reentry_prompt_enabled,
         reentry_prompt_ttl_s=reentry_prompt_ttl_s,
         reentry_prompts=prompts,
@@ -1102,3 +1104,78 @@ async def test_auto_reentry_never_fires_on_manual_close(tmp_path):
         assert not [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
     finally:
         await stack.db.close()
+
+
+async def test_auto_reentry_blocked_on_stale_master_and_missing_leader_sl(tmp_path):
+    """Regression (#17): auto-reentry must NOT clear own_protective_filled, burn a generation,
+    or emit risk.auto_reentry when master is stale (even with master_fresh=None) or when leader
+    SL is missing while allow_naked_positions=False."""
+    from copytradeaster.master.projector import MasterDelta
+
+    # 1) Stale master passed via recompute_follower(..., master_fresh=None)
+    stack1 = await _build_stack(
+        tmp_path / "stale",
+        allow_naked_positions=False,
+        auto_reentry_on_stop_out=True,
+        auto_reentry_max_attempts_per_episode=3,
+        auto_reentry_cooldown_s=0,
+    )
+    try:
+        tid1 = await stack1.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        await stack1.basis.observe_episode_qty("copyc1", "BTCUSDT", "BOTH", tid1, D("0"), None)
+        await stack1.basis.mark_own_protective_filled(
+            "copyc1", "BTCUSDT", "BOTH", tid1, cause="SL", evidence="ct-sl-1"
+        )
+        pos1 = _master_btc(stop="98500", tp="105000", deposit_share="0.25")
+        stale_ms = int((datetime.now(UTC) - timedelta(minutes=10)).timestamp() * 1000)
+        stale_master = MasterState(
+            available_usdt=D("7500"),
+            equity_usdt=D("10000"),
+            event_time=stale_ms,
+            stream_is_live=True,
+            positions={pos1.key: pos1},
+        )
+        fr = next(f for f in stack1.coordinator.followers if f.account_id == "copyc1")
+        assert fr is not None
+        await stack1.coordinator.recompute_follower(
+            fr, MasterDelta(frozenset({"BTCUSDT"}), stale_master)
+        )
+        obs1 = await stack1.basis.episode_observation("copyc1", "BTCUSDT", "BOTH", tid1)
+        assert obs1 is not None
+        assert int(obs1["own_protective_filled"]) == 1
+        assert int(obs1["reentry_generation"]) == 0
+        assert not [e for e in stack1.events if e.kind == "risk.auto_reentry"]
+    finally:
+        await stack1.db.close()
+
+    # 2) Fresh master without leader SL while allow_naked_positions=False
+    stack2 = await _build_stack(
+        tmp_path / "no-sl",
+        allow_naked_positions=False,
+        auto_reentry_on_stop_out=True,
+        auto_reentry_max_attempts_per_episode=3,
+        auto_reentry_cooldown_s=0,
+    )
+    try:
+        tid2 = await stack2.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        await stack2.basis.observe_episode_qty("copyc1", "BTCUSDT", "BOTH", tid2, D("0"), None)
+        await stack2.basis.mark_own_protective_filled(
+            "copyc1", "BTCUSDT", "BOTH", tid2, cause="SL", evidence="ct-sl-2"
+        )
+        pos2 = _master_btc(stop=None, tp="105000", deposit_share="0.25")
+        fresh_ms = int(datetime.now(UTC).timestamp() * 1000)
+        naked_master = MasterState(
+            available_usdt=D("7500"),
+            equity_usdt=D("10000"),
+            event_time=fresh_ms,
+            stream_is_live=True,
+            positions={pos2.key: pos2},
+        )
+        await stack2.reconciler.reconcile(naked_master, reason="auto-reentry-no-stop")
+        obs2 = await stack2.basis.episode_observation("copyc1", "BTCUSDT", "BOTH", tid2)
+        assert obs2 is not None
+        assert int(obs2["own_protective_filled"]) == 1
+        assert int(obs2["reentry_generation"]) == 0
+        assert not [e for e in stack2.events if e.kind == "risk.auto_reentry"]
+    finally:
+        await stack2.db.close()

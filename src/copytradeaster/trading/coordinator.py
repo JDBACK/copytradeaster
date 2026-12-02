@@ -570,16 +570,19 @@ class Coordinator:
         await self._observe_external_follower_closes(
             fr, delta.state, actual, active_trade_cache=trade_cache
         )
+        effective_master_fresh = (
+            self._state_fresh(delta.state) if master_fresh is None else master_fresh
+        )
         targets, skips = await self._targets_for(
             fr.account_id,
             delta.state,
             actual,
             policy,
             client=fr.client,
-            master_fresh=master_fresh,
+            master_fresh=effective_master_fresh,
             active_trade_cache=trade_cache,
         )
-        if self._auto_reentry_on_stop_out and master_fresh is not False:
+        if self._auto_reentry_on_stop_out and effective_master_fresh:
             cleared_any = await self._maybe_auto_reentry_on_stop_out(
                 fr.account_id,
                 delta.state,
@@ -596,7 +599,7 @@ class Coordinator:
                     actual,
                     policy,
                     client=fr.client,
-                    master_fresh=master_fresh,
+                    master_fresh=effective_master_fresh,
                     active_trade_cache=trade_cache,
                 )
         await self._emit_skips(fr.account_id, skips, delta.state)
@@ -1034,7 +1037,18 @@ class Coordinator:
                             continue
                     except ValueError:
                         pass
-            if master_pos.stop is not None:
+            if master_pos.stop is None:
+                if not self._allow_naked_positions:
+                    log.info(
+                        "auto-reentry deferred (missing leader SL; allow_naked_positions=false)"
+                        " account_id=%s symbol=%s side=%s trade_id=%s",
+                        safe_fragment(account_id),
+                        safe_fragment(key.symbol),
+                        key.pos_side.value,
+                        trade_id,
+                    )
+                    continue
+            else:
                 venue_mark: Decimal | None = actual.symbol_mark_prices.get(key.symbol)
                 if callable(mark_prices_fn):
                     try:
@@ -1150,7 +1164,18 @@ class Coordinator:
                 continue
 
             # Never emit an automatic Re-Entry Prompt while the leader's SL is already breached.
-            if master_pos.stop is not None:
+            if master_pos.stop is None:
+                if not self._allow_naked_positions:
+                    log.info(
+                        "reentry prompt deferred (missing leader SL; allow_naked_positions=false)"
+                        " account_id=%s symbol=%s side=%s trade_id=%s",
+                        safe_fragment(account_id),
+                        safe_fragment(key.symbol),
+                        key.pos_side.value,
+                        trade_id,
+                    )
+                    continue
+            else:
                 venue_mark: Decimal | None = actual.symbol_mark_prices.get(key.symbol)
                 if callable(mark_prices_fn):
                     try:

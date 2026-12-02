@@ -1383,31 +1383,9 @@ async def _compute_existing_leg_deposit_share(
                     if reducible >= ctx.margin_sync_min_delta_usdt:
                         target_isolated_margin = actual_collateral - reducible
 
-    topup_planned = (
-        target_isolated_margin is not None
-        and actual_collateral is not None
-        and target_isolated_margin > actual_collateral
-    )
-    if (
-        target_abs > 0
-        and eff_stop is not None
-        and not ctx.allow_naked_positions
-        and not topup_planned
-        and liquidation_violated(follower_pos, eff_stop, Decimal(0))
-    ):
-        return (
-            TargetPosition(
-                key=key,
-                qty=Decimal(0),
-                stop_price=None,
-                tp_price=None,
-                leverage=follower_pos.leverage,
-                hold_flat_until_episode_end=False,
-                zero_reason=ZeroReason.LIQUIDATION_VIOLATION,
-            ),
-            skips,
-        )
-
+    # In Deposit Share 1:1 mode we mirror the leader's position rather than flattening
+    # when cross-venue liquidation math sits closer than the leader's stop (matching
+    # post_execution.py and coordinator._notify_deposit_share_liquidation_beyond_stop).
     target_stop, target_stop_type = target_stop_for_existing(
         master_pos,
         master_stop,

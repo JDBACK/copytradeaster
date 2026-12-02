@@ -1354,3 +1354,182 @@ async def test_snapshot_scope_isolates_unlisted_symbol_without_aster_1121_lag(tm
         assert stack.coordinator._error_streaks.get("copyc1", 0) == 0
     finally:
         await stack.db.close()
+
+
+async def test_sp500_to_spy_alias_e2e_open_clamp_20x_steady_and_close(tmp_path):
+    """Full E2E: SignalBridgeSource aliases SP500USDT -> SPYUSDT with live latched ratio,
+    Coordinator clamps 50x -> 20x preserving deposit_share, places exact $0.01 SL/TP,
+    emits 0 commands on steady ticks, and closes flat when leader closes SP500USDT."""
+    from copytradeaster.bridge.protocol import BridgeMasterStatePayload
+    from copytradeaster.bridge.source import SignalBridgeSource, parse_bridge_symbol_aliases
+
+    stack = await _build_boost_stack(tmp_path, balance="1900.0")
+    try:
+        await stack.fake.set_position_mode("copyc1", True)
+        spy_filters = _sym_filters("SPYUSDT", step="0.01", tick="0.01")
+        filters_map = stack.coordinator._filters_provider()
+        filters_map["SPYUSDT"] = spy_filters
+        stack.fake.extra_symbols["SPYUSDT"] = spy_filters
+        stack.fake.symbol_prices["SPYUSDT"] = D("733.60")
+        stack.fake.max_leverages["SPYUSDT"] = 20
+        await stack.leverage.refresh_catalog()
+
+        async def _live_mark(sym: str) -> D | None:
+            return D("733.60") if sym == "SPYUSDT" else None
+
+        source = SignalBridgeSource(
+            trades=stack.trades,
+            on_delta=stack.coordinator.on_master_delta,
+            symbol_aliases=parse_bridge_symbol_aliases("SP500USDT:SPYUSDT:10"),
+            known_symbols_provider=lambda: filters_map.keys(),
+            live_mark_provider=_live_mark,
+        )
+        # Leader: SP500USDT SHORT 50X @ 7346.4, mark 7340.0 (live ratio 7340/733.6 = 10.0055),
+        # margin 114.0 on 1900 equity (deposit_share = 0.06), SL 7495.0, TP 6700.0
+        await source.apply_master_state(
+            BridgeMasterStatePayload.model_validate(
+                {
+                    "schema_version": 1,
+                    "source": "pentagonstream",
+                    "epoch": "ps-spy-e2e",
+                    "seq": 1,
+                    "captured_at_ms": 1796100000000,
+                    "sent_at_ms": 1796100000100,
+                    "stream_is_live": True,
+                    "is_scrolled": False,
+                    "position_count": 1,
+                    "assets_value_usdt": "1900.0",
+                    "positions": [
+                        {
+                            "symbol": "SP500USDT",
+                            "pos_side": "SHORT",
+                            "margin_type": "ISOLATED",
+                            "leverage": 50,
+                            "qty": "0.777",
+                            "entry_price": "7346.4",
+                            "mark_price": "7340.0",
+                            "margin_usdt": "114.0",
+                            "deposit_share": "0.06000000",
+                            "tp_price": "6700.0",
+                            "sl_price": "7495.0",
+                            "est_liq_price": "7490.0",
+                        }
+                    ],
+                    "events": [],
+                }
+            )
+        )
+        rep_open = await stack.reconciler.reconcile(source.state, reason="spy-open")
+        assert not rep_open.failures
+        assert stack.fake.symbol_leverages[("copyc1", "SPYUSDT")] == 20
+        spy_qty = stack.fake.positions[("copyc1", "SPYUSDT:SHORT")]
+        assert spy_qty < D(0)
+        # Expected qty at 20x for 114 USDT margin on 733.60 SPY: ~3.10 SPY
+        assert D("-3.20") <= spy_qty <= D("-2.90")
+        open_orders = await stack.fake.open_orders("copyc1", "SPYUSDT")
+        by_type = {o.type: o.stop_price for o in open_orders}
+        # 7495 / 10.0055 = 749.09, 6700 / 10.0055 = 669.63
+        assert by_type["STOP_MARKET"] == D("749.09")
+        assert by_type["TAKE_PROFIT_MARKET"] == D("669.63")
+
+        # Next tick: steady price wiggle emits 0 commands (zero SL churn!)
+        rep_steady = await stack.reconciler.reconcile(source.state, reason="spy-steady")
+        assert rep_steady.per_account["copyc1"] == 0
+
+        # Leader closes SP500USDT -> follower closes SPYUSDT flat cleanly
+        await source.apply_master_state(
+            BridgeMasterStatePayload.model_validate(
+                {
+                    "schema_version": 1,
+                    "source": "pentagonstream",
+                    "epoch": "ps-spy-e2e",
+                    "seq": 2,
+                    "captured_at_ms": 1796100060000,
+                    "sent_at_ms": 1796100060100,
+                    "stream_is_live": True,
+                    "is_scrolled": False,
+                    "position_count": 0,
+                    "assets_value_usdt": "1950.0",
+                    "positions": [],
+                    "events": [
+                        {
+                            "event_type": "closed",
+                            "symbol": "SP500USDT",
+                            "pos_side": "SHORT",
+                            "occurred_at_ms": 1796100060000,
+                        }
+                    ],
+                }
+            )
+        )
+        rep_close = await stack.reconciler.reconcile(source.state, reason="spy-close")
+        assert not rep_close.failures
+        assert stack.fake.positions.get(("copyc1", "SPYUSDT:SHORT"), D(0)) == D(0)
+    finally:
+        await stack.db.close()
+
+
+async def test_deposit_share_liquidation_beyond_stop_holds_1to1_when_allow_naked_false(tmp_path):
+    """Regression (#14): Deposit Share 1:1 with allow_naked_positions=False must NOT churn
+    MARKET_OPEN <-> MARKET_CLOSE when follower liquidation sits closer than leader SL."""
+    stack = await _build_boost_stack(tmp_path, balance="100", allow_naked_positions=False)
+    try:
+        await stack.settings.upsert_policy(
+            RiskPolicy(
+                risk_percent=D("0.01"),
+                max_leverage=50,
+                max_entry_deviation_pct=D("0.05"),
+                enabled=True,
+            ),
+            "copyc1",
+        )
+        await stack.fake.set_position_mode("copyc1", True)
+        bz_filters = _sym_filters("BZUSDT", step="0.1", tick="0.01")
+        stack.fake.extra_symbols["BZUSDT"] = bz_filters
+        stack.coordinator._filters_provider()["BZUSDT"] = bz_filters
+        stack.fake.symbol_prices["BZUSDT"] = D("80.00")
+        stack.fake.max_leverages["BZUSDT"] = 50
+        stack.fake.margin_types[("copyc1", "BZUSDT")] = "ISOLATED"
+        stack.fake.symbol_leverages[("copyc1", "BZUSDT")] = 50
+        await stack.leverage.refresh_catalog()
+
+        orig_pr = stack.fake.position_risk
+
+        async def _bz_pr(account_id: str, symbol: str | None = None):
+            rows = await orig_pr(account_id, symbol=symbol)
+            for row in rows:
+                if row.symbol == "BZUSDT" and row.position_amt > 0:
+                    row.liquidation_price = D("79.59")
+            return rows
+
+        stack.fake.position_risk = _bz_pr  # type: ignore[method-assign]
+        await stack.trades.open_trade("BZUSDT", "LONG", None, direction=1)
+        leg = _master_pos(
+            "BZUSDT",
+            "20",
+            entry="80.00",
+            mark="80.00",
+            leverage=50,
+            pos_side=PosSide.LONG,
+            isolated_margin="32",
+            deposit_share="0.016",
+            stop="79.00",
+        )
+        master = MasterState(
+            available_usdt=D("1800"),
+            equity_usdt=D("2000"),
+            positions={leg.key: leg},
+        )
+
+        rep1 = await stack.reconciler.reconcile(master, reason="s1")
+        assert not rep1.failures
+        opened_qty = stack.fake.positions[("copyc1", "BZUSDT:LONG")]
+        assert opened_qty > D(0)
+
+        for i in range(2, 7):
+            rep = await stack.reconciler.reconcile(master, reason=f"s{i}")
+            assert not rep.failures
+            assert rep.per_account["copyc1"] == 0
+            assert stack.fake.positions[("copyc1", "BZUSDT:LONG")] == opened_qty
+    finally:
+        await stack.db.close()
