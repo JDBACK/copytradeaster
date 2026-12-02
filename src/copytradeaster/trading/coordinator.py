@@ -165,6 +165,9 @@ class Coordinator:
         reentry_prompt_enabled: bool = False,
         reentry_prompt_ttl_s: int = ReentryPromptRepo.DEFAULT_TTL_SECONDS,
         reentry_prompts: ReentryPromptRepo | None = None,
+        auto_reentry_on_stop_out: bool = False,
+        auto_reentry_max_attempts_per_episode: int = 3,
+        auto_reentry_cooldown_s: int = 30,
     ) -> None:
         self._registry = (
             followers if isinstance(followers, FollowerRegistry) else FollowerRegistry(followers)
@@ -196,6 +199,13 @@ class Coordinator:
             raise ValueError("reentry_prompt_ttl_s must be positive")
         self._reentry_prompt_enabled = bool(reentry_prompt_enabled)
         self._reentry_prompt_ttl_s = int(reentry_prompt_ttl_s)
+        if auto_reentry_max_attempts_per_episode < 0:
+            raise ValueError("auto_reentry_max_attempts_per_episode must be non-negative")
+        if auto_reentry_cooldown_s < 0:
+            raise ValueError("auto_reentry_cooldown_s must be non-negative")
+        self._auto_reentry_on_stop_out = bool(auto_reentry_on_stop_out)
+        self._auto_reentry_max_attempts_per_episode = int(auto_reentry_max_attempts_per_episode)
+        self._auto_reentry_cooldown_s = int(auto_reentry_cooldown_s)
         if reentry_prompts is not None:
             self._reentry_prompts: ReentryPromptRepo | None = reentry_prompts
         elif basis is not None and getattr(basis, "db", None) is not None:
@@ -569,6 +579,26 @@ class Coordinator:
             master_fresh=master_fresh,
             active_trade_cache=trade_cache,
         )
+        if self._auto_reentry_on_stop_out and master_fresh is not False:
+            cleared_any = await self._maybe_auto_reentry_on_stop_out(
+                fr.account_id,
+                delta.state,
+                actual,
+                policy,
+                skips,
+                client=fr.client,
+                active_trade_cache=trade_cache,
+            )
+            if cleared_any:
+                targets, skips = await self._targets_for(
+                    fr.account_id,
+                    delta.state,
+                    actual,
+                    policy,
+                    client=fr.client,
+                    master_fresh=master_fresh,
+                    active_trade_cache=trade_cache,
+                )
         await self._emit_skips(fr.account_id, skips, delta.state)
         if self._reentry_prompt_enabled:
             await self._maybe_emit_reentry_prompts(
@@ -921,6 +951,153 @@ class Coordinator:
                 except Exception:
                     log.exception("entry skipped hook failed (account_id=%s)", account_id)
 
+    async def _maybe_auto_reentry_on_stop_out(
+        self,
+        account_id: str,
+        master: MasterState,
+        actual: AccountState,
+        policy: RiskPolicy,
+        skips: list[SkipRecord],
+        *,
+        client: Any | None = None,
+        active_trade_cache: dict[PositionKey, int | None] | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Automatically clear the own-protective stop-out latch while the leader still holds.
+
+        Strictly restricted to proven ``SL`` or ``LIQUIDATION`` closes (never manual closes or
+        take-profit fills), gated on live master state, usable (unbreached) leader SL, per-episode
+        attempt cap, and cooldown so cross-venue wicks cannot churn into an infinite loop.
+        """
+        if self._basis is None or self._auto_reentry_max_attempts_per_episode <= 0:
+            return False
+        if not master.stream_is_live:
+            return False
+        if not policy.enabled or not await self._entries_allowed(policy):
+            return False
+        now_dt = now if now is not None else datetime.now(UTC)
+        mark_prices_fn = getattr(client, "mark_prices", None) if client is not None else None
+        cleared_any = False
+        for skip in skips:
+            if skip.reason is not SkipReason.OWN_PROTECTIVE_FILLED:
+                continue
+            key = PositionKey(skip.symbol, skip.pos_side)
+            master_pos = master.positions.get(key)
+            if master_pos is None or master_pos.qty == 0:
+                continue
+            follower_pos = actual.positions.get(key)
+            if follower_pos is not None and follower_pos.qty != 0:
+                continue
+            trade_id = skip.trade_id
+            if trade_id is None:
+                if active_trade_cache is not None and key in active_trade_cache:
+                    trade_id = active_trade_cache[key]
+                else:
+                    active = await self._trades.active_trade(key.symbol, key.pos_side.value)
+                    trade_id = int(active["trade_id"]) if active is not None else None
+            if trade_id is None:
+                continue
+            obs = await self._basis.episode_observation(
+                account_id,
+                key.symbol,
+                key.pos_side.value,
+                trade_id,
+            )
+            if obs is None:
+                continue
+            if bool(obs["external_close_blocked"]) or not bool(obs["own_protective_filled"]):
+                continue
+            cause = str(obs["own_protective_cause"] or ExternalCloseCause.SL.value).upper()
+            if cause not in {ExternalCloseCause.SL.value, ExternalCloseCause.LIQUIDATION.value}:
+                continue
+            generation = int(obs["reentry_generation"] or 0)
+            if generation >= self._auto_reentry_max_attempts_per_episode:
+                log.info(
+                    "auto-reentry cap reached (%d/%d) account_id=%s symbol=%s side=%s trade_id=%s",
+                    generation,
+                    self._auto_reentry_max_attempts_per_episode,
+                    safe_fragment(account_id),
+                    safe_fragment(key.symbol),
+                    key.pos_side.value,
+                    trade_id,
+                )
+                continue
+            if self._auto_reentry_cooldown_s > 0:
+                raw_updated = obs["updated_at"]
+                if raw_updated:
+                    try:
+                        latched_at = datetime.fromisoformat(str(raw_updated).replace("Z", "+00:00"))
+                        if latched_at.tzinfo is None:
+                            latched_at = latched_at.replace(tzinfo=UTC)
+                        elapsed = (now_dt - latched_at.astimezone(UTC)).total_seconds()
+                        if elapsed < self._auto_reentry_cooldown_s:
+                            continue
+                    except ValueError:
+                        pass
+            if master_pos.stop is not None:
+                venue_mark: Decimal | None = actual.symbol_mark_prices.get(key.symbol)
+                if callable(mark_prices_fn):
+                    try:
+                        marks = await mark_prices_fn([key.symbol])
+                        if isinstance(marks, dict):
+                            raw_mark = marks.get(key.symbol)
+                            if raw_mark is not None:
+                                venue_mark = Decimal(str(raw_mark))
+                    except Exception:  # noqa: BLE001 - fall back to snapshot/master mark_price
+                        pass
+                if not stop_usable(
+                    master_pos, master_pos.stop.stop_price, venue_mark_price=venue_mark
+                ):
+                    log.info(
+                        "auto-reentry deferred (breached leader SL) account_id=%s symbol=%s"
+                        " side=%s trade_id=%s leader_sl=%s",
+                        safe_fragment(account_id),
+                        safe_fragment(key.symbol),
+                        key.pos_side.value,
+                        trade_id,
+                        format_money(master_pos.stop.stop_price),
+                    )
+                    continue
+            cleared = await self._basis.clear_episode_reentry_block(
+                account_id,
+                key.symbol,
+                key.pos_side.value,
+                trade_id,
+            )
+            if not cleared:
+                continue
+            cleared_any = True
+            attempt = generation + 1
+            safe_account = safe_fragment(account_id)
+            safe_symbol = safe_fragment(key.symbol)
+            safe_side = safe_fragment(key.pos_side.value)
+            log.info(
+                "auto-reentry triggered (%d/%d) account_id=%s symbol=%s side=%s"
+                " trade_id=%s cause=%s",
+                attempt,
+                self._auto_reentry_max_attempts_per_episode,
+                safe_account,
+                safe_symbol,
+                safe_side,
+                trade_id,
+                cause,
+            )
+            max_attempts = self._auto_reentry_max_attempts_per_episode
+            await self._notify(
+                (
+                    f"Follower {safe_account}: авто-перезаход {safe_symbol} ({safe_side}) "
+                    f"после {cause} (попытка {attempt}/{max_attempts}); "
+                    "лидер всё ещё держит позицию."
+                ),
+                event_key=(
+                    f"auto-reentry:{safe_account}:{safe_symbol}:{safe_side}:{trade_id}:g{attempt}"
+                ),
+                account_id=account_id,
+                kind="risk.auto_reentry",
+                severity=NotificationSeverity.INFO,
+            )
+        return cleared_any
+
     async def _maybe_emit_reentry_prompts(
         self,
         account_id: str,
@@ -974,7 +1151,7 @@ class Coordinator:
 
             # Never emit an automatic Re-Entry Prompt while the leader's SL is already breached.
             if master_pos.stop is not None:
-                venue_mark: Decimal | None = None
+                venue_mark: Decimal | None = actual.symbol_mark_prices.get(key.symbol)
                 if callable(mark_prices_fn):
                     try:
                         marks = await mark_prices_fn([key.symbol])
@@ -982,8 +1159,8 @@ class Coordinator:
                             raw_mark = marks.get(key.symbol)
                             if raw_mark is not None:
                                 venue_mark = Decimal(str(raw_mark))
-                    except Exception:  # noqa: BLE001 - fall back to master mark_price
-                        venue_mark = None
+                    except Exception:  # noqa: BLE001 - fall back to snapshot/master mark_price
+                        pass
                 if not stop_usable(
                     master_pos, master_pos.stop.stop_price, venue_mark_price=venue_mark
                 ):
@@ -1148,12 +1325,15 @@ class Coordinator:
     # --- delegated submodule facades (preserve test & internal seams) -----------
 
     async def _snapshot(self, fr: FollowerRuntime) -> AccountState:
+        filters = self._filters_provider()
+        known_symbols = set(filters.keys()) if filters else None
         return await read_follower_snapshot(
             fr.account_id,
             fr.client,
             snapshot_scope=self._snapshot_scope.get(),
             leverage=self._leverage,
             snapshot_observer=self._snapshot_observer,
+            known_symbols=known_symbols,
         )
 
     async def _targets_for(

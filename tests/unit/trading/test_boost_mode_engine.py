@@ -1269,3 +1269,88 @@ async def test_deposit_share_liquidation_beyond_leader_stop_holds_leg_1to1(tmp_p
         assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.200")
     finally:
         await stack.db.close()
+
+
+async def test_snapshot_scope_isolates_unlisted_symbol_without_aster_1121_lag(tmp_path):
+    """Master holding an unlisted symbol (e.g. SP500USDT on BitBase) must not abort BTCUSDT sync.
+
+    Live incident (2026-11-30 20:19Z & 20:24Z): scoped openOrders queried SP500USDT on AsterDex,
+    which returned aster_-1121 and aborted the entire follower recompute for 19-33s until SP500
+    scrolled off or closed.
+    """
+    from copytradeaster.aster.trading_api import AsterError
+    from copytradeaster.master.projector import MasterDelta
+
+    stack = await _build_boost_stack(tmp_path, balance="5000")
+    try:
+        await stack.settings.upsert_policy(
+            RiskPolicy(
+                risk_percent=D("0.01"),
+                max_leverage=50,
+                max_entry_deviation_pct=D("0.05"),
+                enabled=True,
+            ),
+            "copyc1",
+        )
+        await stack.fake.set_position_mode("copyc1", True)
+        stack.fake.symbol_prices["BTCUSDT"] = D("60000")
+
+        orig_open_orders = stack.fake.open_orders
+        queried_symbols: list[str | None] = []
+
+        async def strict_open_orders(account_id: str, symbol: str | None = None):
+            queried_symbols.append(symbol)
+            if symbol == "SP500USDT":
+                raise AsterError(-1121, "Invalid symbol.")
+            return await orig_open_orders(account_id, symbol=symbol)
+
+        stack.fake.open_orders = strict_open_orders  # type: ignore[method-assign]
+
+        btc_leg = _master_pos(
+            "BTCUSDT",
+            "0.1",
+            entry="60000",
+            mark="60000",
+            leverage=50,
+            pos_side=PosSide.LONG,
+            isolated_margin="120",
+            deposit_share="0.08",
+        )
+        sp500_leg = _master_pos(
+            "SP500USDT",
+            "0.42",
+            entry="7324.3",
+            mark="7330.0",
+            leverage=30,
+            pos_side=PosSide.SHORT,
+            isolated_margin="104.5",
+            deposit_share="0.07",
+        )
+        await stack.trades.open_trade("BTCUSDT", "LONG", None, direction=1)
+        await stack.trades.open_trade("SP500USDT", "SHORT", None, direction=-1)
+        master = MasterState(
+            available_usdt=D("1200"),
+            equity_usdt=D("1500"),
+            positions={btc_leg.key: btc_leg, sp500_leg.key: sp500_leg},
+        )
+        scope = build_snapshot_scope(
+            whitelist=["BTCUSDT"],
+            master_symbols=["BTCUSDT", "SP500USDT"],
+            episode_symbols=["SP500USDT"],
+        )
+
+        # 1. Scoped reconciler sweep with SP500USDT in scope must NOT query SP500USDT or fail.
+        report = await stack.reconciler.reconcile(master, reason="sweep", snapshot_scope=scope)
+        assert report.per_account["copyc1"] >= 0
+        assert not report.failures
+        assert "SP500USDT" not in queried_symbols
+        assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] > D(0)
+
+        # 2. Direct delta with SP500USDT in changed_symbols also succeeds even if filters didn't
+        #    strip it (snapshot_reader catches -1121 for non-open-position symbols).
+        await stack.coordinator.on_master_delta(
+            MasterDelta(frozenset({"BTCUSDT", "SP500USDT"}), master)
+        )
+        assert stack.coordinator._error_streaks.get("copyc1", 0) == 0
+    finally:
+        await stack.db.close()

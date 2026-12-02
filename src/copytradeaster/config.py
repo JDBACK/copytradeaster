@@ -100,6 +100,9 @@ class Settings(BaseSettings):
     bridge_token: SecretStr | None = None
     bridge_stale_seconds: int = 45
     reentry_prompt_enabled: bool = False
+    auto_reentry_on_stop_out: bool = False
+    auto_reentry_max_attempts_per_episode: int = 3
+    auto_reentry_cooldown_s: int = 30
 
     # Stage 2 Telegram transport.  The token is optional for Stage 1 CLI/core
     # processes; Telegram runtime raises a clear error if it is not configured.

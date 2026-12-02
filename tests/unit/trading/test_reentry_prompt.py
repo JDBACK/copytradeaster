@@ -134,6 +134,9 @@ async def _build_stack(
     *,
     reentry_prompt_enabled: bool = True,
     reentry_prompt_ttl_s: int = 600,
+    auto_reentry_on_stop_out: bool = False,
+    auto_reentry_max_attempts_per_episode: int = 3,
+    auto_reentry_cooldown_s: int = 30,
     owner_user_id: int = 777,
     clock_box: list[datetime] | None = None,
 ):
@@ -202,6 +205,9 @@ async def _build_stack(
         reentry_prompt_enabled=reentry_prompt_enabled,
         reentry_prompt_ttl_s=reentry_prompt_ttl_s,
         reentry_prompts=prompts,
+        auto_reentry_on_stop_out=auto_reentry_on_stop_out,
+        auto_reentry_max_attempts_per_episode=auto_reentry_max_attempts_per_episode,
+        auto_reentry_cooldown_s=auto_reentry_cooldown_s,
     )
     reconciler = Reconciler(coordinator)
     master_box: list[MasterState] = [
@@ -1007,5 +1013,92 @@ async def test_expired_prompt_refreshes_once_on_new_leader_sl_respects_skip_and_
         dec3 = await stack.service.confirm_reentry(777, cand.token)
         assert dec3.decision == "confirmed"
         assert ("copyc1", "BTCUSDT:BOTH") in stack.fake.positions
+    finally:
+        await stack.db.close()
+
+
+async def test_auto_reentry_on_stop_out_reenters_defers_breached_sl_and_respects_cap(tmp_path):
+    """When auto_reentry_on_stop_out is enabled, proven SL stop-outs automatically re-enter 1:1
+    when leader SL is usable, defer while SL is breached, cap per-episode attempts, and never
+    auto-reenter manual closes."""
+    stack = await _build_stack(
+        tmp_path,
+        reentry_prompt_enabled=True,
+        auto_reentry_on_stop_out=True,
+        auto_reentry_max_attempts_per_episode=2,
+        auto_reentry_cooldown_s=0,
+    )
+    try:
+        pos = _master_btc(stop="98500", tp="105000", deposit_share="0.25")
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        stack.master_box[0] = master
+        await stack.reconciler.reconcile(master, reason="initial-open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # 1. Stop-out while venue mark is BELOW leader SL (98,400 <= 98,500) -> must DEFER!
+        stack.fake.trigger_stop_fill("copyc1")
+        stack.fake.symbol_prices["BTCUSDT"] = D("98400")
+
+        async def _fake_mark_prices(symbols):
+            return {
+                s: stack.fake.symbol_prices[s] for s in symbols if s in stack.fake.symbol_prices
+            }
+
+        stack.fake.mark_prices = _fake_mark_prices  # type: ignore[attr-defined]
+        await stack.reconciler.reconcile(master, reason="stop-out-breached")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        assert not [e for e in stack.events if e.kind == "risk.auto_reentry"]
+
+        # 2. Price recovers above leader SL (100,000 > 98,500) -> auto-reentry attempt #1 fires!
+        stack.fake.symbol_prices["BTCUSDT"] = D("100000")
+        await stack.reconciler.reconcile(master, reason="stop-out-recovered")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] > D(0)
+        auto_evts = [e for e in stack.events if e.kind == "risk.auto_reentry"]
+        assert len(auto_evts) == 1
+
+        # 3. Second stop-out -> auto-reentry attempt #2 fires (reaches max_attempts=2).
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="second-stop-out")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] > D(0)
+        auto_evts = [e for e in stack.events if e.kind == "risk.auto_reentry"]
+        assert len(auto_evts) == 2
+
+        # 4. Third stop-out -> cap reached (2/2): NO auto-reentry, falls back to manual prompt!
+        stack.fake.trigger_stop_fill("copyc1")
+        await stack.reconciler.reconcile(master, reason="third-stop-out-capped")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        assert len([e for e in stack.events if e.kind == "risk.auto_reentry"]) == 2
+        assert len([e for e in stack.events if e.kind == "REENTRY_PROMPT"]) == 1
+    finally:
+        await stack.db.close()
+
+
+async def test_auto_reentry_never_fires_on_manual_close(tmp_path):
+    """Manual close by follower MUST stay latched even when auto_reentry_on_stop_out=True."""
+    stack = await _build_stack(
+        tmp_path,
+        reentry_prompt_enabled=True,
+        auto_reentry_on_stop_out=True,
+        auto_reentry_max_attempts_per_episode=3,
+        auto_reentry_cooldown_s=0,
+    )
+    try:
+        pos = _master_btc(stop="98500", tp="105000", deposit_share="0.25")
+        await stack.trades.open_trade("BTCUSDT", "BOTH", None, direction=1)
+        master = MasterState(
+            available_usdt=D("7500"), equity_usdt=D("10000"), positions={pos.key: pos}
+        )
+        await stack.reconciler.reconcile(master, reason="open")
+        assert stack.fake.positions[("copyc1", "BTCUSDT:BOTH")] == D("0.125")
+
+        # Manual close (no protective fill on exchange).
+        stack.fake.positions.pop(("copyc1", "BTCUSDT:BOTH"), None)
+        await stack.reconciler.reconcile(master, reason="manual-close")
+        assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
+        assert not [e for e in stack.events if e.kind == "risk.auto_reentry"]
+        assert not [e for e in stack.events if e.kind == "REENTRY_PROMPT"]
     finally:
         await stack.db.close()

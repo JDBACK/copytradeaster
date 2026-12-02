@@ -277,6 +277,9 @@ class App:
             margin_sync_min_delta_usdt=cfg.margin_sync_min_delta_usdt,
             reentry_prompt_enabled=cfg.reentry_prompt_enabled,
             reentry_prompts=self.reentry_prompts,
+            auto_reentry_on_stop_out=cfg.auto_reentry_on_stop_out,
+            auto_reentry_max_attempts_per_episode=cfg.auto_reentry_max_attempts_per_episode,
+            auto_reentry_cooldown_s=cfg.auto_reentry_cooldown_s,
         )
         self.reconciler = Reconciler(self.coordinator, metrics=self.metrics)
         self.stream: UserStream | None = None

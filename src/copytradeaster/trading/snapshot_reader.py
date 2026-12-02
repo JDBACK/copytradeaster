@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Callable, Collection
 from decimal import Decimal
 
-from copytradeaster.aster.trading_api import AsterClient
+from copytradeaster.aster.trading_api import AsterClient, AsterError
 from copytradeaster.domain.models import (
     AccountState,
     PositionKey,
@@ -68,6 +68,7 @@ async def read_follower_snapshot(
     snapshot_scope: Collection[str] | None,
     leverage: LeverageManager | None,
     snapshot_observer: Callable[[AccountState], None] | None,
+    known_symbols: Collection[str] | None = None,
 ) -> AccountState:
     """Fetch authoritative follower balances, positions, and open protective orders."""
     balances = await client.balance(account_id)
@@ -100,11 +101,38 @@ async def read_follower_snapshot(
     )
     if normalized_scope:
         open_pos_symbols = {str(p.symbol).strip().upper() for p in risk_rows if p.position_amt != 0}
-        effective_scope = normalized_scope | open_pos_symbols
-        if len(effective_scope) < SCOPED_OPEN_ORDERS_LIMIT:
+        normalized_known = (
+            {str(symbol).strip().upper() for symbol in known_symbols if str(symbol or "").strip()}
+            if known_symbols
+            else None
+        )
+        filtered_scope = (
+            normalized_scope & normalized_known
+            if normalized_known is not None
+            else normalized_scope
+        )
+        effective_scope = filtered_scope | open_pos_symbols
+        if not effective_scope:
+            orders = []
+        elif len(effective_scope) < SCOPED_OPEN_ORDERS_LIMIT:
             sorted_scope = sorted(effective_scope)
+
+            async def _fetch_symbol_orders(symbol: str) -> list:
+                try:
+                    return await client.open_orders(account_id, symbol=symbol)
+                except AsterError as exc:
+                    if exc.code == -1121 and symbol not in open_pos_symbols:
+                        log.warning(
+                            "skipping openOrders for unsupported symbol=%s account_id=%s"
+                            " (aster_-1121)",
+                            symbol,
+                            account_id,
+                        )
+                        return []
+                    raise
+
             batches = await asyncio.gather(
-                *(client.open_orders(account_id, symbol=symbol) for symbol in sorted_scope)
+                *(_fetch_symbol_orders(symbol) for symbol in sorted_scope)
             )
             orders = [
                 order
