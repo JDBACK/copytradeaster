@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hmac
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiohttp import web
@@ -19,8 +20,11 @@ log = get_logger(__name__)
 MASTER_STATE_PATH = "/bridge/v1/master-state"
 HEARTBEAT_PATH = "/bridge/v1/heartbeat"
 HEALTH_PATH = "/bridge/v1/health"
+FOLLOWER_SNAPSHOT_PATH = "/bridge/v1/follower-snapshot"
 DEFAULT_MAX_BODY_BYTES = 512 * 1024  # 512 KiB
 BRIDGE_KEEPALIVE_TIMEOUT_S = 15.0
+
+FollowerSnapshotProvider = Callable[[str | None, bool], Awaitable[dict[str, Any] | None]]
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -82,6 +86,7 @@ def create_bridge_app(
     *,
     token: str,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    follower_snapshot_provider: FollowerSnapshotProvider | None = None,
 ) -> web.Application:
     """Build the authenticated ``aiohttp.web.Application`` for ``/bridge/v1/*``."""
     cleaned_token = token.strip()
@@ -171,9 +176,31 @@ def create_bridge_app(
             }
         )
 
+    async def handle_follower_snapshot(request: web.Request) -> web.Response:
+        if not _is_authorized(request, expected_token_bytes):
+            log.warning("signal bridge unauthorized request path=%s", FOLLOWER_SNAPSHOT_PATH)
+            return _json_response({"ok": False, "error": "unauthorized"}, status=401)
+        if follower_snapshot_provider is None:
+            return _json_response({"ok": False, "error": "unavailable"}, status=503)
+        account_id = request.query.get("account_id")
+        if account_id is not None:
+            account_id = account_id.strip() or None
+        refresh_raw = (request.query.get("refresh") or "").strip().lower()
+        refresh = refresh_raw in {"1", "true", "yes"}
+        try:
+            snap = await follower_snapshot_provider(account_id, refresh)
+        except Exception as exc:  # noqa: BLE001 - never leak internal details over HTTP
+            log.error("signal bridge follower-snapshot failed: %s", error_category(exc))
+            return _json_response({"ok": False, "error": "internal_error"}, status=500)
+        if snap is None:
+            return _json_response({"ok": False, "error": "no_snapshot"}, status=503)
+        body = {"ok": True, **snap}
+        return _json_response(body)
+
     app.router.add_post(MASTER_STATE_PATH, handle_master_state)
     app.router.add_post(HEARTBEAT_PATH, handle_heartbeat)
     app.router.add_get(HEALTH_PATH, handle_health)
+    app.router.add_get(FOLLOWER_SNAPSHOT_PATH, handle_follower_snapshot)
     return app
 
 
@@ -198,6 +225,7 @@ class SignalBridgeServer:
         host: str = "127.0.0.1",
         port: int = 8091,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        follower_snapshot_provider: FollowerSnapshotProvider | None = None,
     ) -> None:
         cleaned_token = token.strip()
         if not cleaned_token:
@@ -215,6 +243,7 @@ class SignalBridgeServer:
         self._host = cleaned_host
         self._configured_port = port
         self._max_body_bytes = max_body_bytes
+        self._follower_snapshot_provider = follower_snapshot_provider
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._bound_port: int | None = None
@@ -248,6 +277,7 @@ class SignalBridgeServer:
             self._source,
             token=self._token,
             max_body_bytes=self._max_body_bytes,
+            follower_snapshot_provider=self._follower_snapshot_provider,
         )
         runner = web.AppRunner(
             app,
@@ -291,9 +321,11 @@ class SignalBridgeServer:
 __all__ = [
     "BRIDGE_KEEPALIVE_TIMEOUT_S",
     "DEFAULT_MAX_BODY_BYTES",
+    "FOLLOWER_SNAPSHOT_PATH",
     "HEALTH_PATH",
     "HEARTBEAT_PATH",
     "MASTER_STATE_PATH",
+    "FollowerSnapshotProvider",
     "SignalBridgeServer",
     "create_bridge_app",
 ]

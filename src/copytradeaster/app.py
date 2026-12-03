@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from typing import Any
 
 import httpx
 
@@ -21,6 +23,7 @@ from copytradeaster.bridge.server import SignalBridgeServer
 from copytradeaster.bridge.source import SignalBridgeSource
 from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
+from copytradeaster.domain.models import PosSide, isolated_collateral
 from copytradeaster.logging_utils import (
     DEFAULT_LOG_PATH,
     error_category,
@@ -246,7 +249,9 @@ class App:
                 token=bridge_token,
                 host=cfg.bridge_bind_host,
                 port=cfg.bridge_port if bridge_port is None else bridge_port,
+                follower_snapshot_provider=self._bridge_follower_snapshot,
             )
+            self._bridge_snapshot_refresh_at: dict[str, float] = {}
         elif cfg.bridge_enabled:
             log.warning("CT_BRIDGE_ENABLED=true is ignored while CT_MASTER_SOURCE=aster_ws")
         self.leverage = LeverageManager(
@@ -370,6 +375,141 @@ class App:
         sym = symbol.strip().upper()
         prices = await self.master_client.mark_prices([sym])
         return prices.get(sym)
+
+    async def _bridge_follower_snapshot(
+        self,
+        account_id: str | None = None,
+        refresh: bool = False,
+    ) -> dict[str, Any] | None:
+        """Build a read-only follower snapshot for the Signal Bridge live panel."""
+        followers = self.follower_registry.snapshot()
+        target_fr: FollowerRuntime | None = None
+        if account_id:
+            target_fr = self.follower_registry.get(account_id)
+        else:
+            real = [fr for fr in followers if fr.execution_mode == "REAL"]
+            target_fr = real[0] if real else (followers[0] if followers else None)
+        if target_fr is None:
+            return None
+
+        aid = target_fr.account_id
+        cached = self.follower_snapshots.get(aid)
+        now_mono = time.monotonic()
+        last_ref = getattr(self, "_bridge_snapshot_refresh_at", {}).get(aid, 0.0)
+        if cached is None or (refresh and (now_mono - last_ref) >= 2.0):
+            try:
+                await self.coordinator._snapshot(target_fr)
+                if hasattr(self, "_bridge_snapshot_refresh_at"):
+                    self._bridge_snapshot_refresh_at[aid] = now_mono
+                cached = self.follower_snapshots.get(aid)
+            except Exception as exc:  # noqa: BLE001 - fall back to cached snapshot
+                log.warning(
+                    "bridge follower-snapshot refresh failed for %s: %s",
+                    safe_fragment(aid),
+                    error_category(exc),
+                )
+        if cached is None:
+            return None
+
+        state = cached.state
+        positions_out: list[dict[str, Any]] = []
+        upnl_sum = Decimal(0)
+        used_margin_sum = Decimal(0)
+        for key, pos in sorted(
+            state.positions.items(),
+            key=lambda kv: (kv[0].symbol, kv[0].pos_side.value),
+        ):
+            if pos.qty == 0:
+                continue
+            qty_abs = abs(pos.qty)
+            if key.pos_side == PosSide.LONG:
+                side_str = "Long"
+            elif key.pos_side == PosSide.SHORT:
+                side_str = "Short"
+            else:
+                side_str = "Long" if pos.qty > 0 else "Short"
+            margin_mode_str = (
+                "Cross" if (pos.margin_type or "").upper() == "CROSSED" else "Isolated"
+            )
+            collateral = isolated_collateral(pos)
+            if collateral is None or collateral <= 0:
+                lev = max(1, pos.leverage)
+                collateral = qty_abs * pos.entry_price / Decimal(lev)
+            used_margin_sum += collateral
+            upnl_sum += pos.unrealized_profit
+            positions_out.append(
+                {
+                    "symbol": key.symbol,
+                    "side": side_str,
+                    "margin_mode": margin_mode_str,
+                    "leverage": int(pos.leverage),
+                    "qty": format(qty_abs, "f"),
+                    "margin_usdt": format(collateral, "f"),
+                    "entry_price": format(pos.entry_price, "f"),
+                    "mark_price": format(pos.mark_price, "f"),
+                    "est_liq_price": (
+                        format(pos.liquidation_price, "f")
+                        if pos.liquidation_price is not None and pos.liquidation_price > 0
+                        else "0"
+                    ),
+                    "unrealized_pnl_usdt": format(pos.unrealized_profit, "f"),
+                    "tp_price": (
+                        format(pos.take_profit.stop_price, "f")
+                        if pos.take_profit is not None
+                        else None
+                    ),
+                    "sl_price": (
+                        format(pos.stop.stop_price, "f") if pos.stop is not None else None
+                    ),
+                }
+            )
+
+        equity = (
+            state.equity_usdt
+            if state.equity_usdt is not None
+            else (state.available_usdt + used_margin_sum + upnl_sum)
+        )
+        wallet = equity - upnl_sum
+
+        last_fill_note = ""
+        try:
+            recent_cmds = await self.commands.recent(20)
+            for row in recent_cmds:
+                if str(row["account_id"]) != aid or str(row["status"]) != "CONFIRMED":
+                    continue
+                kind = str(row["kind"])
+                payload_raw = row["payload"]
+                sym = ""
+                detail = ""
+                if isinstance(payload_raw, str) and payload_raw:
+                    with contextlib.suppress(Exception):
+                        pd = json.loads(payload_raw)
+                        sym = str(pd.get("symbol") or "")
+                        if kind in ("MARKET_OPEN", "MARKET_CLOSE") and pd.get("quantity"):
+                            detail = f" {pd['quantity']}"
+                        elif kind == "ADJUST_MARGIN" and pd.get("amount"):
+                            sgn = "+" if str(pd.get("type", "1")) == "1" else "-"
+                            detail = f" {sgn}${pd['amount']}"
+                        elif kind in ("PLACE_STOP", "PLACE_TP") and pd.get("stopPrice"):
+                            detail = f" @ {pd['stopPrice']}"
+                last_fill_note = f"{kind} {sym}{detail}".strip()
+                break
+        except Exception:  # noqa: BLE001 - purely decorative note
+            last_fill_note = ""
+
+        is_mainnet = bool(self.cfg.allow_mainnet)
+        return {
+            "account_id": aid,
+            "venue": "AsterDex Mainnet" if is_mainnet else "AsterDex Testnet",
+            "is_mainnet": is_mainnet,
+            "captured_at_utc": cached.captured_at.isoformat(),
+            "available_usdt": format(state.available_usdt, "f"),
+            "wallet_usdt": format(wallet, "f"),
+            "equity_usdt": format(equity, "f"),
+            "unrealized_pnl_usdt": format(upnl_sum, "f"),
+            "last_fill_note": last_fill_note,
+            "positions": positions_out,
+        }
 
     def _master_entry_admitted(self) -> bool:
         if self._is_signal_bridge_mode():

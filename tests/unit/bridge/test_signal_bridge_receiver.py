@@ -1204,3 +1204,67 @@ class TestSignalBridgeHttpServer:
             }
         finally:
             await db.close()
+
+
+class TestFollowerSnapshotEndpoint:
+    async def test_follower_snapshot_auth_and_payload(self, tmp_path):
+        db, _trades, source, _deltas, _contacts, _clock = await _make_source(tmp_path)
+        calls: list[tuple[str | None, bool]] = []
+
+        async def _provider(account_id: str | None, refresh: bool):
+            calls.append((account_id, refresh))
+            return {
+                "account_id": account_id or "pbe-f01",
+                "venue": "AsterDex Testnet",
+                "is_mainnet": False,
+                "equity_usdt": "23.60",
+                "wallet_usdt": "23.21",
+                "available_usdt": "18.34",
+                "unrealized_pnl_usdt": "0.38",
+                "last_fill_note": "MARKET_OPEN BTCUSDT 0.005",
+                "positions": [
+                    {
+                        "symbol": "BTCUSDT",
+                        "side": "Long",
+                        "margin_mode": "Isolated",
+                        "leverage": 60,
+                        "qty": "0.005",
+                        "margin_usdt": "4.87",
+                        "entry_price": "51343.14",
+                        "mark_price": "51420.00",
+                        "est_liq_price": "50494.64",
+                        "unrealized_pnl_usdt": "0.38",
+                        "tp_price": "51777",
+                        "sl_price": "51160",
+                    }
+                ],
+            }
+
+        server = SignalBridgeServer(
+            source,
+            token="secret-token",
+            host="127.0.0.1",
+            port=0,
+            follower_snapshot_provider=_provider,
+        )
+        await server.start()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r_unauth = await client.get(f"{server.base_url}/bridge/v1/follower-snapshot")
+                assert r_unauth.status_code == 401
+
+                r_ok = await client.get(
+                    f"{server.base_url}/bridge/v1/follower-snapshot?account_id=pbe-f01&refresh=1",
+                    headers={"Authorization": "Bearer secret-token"},
+                )
+                assert r_ok.status_code == 200
+                body = r_ok.json()
+                assert body["ok"] is True
+                assert body["account_id"] == "pbe-f01"
+                assert body["venue"] == "AsterDex Testnet"
+                assert body["equity_usdt"] == "23.60"
+                assert len(body["positions"]) == 1
+                assert calls == [("pbe-f01", True)]
+        finally:
+            await server.stop()
+            await db.close()
