@@ -644,6 +644,7 @@ class Coordinator:
         plan_results = await self._executor.submit(plan, client=fr.client)
         results = list(plan_results)
         safety_flattened: dict[PositionKey, ZeroReason] = {}
+        converge_snapshot_box: list[AccountState | None] = [None]
         if any(
             action.kind in (ActionKind.MARKET_OPEN, ActionKind.MARKET_CLOSE)
             and result.status == "CONFIRMED"
@@ -668,6 +669,7 @@ class Coordinator:
                     plan_results,
                     active_trade_cache=trade_cache,
                     flattened_reasons=safety_flattened,
+                    last_snapshot_out=converge_snapshot_box,
                 )
             finally:
                 self._snapshot_scope.reset(token)
@@ -708,19 +710,31 @@ class Coordinator:
         } - set(safety_flattened)
 
         if self._sizing_mode == "deposit_share" and confirmed_open_keys:
+            # Reuse post_execution_converge's final authoritative snapshot only
+            # when no safety-flatten order mutated exchange state after it.
+            post_converge_actual = converge_snapshot_box[0] if not safety_flattened else None
             margin_results = await self._sync_post_open_isolated_margin(
                 fr,
                 delta.state,
                 policy,
                 master_fresh=master_fresh,
                 active_trade_cache=trade_cache,
+                actual=post_converge_actual,
             )
             results.extend(margin_results)
+            # Only fetch a fresh snapshot for liquidation reporting when
+            # ADJUST_MARGIN mutated exchange state (or no post-converge snapshot exists).
+            verified_for_liq = (
+                post_converge_actual
+                if (not margin_results and post_converge_actual is not None)
+                else None
+            )
             await self._report_post_open_deposit_share_liquidation(
                 fr,
                 delta.state,
                 confirmed_open_keys,
                 active_trade_cache=trade_cache,
+                verified=verified_for_liq,
             )
 
         if safety_flattened:
@@ -740,6 +754,7 @@ class Coordinator:
         opened_keys: set[PositionKey],
         *,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
+        verified: AccountState | None = None,
     ) -> None:
         """Report, never flatten, Deposit Share legs whose liquidation breaches the leader SL.
 
@@ -749,10 +764,11 @@ class Coordinator:
         """
         if not opened_keys:
             return
-        verified = await self._snapshot(fr)
-        await self._observe_external_follower_closes(
-            fr, master, verified, active_trade_cache=active_trade_cache
-        )
+        if verified is None:
+            verified = await self._snapshot(fr)
+            await self._observe_external_follower_closes(
+                fr, master, verified, active_trade_cache=active_trade_cache
+            )
         filters_by_symbol = self._filters_provider()
         breaches: list[str] = []
         for key in sorted(opened_keys, key=lambda k: (k.symbol, k.pos_side.value)):
@@ -866,6 +882,7 @@ class Coordinator:
         *,
         master_fresh: bool | None = None,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
+        actual: AccountState | None = None,
     ) -> list:
         """Immediately apply isolated-margin parity top-ups after a MARKET_OPEN fill.
 
@@ -874,7 +891,8 @@ class Coordinator:
         right after the market open so liquidation price matches the leader without
         waiting for the next periodic reconcile sweep.
         """
-        actual = await self._snapshot(fr)
+        if actual is None:
+            actual = await self._snapshot(fr)
         post_targets, _ = await self._targets_for(
             fr.account_id,
             master,
@@ -1423,7 +1441,14 @@ class Coordinator:
         *,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
         flattened_reasons: dict[PositionKey, ZeroReason] | None = None,
+        last_snapshot_out: list[AccountState | None] | None = None,
     ) -> list:
+        async def _capture_snapshot() -> AccountState:
+            snap = await self._snapshot(fr)
+            if last_snapshot_out is not None:
+                last_snapshot_out[0] = snap
+            return snap
+
         return await post_execution_converge(
             account_id=fr.account_id,
             client=fr.client,
@@ -1431,7 +1456,7 @@ class Coordinator:
             targets=targets,
             executed_plan=executed_plan,
             executed_results=executed_results,
-            snapshot_fn=lambda: self._snapshot(fr),
+            snapshot_fn=_capture_snapshot,
             observe_closes_fn=lambda actual: self._observe_external_follower_closes(
                 fr, master, actual, active_trade_cache=active_trade_cache
             ),

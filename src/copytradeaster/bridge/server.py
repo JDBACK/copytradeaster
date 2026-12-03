@@ -22,7 +22,7 @@ HEARTBEAT_PATH = "/bridge/v1/heartbeat"
 HEALTH_PATH = "/bridge/v1/health"
 FOLLOWER_SNAPSHOT_PATH = "/bridge/v1/follower-snapshot"
 DEFAULT_MAX_BODY_BYTES = 512 * 1024  # 512 KiB
-BRIDGE_KEEPALIVE_TIMEOUT_S = 15.0
+BRIDGE_KEEPALIVE_TIMEOUT_S = 30.0
 
 FollowerSnapshotProvider = Callable[[str | None, bool], Awaitable[dict[str, Any] | None]]
 

@@ -71,7 +71,15 @@ async def read_follower_snapshot(
     known_symbols: Collection[str] | None = None,
 ) -> AccountState:
     """Fetch authoritative follower balances, positions, and open protective orders."""
-    balances = await client.balance(account_id)
+    # Fetch balance() and position_risk() concurrently (both are independent
+    # signed USER_DATA reads; NonceStore serializes strictly monotonic nonce
+    # allocation under Database.write_lock), keeping position_risk() strictly
+    # BEFORE scoped open_orders() so every currently open follower position
+    # retains 100% protective stop visibility.
+    balances, risk_rows = await asyncio.gather(
+        client.balance(account_id),
+        client.position_risk(account_id),
+    )
     available = Decimal(0)
     equity = Decimal(0)
     has_total_margin_balance = False
@@ -86,10 +94,6 @@ async def read_follower_snapshot(
                 equity = getattr(b, "balance", available) + getattr(b, "cross_un_pnl", Decimal(0))
             break
 
-    # Fetch positionRisk FIRST (weight=5, all symbols) so scoped openOrders
-    # always covers every currently open follower position in addition to
-    # the requested scope.
-    risk_rows = await client.position_risk(account_id)
     normalized_scope = (
         {
             str(symbol).strip().upper()
