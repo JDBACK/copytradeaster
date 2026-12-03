@@ -1533,3 +1533,144 @@ async def test_deposit_share_liquidation_beyond_stop_holds_1to1_when_allow_naked
             assert stack.fake.positions[("copyc1", "BZUSDT:LONG")] == opened_qty
     finally:
         await stack.db.close()
+
+
+def test_effective_margin_sync_min_delta_scales_for_small_positions() -> None:
+    from copytradeaster.trading.planner import effective_margin_sync_min_delta
+
+    assert effective_margin_sync_min_delta(D("1.0"), D("200")) == D("1.0")
+    assert effective_margin_sync_min_delta(D("1.0"), D("50")) == D("1.0")
+    assert effective_margin_sync_min_delta(D("1.0"), D("20")) == D("0.40")
+    assert effective_margin_sync_min_delta(D("1.0"), D("4.81")) == D("0.10")
+    assert effective_margin_sync_min_delta(D("0.05"), D("4.81")) == D("0.05")
+    assert effective_margin_sync_min_delta(D("0"), D("4.81")) == D("0")
+
+
+async def test_mid_trade_leverage_drop_and_small_account_margin_topup_20261203(tmp_path):
+    """Regression (2026-12-03 12:59-13:46 MSK):
+    1. Leader lowers nominal leverage 90x -> 60x keeping isolated margin $96.18 unchanged:
+       follower at 90x MUST keep exact per-contract collateral parity ($4.81) with 0 withdrawal.
+    2. Leader later adds +$10 ($96.18 -> $106.18) on a small $26.93 follower (scaled +$0.50):
+       proportional small-position deadband mirrors +$0.50 immediately even with the default
+       $1.00 config, while suppressing sub-$0.10 rounding jitter.
+    """
+    stack = await _build_boost_stack(tmp_path, balance="26.93", allow_naked_positions=True)
+    try:
+        await stack.settings.upsert_policy(
+            RiskPolicy(
+                risk_percent=D("0.01"),
+                max_leverage=125,
+                max_entry_deviation_pct=D("0.05"),
+                enabled=True,
+            ),
+            "copyc1",
+        )
+        await stack.fake.set_position_mode("copyc1", True)
+        stack.fake.symbol_prices["BTCUSDT"] = D("52896.0")
+        stack.fake.max_leverages["BTCUSDT"] = 125
+        stack.fake.margin_types[("copyc1", "BTCUSDT")] = "ISOLATED"
+        stack.fake.symbol_leverages[("copyc1", "BTCUSDT")] = 90
+        await stack.leverage.refresh_catalog()
+
+        # 12:59 MSK: Leader opens 0.1 BTC @ 90x with $96.18 isolated margin (equity $502.25)
+        await stack.trades.open_trade("BTCUSDT", "LONG", None, direction=1)
+        leg_open = _master_pos(
+            "BTCUSDT",
+            "0.1",
+            entry="52896.0",
+            mark="52896.0",
+            leverage=90,
+            pos_side=PosSide.LONG,
+            isolated_margin="96.18",
+            deposit_share="0.1915",
+            stop=None,
+        )
+        m_open = MasterState(
+            available_usdt=D("406.07"),
+            equity_usdt=D("502.25"),
+            positions={leg_open.key: leg_open},
+        )
+        rep_open = await stack.reconciler.reconcile(m_open, reason="open-90x")
+        assert not rep_open.failures
+        assert stack.fake.positions[("copyc1", "BTCUSDT:LONG")] == D("0.005")
+        assert stack.fake.symbol_leverages[("copyc1", "BTCUSDT")] == 90
+        # Post-open parity top-up brings isolated collateral to ~$4.80 (0.005 / 0.1 * 96.18 = 4.809)
+        rows = await stack.fake.position_risk("copyc1", "BTCUSDT")
+        long_row = next(r for r in rows if r.position_side == PosSide.LONG)
+        assert long_row.isolated_wallet is not None
+        assert D("4.80") <= long_row.isolated_wallet <= D("4.82")
+
+        # 13:00 MSK: Leader lowers leverage 90x -> 60x keeping $96.18 margin unchanged
+        stack.fake.margin_adjust_log.clear()
+        leg_60x = _master_pos(
+            "BTCUSDT",
+            "0.1",
+            entry="52896.0",
+            mark="52896.0",
+            leverage=60,
+            pos_side=PosSide.LONG,
+            isolated_margin="96.18",
+            deposit_share="0.1915",
+            stop=None,
+        )
+        m_60x = MasterState(
+            available_usdt=D("406.07"),
+            equity_usdt=D("502.25"),
+            positions={leg_60x.key: leg_60x},
+        )
+        rep_60x = await stack.reconciler.reconcile(m_60x, reason="lower-lev-60x")
+        assert not rep_60x.failures
+        assert rep_60x.per_account["copyc1"] == 0
+        assert stack.fake.margin_adjust_log == []
+
+        # 13:46 MSK: Leader adds +$10 ($96.18 -> $106.18) and sets SL 52,150
+        leg_topup = _master_pos(
+            "BTCUSDT",
+            "0.1",
+            entry="52896.0",
+            mark="52700.0",
+            leverage=60,
+            pos_side=PosSide.LONG,
+            isolated_margin="106.18",
+            deposit_share="0.2200",
+            stop="52150.0",
+        )
+        m_topup = MasterState(
+            available_usdt=D("376.47"),
+            equity_usdt=D("482.65"),
+            positions={leg_topup.key: leg_topup},
+        )
+        rep_topup = await stack.reconciler.reconcile(m_topup, reason="leader-topup-10")
+        assert not rep_topup.failures
+        assert len(stack.fake.margin_adjust_log) == 1
+        acct, sym, amt, is_add, side_arg = stack.fake.margin_adjust_log[0]
+        assert (acct, sym, is_add, side_arg) == ("copyc1", "BTCUSDT", True, "LONG")
+        assert D("0.49") <= amt <= D("0.51")
+
+        # Steady-state & sub-$0.10 rounding jitter ($106.18 -> $107.18 = +$0.05) emit 0 commands
+        stack.fake.margin_adjust_log.clear()
+        assert (await stack.reconciler.reconcile(m_topup, reason="steady-after-topup")).per_account[
+            "copyc1"
+        ] == 0
+        leg_jitter = _master_pos(
+            "BTCUSDT",
+            "0.1",
+            entry="52896.0",
+            mark="52700.0",
+            leverage=60,
+            pos_side=PosSide.LONG,
+            isolated_margin="107.18",
+            deposit_share="0.2220",
+            stop="52150.0",
+        )
+        m_jitter = MasterState(
+            available_usdt=D("375.47"),
+            equity_usdt=D("482.65"),
+            positions={leg_jitter.key: leg_jitter},
+        )
+        assert (await stack.reconciler.reconcile(m_jitter, reason="tiny-jitter")).per_account[
+            "copyc1"
+        ] == 0
+        assert stack.fake.margin_adjust_log == []
+    finally:
+        await stack.db.close()

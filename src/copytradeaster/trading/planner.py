@@ -43,6 +43,30 @@ from copytradeaster.risk.engine import floor_to_step
 
 DEFAULT_WORKING_TYPE: Final = "MARK_PRICE"
 DEFAULT_MARGIN_SYNC_MIN_DELTA_USDT: Final = Decimal("1.0")
+MIN_PROPORTIONAL_MARGIN_SYNC_DELTA_USDT: Final = Decimal("0.10")
+PROPORTIONAL_MARGIN_SYNC_FRACTION: Final = Decimal("0.02")
+
+
+def effective_margin_sync_min_delta(
+    configured_min_usdt: Decimal,
+    actual_collateral_usdt: Decimal,
+) -> Decimal:
+    """Scale isolated-margin sync deadband down proportionally on small positions.
+
+    Preserves ``configured_min_usdt`` (default ``$1.00``) for positions with
+    ``>= $50`` isolated collateral while shrinking to ``max($0.10, 2% * collateral)``
+    on smaller accounts so meaningful leader top-ups (e.g. ``+$0.50`` on a ``$5``
+    margin) still mirror immediately without chasing ``$0.01-$0.09`` rounding jitter.
+    """
+    if configured_min_usdt <= Decimal(0):
+        return Decimal(0)
+    if actual_collateral_usdt <= Decimal(0):
+        return configured_min_usdt
+    proportional = floor_to_step(
+        actual_collateral_usdt * PROPORTIONAL_MARGIN_SYNC_FRACTION,
+        Decimal("0.01"),
+    )
+    return min(configured_min_usdt, max(MIN_PROPORTIONAL_MARGIN_SYNC_DELTA_USDT, proportional))
 
 
 def _hedge(pos_side: PosSide) -> bool:
@@ -343,7 +367,10 @@ def _plan_for_target(
     ):
         margin_delta = target.target_isolated_margin - actual_collateral
         abs_delta = floor_to_step(abs(margin_delta), Decimal("0.01"))
-        if abs_delta >= margin_sync_min_delta_usdt and abs_delta > Decimal(0):
+        sync_min_delta = effective_margin_sync_min_delta(
+            margin_sync_min_delta_usdt, actual_collateral
+        )
+        if abs_delta >= sync_min_delta and abs_delta > Decimal(0):
             adjust_payload: dict[str, str] = {
                 "symbol": symbol,
                 "amount": format_money(abs_delta),
@@ -566,4 +593,4 @@ def build_plan(
     return ExecutionPlan(account_id=target.account_id, trade_id=None, actions=actions)
 
 
-__all__ = ["build_plan", "quantize_price_to_tick"]
+__all__ = ["build_plan", "effective_margin_sync_min_delta", "quantize_price_to_tick"]

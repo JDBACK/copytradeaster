@@ -42,7 +42,10 @@ from copytradeaster.risk.engine import (
 )
 from copytradeaster.storage.repositories import SyncBasisRepo
 from copytradeaster.trading.leverage import LeverageManager
-from copytradeaster.trading.planner import quantize_price_to_tick
+from copytradeaster.trading.planner import (
+    effective_margin_sync_min_delta,
+    quantize_price_to_tick,
+)
 
 log = get_logger(__name__)
 
@@ -252,7 +255,7 @@ def _parity_margin_per_unit(
         entry_offset_per_unit = max(
             Decimal(0), side_sign * (expected_price - master_pos.entry_price)
         )
-    if actual_leverage == desired_leverage:
+    if actual_leverage >= desired_leverage:
         parity = (leader_collateral / leader_abs) + entry_offset_per_unit
     else:
         leader_factor = max(Decimal(1), leader_collateral / leader_base)
@@ -1303,9 +1306,11 @@ async def _compute_existing_leg_deposit_share(
                     and leader_base is not None
                     and leader_base > 0
                 ):
-                    if follower_pos.leverage == master_pos.leverage and abs(master_pos.qty) > 0:
+                    if follower_pos.leverage >= master_pos.leverage and abs(master_pos.qty) > 0:
                         # Exact static liquidation-parity collateral per contract plus
                         # entry-price offset compensation (zero mark/uPnL tick jitter).
+                        # Applies both on equal leverage and when the leader lowers
+                        # nominal leverage mid-trade while keeping isolated collateral.
                         desired_margin = (current_abs * leader_collateral) / abs(
                             master_pos.qty
                         ) + entry_offset
@@ -1351,6 +1356,9 @@ async def _compute_existing_leg_deposit_share(
                             desired_margin = actual_collateral
 
                 raw_delta = desired_margin - actual_collateral
+                sync_min_delta = effective_margin_sync_min_delta(
+                    ctx.margin_sync_min_delta_usdt, actual_collateral
+                )
                 if raw_delta > 0 and ctx.entries_allowed and ctx.master.stream_is_live:
                     budget = (
                         ctx.remaining_margin_budget
@@ -1360,7 +1368,7 @@ async def _compute_existing_leg_deposit_share(
                         )
                     )
                     addable = floor_to_step(min(raw_delta, budget), Decimal("0.01"))
-                    if addable >= ctx.margin_sync_min_delta_usdt:
+                    if addable >= sync_min_delta:
                         target_isolated_margin = actual_collateral + addable
                         if ctx.remaining_margin_budget is not None:
                             ctx.remaining_margin_budget = max(
@@ -1380,7 +1388,7 @@ async def _compute_existing_leg_deposit_share(
                         max(Decimal(0), actual_collateral - safe_target),
                         Decimal("0.01"),
                     )
-                    if reducible >= ctx.margin_sync_min_delta_usdt:
+                    if reducible >= sync_min_delta:
                         target_isolated_margin = actual_collateral - reducible
 
     # In Deposit Share 1:1 mode we mirror the leader's position rather than flattening
