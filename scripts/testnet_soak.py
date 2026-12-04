@@ -1,12 +1,3 @@
-"""Two-hour signed Aster testnet soak for the Stage 1 corrective gate.
-
-The campaign deliberately trades only a few minimum-size cycles.  Long idle
-periods exercise the real App heartbeat, user stream and periodic reconciliation
-without turning a soak into an unnecessary order-volume test.  A run includes
-one forced listen-key reconnect, one graceful restart and one real SIGKILL of a
-child App followed by stale-heartbeat detection and recovery.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -15,483 +6,215 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
-from hybrid_load_test import (
-    SYMBOL,
-    _audit,
-    _auto_quantity,
-    _cancel_master_order,
-    _classify_journal_health,
-    _cleanup_and_audit_standalone,
-    _clone_real_accounts,
-    _compute_trigger_price,
-    _follower_protection_complete,
-    _live_mark_price,
-    _observer_poll_interval,
-    _position,
-    _preflight,
-    _snap_down,
-    _submit_master_order,
-    _wait_follower_state_with_recovery,
-    _wait_until,
-)
+_SCRIPTS = Path(__file__).resolve().parent
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
 
-from copytradeaster.app import App
-from copytradeaster.aster.trading_api import PlaceOrderRequest
-from copytradeaster.config import Settings
-from copytradeaster.domain.models import PosSide, Side
-from copytradeaster.storage.database import Database
-from copytradeaster.storage.repositories import SettingsRepo
+import _campaign_helpers as _ch  # noqa: E402
+import _common as _cm  # noqa: E402
+import hybrid_load_test as _hl  # noqa: E402
+
+from copytradeaster.app import App  # noqa: E402
+from copytradeaster.config import Settings  # noqa: E402
+from copytradeaster.domain.models import Side  # noqa: E402
+from copytradeaster.storage.database import Database  # noqa: E402
+from copytradeaster.storage.repositories import SettingsRepo  # noqa: E402
 
 MIN_ACCEPTED_DURATION_S = 2 * 60 * 60
-DEFAULT_CYCLES = 6
-DEFAULT_STOP_PCT = Decimal("0.04")
-DEFAULT_MOVED_STOP_PCT = Decimal("0.035")
-DEFAULT_TP_PCT = Decimal("0.04")
-DEFAULT_MOVED_TP_PCT = Decimal("0.035")
-DEFAULT_TIMEOUT_S = 90.0
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="two-hour signed Stage 1 testnet soak")
-    parser.add_argument("--source-db", type=Path, default=None)
-    parser.add_argument("--run-db", type=Path, default=None)
-    parser.add_argument("--report", type=Path, default=None)
-    parser.add_argument("--symbol", type=str, default=SYMBOL)
-    parser.add_argument("--duration", type=int, default=MIN_ACCEPTED_DURATION_S)
-    parser.add_argument("--cycles", type=int, default=DEFAULT_CYCLES)
-    parser.add_argument("--quantity", type=Decimal, default=None)
-    parser.add_argument("--stop-pct", type=Decimal, default=DEFAULT_STOP_PCT)
-    parser.add_argument("--moved-stop-pct", type=Decimal, default=DEFAULT_MOVED_STOP_PCT)
-    parser.add_argument("--tp-pct", type=Decimal, default=DEFAULT_TP_PCT)
-    parser.add_argument("--moved-tp-pct", type=Decimal, default=DEFAULT_MOVED_TP_PCT)
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
-    parser.add_argument("--max-followers", type=int, default=None)
-    return parser
+    p = _ch.add_campaign_args(
+        argparse.ArgumentParser(description="two-hour signed Stage 1 testnet soak"),
+        cycles=6,
+        timeout=90.0,
+        stop_pct=Decimal("0.04"),
+    )
+    p.add_argument("--duration", type=int, default=MIN_ACCEPTED_DURATION_S)
+    for flag, val in (
+        ("--moved-stop-pct", "0.035"),
+        ("--tp-pct", "0.04"),
+        ("--moved-tp-pct", "0.035"),
+    ):
+        p.add_argument(flag, type=Decimal, default=Decimal(val))
+    return p
 
 
 def _new_app(cfg: Settings) -> App:
     app = App(cfg)
-    # Durable journal + the JSON report are the evidence. Console notifications
-    # add noise during a long unattended run and are not part of the contract.
     app.coordinator._on_notify = None
     return app
 
 
-async def _follower_qty(app: App, *, symbol: str) -> dict[str, Decimal]:
-    result: dict[str, Decimal] = {}
-    for fr in app.followers:
-        positions = await fr.client.position_risk(fr.account_id, symbol)
-        result[fr.account_id] = sum(
-            (abs(position.position_amt) for position in positions if position.position_amt != 0),
-            Decimal(0),
-        )
-    return result
-
-
-async def _slot_matches_follower(
-    fr,
-    *,
-    symbol: str,
-    stop_price: Decimal,
-    tp_price: Decimal | None,
-) -> bool:
-    positions, orders = await asyncio.gather(
-        fr.client.position_risk(fr.account_id, symbol),
-        fr.client.open_orders(fr.account_id, symbol),
-    )
-    legs = [position for position in positions if position.position_amt != 0]
-    if len(legs) != 1:
+async def _slot_matches(fr, sym: str, stop_p: Decimal, tp_p: Decimal | None) -> bool:
+    poss, orders = await _ch._fetch_state(fr, sym)
+    if sum(1 for p in poss if p.position_amt != 0) != 1:
         return False
-    bot_orders = [order for order in orders if order.client_order_id.startswith("ct")]
-    stops = [order for order in bot_orders if order.type in {"STOP_MARKET", "STOP"}]
-    tps = [order for order in bot_orders if order.type in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}]
-    if len(stops) != 1 or stops[0].stop_price != stop_price:
+    bot = [o for o in orders if o.client_order_id.startswith("ct")]
+    stops = [o for o in bot if o.type in {"STOP_MARKET", "STOP"}]
+    tps = [o for o in bot if o.type in {"TAKE_PROFIT_MARKET", "TAKE_PROFIT"}]
+    if len(stops) != 1 or stops[0].stop_price != stop_p:
         return False
-    if tp_price is None:
-        return not tps
-    return len(tps) == 1 and tps[0].stop_price == tp_price
+    return not tps if tp_p is None else (len(tps) == 1 and tps[0].stop_price == tp_p)
 
 
-async def _slots_match(
-    app: App,
-    *,
-    symbol: str,
-    stop_price: Decimal,
-    tp_price: Decimal | None,
-) -> bool:
-    for fr in app.followers:
-        if not await _slot_matches_follower(
-            fr, symbol=symbol, stop_price=stop_price, tp_price=tp_price
-        ):
-            return False
-    return True
-
-
-async def _wait_slots_match(
-    app: App,
-    *,
-    symbol: str,
-    stop_price: Decimal,
-    tp_price: Decimal | None,
-    timeout: float,
-    description: str,
-    interval: float,
-) -> None:
-    """Poll only unmatched followers until all match, then confirm once authoritatively."""
-    matched: set[str] = set()
+async def _poll_followers(
+    app: App, check_one: Callable, timeout: float, desc: str, iv: float, *, reverify: bool = False
+) -> dict[str, Any]:
+    obs: dict[str, Any] = {}
     polls = 0
 
-    async def _check() -> bool:
+    async def _step() -> bool:
         nonlocal polls
         polls += 1
-        pending = [fr for fr in app.followers if fr.account_id not in matched]
-        for fr in pending:
-            if await _slot_matches_follower(
-                fr, symbol=symbol, stop_price=stop_price, tp_price=tp_price
-            ):
-                matched.add(fr.account_id)
-        if len(matched) < len(app.followers):
+        for fr in (f for f in app.followers if f.account_id not in obs):
+            ok, val = await check_one(fr)
+            if ok:
+                obs[fr.account_id] = val
+        if len(obs) < len(app.followers):
             return False
-        if polls == 1 or await _slots_match(
-            app, symbol=symbol, stop_price=stop_price, tp_price=tp_price
-        ):
+        if not reverify or polls == 1 or all([(await check_one(f))[0] for f in app.followers]):
             return True
-        matched.clear()
+        obs.clear()
         return False
 
-    await _wait_until(_check, timeout, description, interval=interval)
+    await _ch.wait_until(_step, timeout, desc, interval=iv)
+    return obs
 
 
-def _retry_stats() -> dict[str, int]:
-    return {
-        "unknown_outcomes": 0,
-        "resolved_by_query": 0,
-        "resolved_by_position": 0,
-        "partial_residuals": 0,
-        "percent_price_retries": 0,
-        "retries": 0,
-        "authoritative_recoveries": 0,
-    }
+async def _cycle(app: App, cyc: int, sym: str, args: argparse.Namespace) -> dict:
+    main, timeout = app.master_client, args.timeout
+    flt, _mark, qty, hedge, ps = await _ch.prepare_symbol(main, sym, args.quantity)
+    half = _cm.snap_down(qty / 2, flt.step_size)
+    if qty < flt.min_qty or half < flt.min_qty:
+        raise RuntimeError(f"quantity {qty} cannot execute the resize phase on {sym}")
+    stats, stamp, t0 = _ch.empty_retry_stats(), time.time_ns(), time.monotonic()
+    iv = _hl._observer_poll_interval(len(app.followers))
 
+    async def send(
+        side: Side, kind: str, q: Decimal, tag: str, ro: bool = False, stop_p: Decimal | None = None
+    ) -> str:
+        req = _cm.order_req(sym, side, kind, q, ps, f"soak-{tag}-{cyc}-{stamp}", ro, stop_p)
+        return await _ch.submit_master_order(main, req, stats)
 
-async def _cycle(
-    app: App,
-    cycle: int,
-    *,
-    symbol: str,
-    requested_quantity: Decimal | None,
-    stop_pct: Decimal,
-    moved_stop_pct: Decimal,
-    tp_pct: Decimal,
-    moved_tp_pct: Decimal,
-    timeout: float = DEFAULT_TIMEOUT_S,
-) -> dict:
-    main = app.master_client
-    filters = (await main.exchange_info(force=True)).tradable_filters()[symbol]
-    live_mark = await _live_mark_price(main, symbol)
-    quantity = (
-        _snap_down(requested_quantity, filters.step_size)
-        if requested_quantity is not None
-        else _auto_quantity(filters, live_mark)
-    )
-    half = _snap_down(quantity / 2, filters.step_size)
-    if quantity < filters.min_qty or half < filters.min_qty:
-        raise RuntimeError(f"quantity {quantity} cannot execute the resize phase on {symbol}")
-    hedge = await main.get_position_mode("main")
-    position_side = PosSide.LONG if hedge else PosSide.BOTH
-    stats = _retry_stats()
-    stamp = time.time_ns()
-    started = time.monotonic()
-
-    await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.BUY,
-            type="MARKET",
-            quantity=quantity,
-            position_side=position_side,
-            new_order_resp_type="RESULT",
-            new_client_order_id=f"soak-open-{cycle}-{stamp}"[:36],
-        ),
-        stats,
-    )
-    position = (
-        await _wait_until(
-            lambda: _position(main, "main", symbol=symbol),
-            timeout,
-            f"soak master open {cycle}",
+    async def wait_fol(w_open: bool, w_prot: bool, desc: str) -> None:
+        await _hl._wait_follower_state_with_recovery(
+            app,
+            main,
+            want_open=w_open,
+            want_protection=w_prot,
+            timeout=timeout,
+            description=f"soak {desc} {cyc}",
+            retry_stats=stats,
+            symbol=sym,
         )
-    )[0]
-    ref_price = position.mark_price if position.mark_price > 0 else position.entry_price
-    stop_price = _compute_trigger_price(ref_price, filters.tick_size, direction=-1, pct=stop_pct)
-    stop_coid = await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.SELL,
-            type="STOP_MARKET",
-            quantity=abs(position.position_amt),
-            stop_price=stop_price,
-            reduce_only=not hedge,
-            position_side=position_side,
-            working_type="MARK_PRICE",
-            new_client_order_id=f"soak-stop-{cycle}-{stamp}"[:36],
-        ),
-        stats,
+
+    async def wait_slots(sp: Decimal, tp: Decimal | None, desc: str) -> None:
+        async def _one(fr) -> tuple[bool, bool]:
+            ok = await _slot_matches(fr, sym, sp, tp)
+            return ok, ok
+
+        await _poll_followers(app, _one, timeout, f"soak {desc} {cyc}", iv, reverify=True)
+
+    async def wait_qty(pred: Callable[[str, Decimal], bool], desc: str) -> dict[str, Decimal]:
+        async def _one(fr) -> tuple[bool, Decimal]:
+            rows = await fr.client.position_risk(fr.account_id, sym)
+            q = sum((abs(p.position_amt) for p in rows if p.position_amt != 0), Decimal(0))
+            return pred(fr.account_id, q), q
+
+        return await _poll_followers(app, _one, timeout, f"soak {desc} {cyc}", iv)
+
+    async def ensure_prot(stage: str) -> None:
+        if not await _ch.follower_protection_complete(app, sym):
+            raise RuntimeError(f"incomplete protection after {stage}, soak cycle {cyc}")
+
+    await send(Side.BUY, "MARKET", qty, "open")
+    pos = (await _ch.wait_until(lambda: _ch.position(main, "main", sym), timeout, f"open {cyc}"))[0]
+    ref = pos.mark_price if pos.mark_price > 0 else pos.entry_price
+    stop_p = _ch.compute_trigger_price(ref, flt.tick_size, -1, args.stop_pct)
+    stop_coid = await send(
+        Side.SELL, "STOP_MARKET", abs(pos.position_amt), "stop", not hedge, stop_p
     )
-    poll_interval = _observer_poll_interval(len(app.followers))
-    await _wait_follower_state_with_recovery(
-        app,
-        main,
-        want_open=True,
-        want_protection=True,
-        timeout=timeout,
-        description=f"soak follower entry {cycle}",
-        retry_stats=stats,
-        symbol=symbol,
+    await wait_fol(True, True, "follower entry")
+    await wait_slots(stop_p, None, "initial stop")
+    init_q = await wait_qty(lambda _a, _q: True, "init qty")
+
+    await send(Side.SELL, "MARKET", half, "reduce", not hedge)
+    red_q = await wait_qty(lambda a, q: 0 < q < init_q[a], "reduce")
+    await ensure_prot("reduce")
+    await send(Side.BUY, "MARKET", half, "grow")
+    await wait_qty(lambda a, q: q > red_q[a], "grow")
+    await ensure_prot("grow")
+
+    async def move(
+        kind: str,
+        old_p: Decimal,
+        pct: Decimal,
+        d: int,
+        old_id: str,
+        tag: str,
+        sp: Decimal,
+        tp: Decimal | None,
+    ) -> tuple[Decimal, str]:
+        cand = _ch.compute_trigger_price(ref, flt.tick_size, d, pct)
+        tgt = cand if cand != old_p else _cm.snap_down(old_p - flt.tick_size * d, flt.tick_size)
+        coid = await send(Side.SELL, kind, qty, tag, not hedge, tgt)
+        await _ch.cancel_master_order(main, sym, old_id, stats)
+        await wait_slots(*((tgt, tp) if kind == "STOP_MARKET" else (sp, tgt)), f"moved {tag}")
+        return tgt, coid
+
+    moved_s, new_s = await move(
+        "STOP_MARKET", stop_p, args.moved_stop_pct, -1, stop_coid, "stop2", stop_p, None
     )
-    await _wait_slots_match(
-        app,
-        symbol=symbol,
-        stop_price=stop_price,
-        tp_price=None,
-        timeout=timeout,
-        description=f"soak initial stop slots {cycle}",
-        interval=poll_interval,
-    )
-    initial_qty = await _follower_qty(app, symbol=symbol)
-
-    await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.SELL,
-            type="MARKET",
-            quantity=half,
-            reduce_only=not hedge,
-            position_side=position_side,
-            new_order_resp_type="RESULT",
-            new_client_order_id=f"soak-reduce-{cycle}-{stamp}"[:36],
-        ),
-        stats,
-    )
-
-    reduced_matched: set[str] = set()
-    reduced_qty: dict[str, Decimal] = {}
-
-    async def reduced() -> bool:
-        pending = [fr for fr in app.followers if fr.account_id not in reduced_matched]
-        for fr in pending:
-            positions = await fr.client.position_risk(fr.account_id, symbol)
-            qty = sum(
-                (abs(p.position_amt) for p in positions if p.position_amt != 0),
-                Decimal(0),
-            )
-            if Decimal(0) < qty < initial_qty[fr.account_id]:
-                reduced_matched.add(fr.account_id)
-                reduced_qty[fr.account_id] = qty
-        return len(reduced_matched) == len(app.followers)
-
-    await _wait_until(reduced, timeout, f"soak follower reduce {cycle}", interval=poll_interval)
-    if not await _follower_protection_complete(app, symbol=symbol):
-        raise RuntimeError(f"incomplete protection after reduce, soak cycle {cycle}")
-
-    await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.BUY,
-            type="MARKET",
-            quantity=half,
-            position_side=position_side,
-            new_order_resp_type="RESULT",
-            new_client_order_id=f"soak-grow-{cycle}-{stamp}"[:36],
-        ),
-        stats,
+    tp_p = _ch.compute_trigger_price(ref, flt.tick_size, 1, args.tp_pct)
+    tp_coid = await send(Side.SELL, "TAKE_PROFIT_MARKET", qty, "tp", not hedge, tp_p)
+    await wait_slots(moved_s, tp_p, "initial TP")
+    _, new_tp = await move(
+        "TAKE_PROFIT_MARKET", tp_p, args.moved_tp_pct, 1, tp_coid, "tp2", moved_s, tp_p
     )
 
-    grown_matched: set[str] = set()
-
-    async def grown() -> bool:
-        pending = [fr for fr in app.followers if fr.account_id not in grown_matched]
-        for fr in pending:
-            positions = await fr.client.position_risk(fr.account_id, symbol)
-            qty = sum(
-                (abs(p.position_amt) for p in positions if p.position_amt != 0),
-                Decimal(0),
-            )
-            if qty > reduced_qty[fr.account_id]:
-                grown_matched.add(fr.account_id)
-        return len(grown_matched) == len(app.followers)
-
-    await _wait_until(grown, timeout, f"soak follower grow {cycle}", interval=poll_interval)
-    if not await _follower_protection_complete(app, symbol=symbol):
-        raise RuntimeError(f"incomplete protection after grow, soak cycle {cycle}")
-
-    moved_stop = _compute_trigger_price(
-        ref_price, filters.tick_size, direction=-1, pct=moved_stop_pct
-    )
-    if moved_stop == stop_price:
-        moved_stop = _snap_down(stop_price + filters.tick_size, filters.tick_size)
-    new_stop_coid = await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.SELL,
-            type="STOP_MARKET",
-            quantity=quantity,
-            stop_price=moved_stop,
-            reduce_only=not hedge,
-            position_side=position_side,
-            working_type="MARK_PRICE",
-            new_client_order_id=f"soak-stop2-{cycle}-{stamp}"[:36],
-        ),
-        stats,
-    )
-    await _cancel_master_order(main, symbol, stop_coid, stats)
-    await _wait_slots_match(
-        app,
-        symbol=symbol,
-        stop_price=moved_stop,
-        tp_price=None,
-        timeout=timeout,
-        description=f"soak moved stop {cycle}",
-        interval=poll_interval,
-    )
-
-    tp_price = _compute_trigger_price(ref_price, filters.tick_size, direction=1, pct=tp_pct)
-    tp_coid = await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.SELL,
-            type="TAKE_PROFIT_MARKET",
-            quantity=quantity,
-            stop_price=tp_price,
-            reduce_only=not hedge,
-            position_side=position_side,
-            working_type="MARK_PRICE",
-            new_client_order_id=f"soak-tp-{cycle}-{stamp}"[:36],
-        ),
-        stats,
-    )
-    await _wait_slots_match(
-        app,
-        symbol=symbol,
-        stop_price=moved_stop,
-        tp_price=tp_price,
-        timeout=timeout,
-        description=f"soak initial TP {cycle}",
-        interval=poll_interval,
-    )
-
-    moved_tp = _compute_trigger_price(ref_price, filters.tick_size, direction=1, pct=moved_tp_pct)
-    if moved_tp == tp_price:
-        moved_tp = _snap_down(tp_price - filters.tick_size, filters.tick_size)
-    new_tp_coid = await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.SELL,
-            type="TAKE_PROFIT_MARKET",
-            quantity=quantity,
-            stop_price=moved_tp,
-            reduce_only=not hedge,
-            position_side=position_side,
-            working_type="MARK_PRICE",
-            new_client_order_id=f"soak-tp2-{cycle}-{stamp}"[:36],
-        ),
-        stats,
-    )
-    await _cancel_master_order(main, symbol, tp_coid, stats)
-    await _wait_slots_match(
-        app,
-        symbol=symbol,
-        stop_price=moved_stop,
-        tp_price=moved_tp,
-        timeout=timeout,
-        description=f"soak moved TP {cycle}",
-        interval=poll_interval,
-    )
-
-    await _cancel_master_order(main, symbol, new_stop_coid, stats)
-    await _cancel_master_order(main, symbol, new_tp_coid, stats)
-    position = (await _position(main, "main", symbol=symbol))[0]
-    await _submit_master_order(
-        main,
-        PlaceOrderRequest(
-            symbol=symbol,
-            side=Side.SELL,
-            type="MARKET",
-            quantity=abs(position.position_amt),
-            reduce_only=not hedge,
-            position_side=position_side,
-            new_order_resp_type="RESULT",
-            new_client_order_id=f"soak-close-{cycle}-{stamp}"[:36],
-        ),
-        stats,
-    )
-    await _wait_follower_state_with_recovery(
-        app,
-        main,
-        want_open=False,
-        want_protection=False,
-        timeout=timeout,
-        description=f"soak follower flat {cycle}",
-        retry_stats=stats,
-        symbol=symbol,
-    )
+    await _ch.cancel_master_order(main, sym, new_s, stats)
+    await _ch.cancel_master_order(main, sym, new_tp, stats)
+    pos = (await _ch.position(main, "main", sym))[0]
+    await send(Side.SELL, "MARKET", abs(pos.position_amt), "close", not hedge)
+    await wait_fol(False, False, "follower flat")
     return {
-        "cycle": cycle,
-        "symbol": symbol,
-        "quantity": str(quantity),
-        "elapsed_s": round(time.monotonic() - started, 3),
+        "cycle": cyc,
+        "symbol": sym,
+        "quantity": str(qty),
+        "elapsed_s": round(time.monotonic() - t0, 3),
         "master_retry_stats": stats,
     }
 
 
-async def _flags(db_path: Path) -> dict[str, str | None]:
-    db = Database(db_path)
-    await db.connect()
-    try:
-        repo = SettingsRepo(db)
-        return {
-            key: await repo.get_flag(key)
-            for key in ("runtime_id", "heartbeat_at", "ready", "degraded_active")
-        }
-    finally:
-        await db.close()
+async def _kill_and_recover(cfg: Settings, sym: str, timeout: float) -> dict:
+    async def read_flags() -> dict[str, str | None]:
+        db = Database(cfg.db_path)
+        await db.connect()
+        try:
+            r = SettingsRepo(db)
+            return {
+                k: await r.get_flag(k)
+                for k in ("runtime_id", "heartbeat_at", "ready", "degraded_active")
+            }
+        finally:
+            await db.close()
 
-
-async def _wait_child_ready(db_path: Path, timeout: float = 90.0) -> dict[str, str | None]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        state = await _flags(db_path)
-        heartbeat = int(state["heartbeat_at"] or 0)
-        if state["ready"] == "true" and int(time.time() * 1000) - heartbeat < 15_000:
-            return state
-        await asyncio.sleep(1)
-    raise TimeoutError("child App did not become READY")
-
-
-async def _kill_and_recover(cfg: Settings, *, symbol: str, timeout: float) -> dict:
-    env = os.environ.copy()
-    env.update(
-        {
-            "CT_DB_PATH": str(cfg.db_path.resolve()),
-            "CT_LOG_LEVEL": "WARNING",
-            "CT_POSITION_MODE": cfg.position_mode,
-            "CT_MAX_FOLLOWERS": str(cfg.max_followers),
-            # pydantic-settings decodes complex env values as JSON before the
-            # field validator runs.
-            "CT_FOLLOWER_SNAPSHOT_SYMBOLS": json.dumps([symbol]),
-        }
-    )
+    env = {
+        **os.environ,
+        "CT_DB_PATH": str(cfg.db_path.resolve()),
+        "CT_LOG_LEVEL": "WARNING",
+        "CT_POSITION_MODE": cfg.position_mode,
+        "CT_MAX_FOLLOWERS": str(cfg.max_followers),
+        # pydantic-settings decodes list env values as JSON before field validation.
+        "CT_FOLLOWER_SNAPSHOT_SYMBOLS": json.dumps([sym]),
+    }
     child = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
@@ -502,29 +225,35 @@ async def _kill_and_recover(cfg: Settings, *, symbol: str, timeout: float) -> di
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        ready_state = await _wait_child_ready(cfg.db_path, timeout=max(90.0, timeout))
+
+        async def _ready():
+            st = await read_flags()
+            ok = (
+                st["ready"] == "true"
+                and int(time.time() * 1000) - int(st["heartbeat_at"] or 0) < 15_000
+            )
+            return st if ok else None
+
+        ready = await _ch.wait_until(_ready, max(90.0, timeout), "child App READY", interval=1.0)
     except Exception as exc:
         if child.returncode is None:
             child.kill()
-        _stdout, stderr = await child.communicate()
-        detail = stderr.decode(errors="replace")[-1000:] if stderr else ""
-        raise RuntimeError(f"child App failed to become READY: {detail}") from exc
-    child.kill()  # real SIGKILL: no App.stop(), READY remains persisted until stale
-    return_code = await child.wait()
-    stale_after_s = max(2 * cfg.reconcile_interval_s, 30) + 2
-    await asyncio.sleep(stale_after_s)
-    stale_state = await _flags(cfg.db_path)
-    heartbeat = int(stale_state["heartbeat_at"] or 0)
-    heartbeat_age_ms = int(time.time() * 1000) - heartbeat
-    if stale_state["ready"] != "true" or heartbeat_age_ms <= stale_after_s * 1000:
+        _, err = await child.communicate()
         raise RuntimeError(
-            f"SIGKILL stale-heartbeat proof failed: state={stale_state}, age={heartbeat_age_ms}"
-        )
+            f"child App failed: {(err or b'').decode(errors='replace')[-1000:]}"
+        ) from exc
+    child.kill()
+    rc, stale_s = await child.wait(), max(2 * cfg.reconcile_interval_s, 30) + 2
+    await asyncio.sleep(stale_s)
+    stale = await read_flags()
+    age_ms = int(time.time() * 1000) - int(stale["heartbeat_at"] or 0)
+    if stale["ready"] != "true" or age_ms <= stale_s * 1000:
+        raise RuntimeError(f"SIGKILL stale-heartbeat proof failed: state={stale}, age={age_ms}")
     return {
-        "child_ready": ready_state,
-        "return_code": return_code,
-        "stale_state": stale_state,
-        "heartbeat_age_ms": heartbeat_age_ms,
+        "child_ready": ready,
+        "return_code": rc,
+        "stale_state": stale,
+        "heartbeat_age_ms": age_ms,
     }
 
 
@@ -535,187 +264,122 @@ async def run(args: argparse.Namespace) -> dict:
         raise ValueError("duration must be positive and cycles must be >= 2")
     if args.quantity is not None and args.quantity <= 0:
         raise ValueError("quantity must be positive")
-    cfg = Settings()
-    if not cfg.is_testnet or cfg.allow_mainnet:
-        raise RuntimeError(
-            "soak is restricted to Aster testnet REST and WS URLs "
-            f"(rest={cfg.rest_base_url!r}, allow_mainnet={cfg.allow_mainnet!r})"
-        )
-    symbol = args.symbol.upper().strip()
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    source_db = args.source_db or cfg.db_path
-    run_db = args.run_db or Path("data") / f"testnet-soak-{stamp}.sqlite3"
-    report_path = args.report or run_db.with_suffix(".json")
-    await _clone_real_accounts(cfg, source_db, run_db)
-    original_modes = await _preflight(cfg, run_db)
-    update: dict[str, object] = {
+    cfg = _cm.require_testnet(Settings(), "testnet_soak.py")
+    sym, run_db, report_path = _ch.campaign_paths(args, "testnet-soak")
+    await _hl._clone_real_accounts(cfg, args.source_db or cfg.db_path, run_db)
+    modes = await _ch.preflight(cfg, run_db)
+    upd: dict[str, object] = {
         "db_path": run_db,
         "log_level": "WARNING",
-        "follower_snapshot_symbols": [symbol],
+        "follower_snapshot_symbols": [sym],
     }
     if args.max_followers is not None:
-        update["max_followers"] = args.max_followers
-    run_cfg = cfg.model_copy(update=update)
+        upd["max_followers"] = args.max_followers
+    run_cfg = cfg.model_copy(update=upd)
 
     app: App | None = _new_app(run_cfg)
-    started_at = datetime.now(UTC)
-    started_mono = time.monotonic()
-    events: list[dict] = []
-    cycles: list[dict] = []
-    audits: list[dict] = []
-    cleanup: dict = {"errors": ["not-run"]}
-    result: dict = {}
+    t_wall, t0 = datetime.now(UTC), time.monotonic()
+    events, cycles, audits = [], [], []
+    result: dict = {
+        "started_at": t_wall.isoformat(),
+        "symbol": sym,
+        "duration_requested_s": args.duration,
+        "run_db": str(run_db),
+        "cycles": cycles,
+        "events": events,
+        "periodic_flat_audits": audits,
+    }
     try:
         await app.start()
         events.append({"event": "initial-ready", "at_s": 0})
-        cycle_offsets = [args.duration * index / args.cycles for index in range(args.cycles)]
-        reconnect_at = args.duration * 0.27
-        restart_at = args.duration * 0.45
-        kill_at = args.duration * 0.65
-        next_audit = 300.0
-        cycle_index = 0
-        reconnect_done = restart_done = kill_done = False
+        offsets = [args.duration * i / args.cycles for i in range(args.cycles)]
+        rec_at, rst_at, kill_at = args.duration * 0.27, args.duration * 0.45, args.duration * 0.65
+        next_audit, cidx, done = 300.0, 0, set()
+
+        async def restart(
+            cur: App | None, after_stop: Callable | None = None
+        ) -> tuple[App, object]:
+            if cur is not None:
+                await cur.stop()
+            extra = await after_stop() if after_stop is not None else None
+            fresh = _new_app(run_cfg)
+            await fresh.start()
+            return fresh, extra
 
         while True:
-            elapsed = time.monotonic() - started_mono
-            if cycle_index < args.cycles and elapsed >= cycle_offsets[cycle_index]:
-                cycle = await _cycle(
-                    app,
-                    cycle_index + 1,
-                    symbol=symbol,
-                    requested_quantity=args.quantity,
-                    stop_pct=args.stop_pct,
-                    moved_stop_pct=args.moved_stop_pct,
-                    tp_pct=args.tp_pct,
-                    moved_tp_pct=args.moved_tp_pct,
-                    timeout=args.timeout,
-                )
-                cycle["campaign_at_s"] = round(time.monotonic() - started_mono, 3)
-                cycles.append(cycle)
-                cycle_index += 1
-                print(json.dumps({"soak_cycle": cycle}, sort_keys=True), flush=True)
+            el = time.monotonic() - t0
+            if cidx < args.cycles and el >= offsets[cidx]:
+                cyc = await _cycle(app, cidx + 1, sym, args)
+                cyc["campaign_at_s"] = round(time.monotonic() - t0, 3)
+                cycles.append(cyc)
+                cidx += 1
+                print(json.dumps({"soak_cycle": cyc}, sort_keys=True), flush=True)
                 continue
-            if not reconnect_done and elapsed >= reconnect_at:
-                before = app._stream_reconnect_count
+            if "rec" not in done and el >= rec_at:
+                old = app._stream_reconnect_count
                 await app.master_client.close_listen_key("main")
-
-                async def reconnected(current_app=app, old_count=before) -> bool:
-                    return current_app._stream_reconnect_count > old_count
-
-                await _wait_until(
-                    reconnected,
+                await _ch.wait_until(
+                    lambda a=app, o=old: asyncio.sleep(0, result=a._stream_reconnect_count > o),
                     max(90.0, args.timeout),
                     "soak forced reconnect",
                 )
-                reconnect_done = True
-                events.append({"event": "forced-reconnect", "at_s": round(elapsed, 3)})
+                done.add("rec")
+                events.append({"event": "forced-reconnect", "at_s": round(el, 3)})
                 continue
-            if not restart_done and elapsed >= restart_at:
-                await app.stop()
-                app = _new_app(run_cfg)
-                await app.start()
-                restart_done = True
-                events.append({"event": "graceful-restart", "at_s": round(elapsed, 3)})
+            if "rst" not in done and el >= rst_at:
+                app, _ = await restart(app)
+                done.add("rst")
+                events.append({"event": "graceful-restart", "at_s": round(el, 3)})
                 continue
-            if not kill_done and elapsed >= kill_at:
-                await app.stop()
-                app = None
-                crash = await _kill_and_recover(run_cfg, symbol=symbol, timeout=args.timeout)
-                app = _new_app(run_cfg)
-                await app.start()
-                kill_done = True
-                events.append(
-                    {"event": "sigkill-recovery", "at_s": round(elapsed, 3), "proof": crash}
+            if "kill" not in done and el >= kill_at:
+                cur, app = app, None
+                app, crash = await restart(
+                    cur, lambda: _kill_and_recover(run_cfg, sym, args.timeout)
                 )
+                done.add("kill")
+                events.append({"event": "sigkill-recovery", "at_s": round(el, 3), "proof": crash})
                 continue
-            if elapsed >= next_audit:
-                audit = await _audit(app)
-                dirty = {
-                    account_id: state
-                    for account_id, state in audit.items()
-                    if state["positions"] or state["open_orders"]
-                }
-                if dirty:
+            if el >= next_audit:
+                audit = await _ch.audit_app(app)
+                if dirty := {a: s for a, s in audit.items() if s["positions"] or s["open_orders"]}:
                     raise RuntimeError(f"idle soak audit is not flat/order-free: {dirty}")
-                audits.append({"at_s": round(elapsed, 3), "accounts": len(audit)})
-                next_audit = elapsed + 300
-            if elapsed >= args.duration and cycle_index == args.cycles:
+                audits.append({"at_s": round(el, 3), "accounts": len(audit)})
+                next_audit = el + 300
+            if el >= args.duration and cidx == args.cycles:
                 break
-            await asyncio.sleep(min(10.0, max(args.duration - elapsed, 0.1)))
+            await asyncio.sleep(min(10.0, max(args.duration - el, 0.1)))
 
-        final_audit = await _audit(app)
-        journal_health = await _classify_journal_health(app.db)
-        if any(state["positions"] or state["open_orders"] for state in final_audit.values()):
-            raise RuntimeError(f"final soak audit is dirty: {final_audit}")
-        if journal_health["in_flight_count"] or journal_health["unhealed_failure_count"]:
-            raise RuntimeError(
-                "final soak journal has in-flight or unhealed failures: "
-                f"in_flight={journal_health['in_flight_count']}, "
-                f"unhealed={journal_health['unhealed_failure_count']}, "
-                f"healed={journal_health['healed_failure_count']}"
-            )
-        result = {
-            "started_at": started_at.isoformat(),
-            "finished_at": datetime.now(UTC).isoformat(),
-            "symbol": symbol,
-            "duration_requested_s": args.duration,
-            "duration_actual_s": round(time.monotonic() - started_mono, 3),
-            "accepted_two_hour_duration": args.duration >= MIN_ACCEPTED_DURATION_S,
-            "max_followers_effective": run_cfg.max_followers,
-            "run_db": str(run_db),
-            "followers": [fr.account_id for fr in app.followers],
-            "cycles": cycles,
-            "events": events,
-            "periodic_flat_audits": audits,
-            "stream_connect_count_final_runtime": app._stream_connect_count,
-            "stream_reconnect_count_final_runtime": app._stream_reconnect_count,
-            "ingest_dropped_final_runtime": app._ingest_dropped,
-            "metrics": app.metrics.snapshot(),
-            "command_counts_before_cleanup": journal_health["status_counts"],
-            "journal_health": journal_health,
-            "in_flight_before_cleanup": journal_health["in_flight_count"],
-            "audit_before_cleanup": final_audit,
-        }
+        health, final_audit = await _ch.check_final_clean(app, "final soak")
+        result.update(
+            accepted_two_hour_duration=args.duration >= MIN_ACCEPTED_DURATION_S,
+            max_followers_effective=run_cfg.max_followers,
+            followers=[f.account_id for f in app.followers],
+            stream_connect_count_final_runtime=app._stream_connect_count,
+            stream_reconnect_count_final_runtime=app._stream_reconnect_count,
+            ingest_dropped_final_runtime=app._ingest_dropped,
+            command_counts_before_cleanup=health["status_counts"],
+            journal_health=health,
+            in_flight_before_cleanup=health["in_flight_count"],
+            audit_before_cleanup=final_audit,
+        )
     except Exception as exc:
-        result = {
-            "started_at": started_at.isoformat(),
-            "finished_at": datetime.now(UTC).isoformat(),
-            "symbol": symbol,
-            "duration_requested_s": args.duration,
-            "duration_actual_s": round(time.monotonic() - started_mono, 3),
-            "run_db": str(run_db),
-            "cycles": cycles,
-            "events": events,
-            "periodic_flat_audits": audits,
-            "metrics": app.metrics.snapshot() if app is not None else None,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
+        result["error"] = f"{type(exc).__name__}: {exc}"
         raise
     finally:
-        stop_errors: list[str] = []
+        result["finished_at"] = datetime.now(UTC).isoformat()
+        result["duration_actual_s"] = round(time.monotonic() - t0, 3)
+        result["metrics"] = app.metrics.snapshot() if app is not None else None
+        stop_err: list[str] = []
         if app is not None:
             try:
                 await app.stop()
-            except Exception as exc:  # noqa: BLE001 - still run standalone cleanup
-                stop_errors.append(f"app.stop: {exc}")
-        cleanup, audit_after = await _cleanup_and_audit_standalone(
-            run_cfg,
-            run_db,
-            original_modes,
-            shadow_errors=stop_errors,
+            except Exception as exc:
+                stop_err.append(f"app.stop: {exc}")
+        await _ch.finalize_campaign(
+            run_cfg, run_db, modes, report_path, result, shadow_errors=stop_err
         )
-        result["cleanup"] = cleanup
-        result["audit_after_cleanup"] = audit_after
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     return result
 
 
-async def _main() -> int:
-    result = await run(_parser().parse_args())
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if not result.get("cleanup", {}).get("errors") else 1
-
-
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(_main()))
+    raise SystemExit(asyncio.run(_ch.run_campaign_cli(_parser(), run)))
