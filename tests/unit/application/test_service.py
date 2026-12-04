@@ -1,47 +1,29 @@
+"""Unit tests for UserApplicationService authorization, controls, risk, reads, and audits."""
+
 from __future__ import annotations
 
 import inspect
 import time
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
-from pathlib import Path
+from decimal import Decimal as D
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 import copytradeaster.application.service as service_module
-from copytradeaster.application.models import (
-    AccessRequestStatus,
-    ApplicationProtocol,
-    AsterState,
-    AuthorizationError,
-    Confirmation,
-    ConfirmationAction,
-    ConfirmationExpiredError,
-    CopyState,
-    DirectCredentialsInput,
-    GlobalEmergencyActiveError,
-    GlobalPauseActiveError,
-    OnboardingApplicationError,
-    PermissionsState,
-    PositionProtectionState,
-    PositionSide,
-    RiskUpdateInput,
-    ServiceUnavailableError,
-    StaleOperationError,
-    StatusReason,
-    StatusRemediation,
-    StatusState,
-    SystemState,
-    UserRole,
-    ValidationError,
-)
+from copytradeaster.application import models as m
 from copytradeaster.application.service import UserApplicationService
 from copytradeaster.aster.trading_api import AsterError
-from copytradeaster.domain.models import RiskPolicy
+from copytradeaster.domain.models import (
+    PositionKey,
+    PositionState,
+    PosSide,
+    ProtectiveOrder,
+    RiskPolicy,
+    Side,
+)
 from copytradeaster.onboarding.errors import OnboardingError, OnboardingErrorCode
-from copytradeaster.onboarding.models import DirectOnboardingResult
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.events import EventRepository
 from copytradeaster.storage.history import HistoryScope
@@ -53,744 +35,333 @@ from copytradeaster.storage.repositories import (
     SettingsRepo,
     TelegramUserRepo,
 )
+from tests.conftest import FakeClock
+from tests.support import FakeOnboarding, make_agent_validation
+from tests.support import FakeRuntime as FakeRuntime
+
+U1, U2, U3, U4, U5 = ("0x" + c * 40 for c in "12345")
+PRESETS = (D("0.01"), D("0.02"), D("0.03"), D("0.05"))
+SCOPE = HistoryScope("tg-7", "testnet")
+BTC_KEY = PositionKey("BTCUSDT", PosSide.BOTH)
+A, C, S, P = m.ConfirmationAction, m.CopyState, m.StatusState, m.PermissionsState
+R, M, SYS, PP = m.StatusReason, m.StatusRemediation, m.SystemState, m.PositionProtectionState
 
 
-class FakeRegistry:
-    def __init__(self, account_ids: set[str]):
-        self.account_ids = set(account_ids)
-
-    def get(self, account_id: str):
-        return object() if account_id in self.account_ids else None
+def _creds(u: str = U1, s: str = U2, k: str = "private-key-value") -> m.DirectCredentialsInput:
+    return m.DirectCredentialsInput(u, s, k)
 
 
-class FakeCredentials:
-    def identity(self, account_id: str):
-        return SimpleNamespace(signer="0x2222222222222222222222222222222222222222")
+def _val(**ov: Any) -> AgentValidation:
+    base: dict[str, Any] = {
+        "signer": U2,
+        "expired_ms": 2_000_000_000_000,
+        "ip_whitelist": "127.0.0.1/32",
+        "checked_at": "2026-08-23T12:00:00+00:00",
+    }
+    res = make_agent_validation(**(base | ov))
+    assert isinstance(res, AgentValidation)
+    return res
 
 
-class FakeOnboarding:
-    def __init__(self):
-        self.connected = []
-        self.replaced = []
-        self.events = []
-        self.fail_replace = False
-
-    async def onboard(self, request):
-        self.connected.append(request)
-        return DirectOnboardingResult(
-            account_id=f"tg-{request.telegram_user_id}",
-            masked_user_address="0x1111…1111",
-            masked_signer_address="0x2222…2222",
-            position_mode="ONE_WAY",
-            balance_assets=(),
-            position_count=0,
-            available_usdt=Decimal(0),
-            paused=True,
-        )
-
-    async def preflight(self, request):
-        self.events.append("preflight")
-        return SimpleNamespace(request=request)
-
-    async def replace(self, request, *, preflight):
-        self.events.append("replace")
-        self.replaced.append(request)
-        if self.fail_replace:
-            raise RuntimeError("replace failed")
-        return DirectOnboardingResult(
-            account_id=f"tg-{request.telegram_user_id}",
-            masked_user_address="0x1111…1111",
-            masked_signer_address="0x2222…2222",
-            position_mode="ONE_WAY",
-            balance_assets=(),
-            position_count=0,
-            available_usdt=Decimal(0),
-            paused=True,
-        )
+def _prot(**ov: Any) -> ProtectiveOrder:
+    g = ov.get
+    return ProtectiveOrder(
+        g("coid", "stop-coid"),
+        g("order_id", 1),
+        g("otype", "STOP_MARKET"),
+        g("side", Side.SELL),
+        g("stop_price", D("59000.0")),
+        g("reduce_only", True),
+        g("close_position", False),
+        "CONTRACT_PRICE",
+        g("orig_qty", D("0.002")),
+    )
 
 
-class FakeLifecycle:
-    def __init__(self, runtime):
-        self.runtime = runtime
-        self.safe = True
-        self.published = []
-        self.unpublished = False
-
-    async def assert_safe_to_remove(self):
-        self.runtime.events.append("safe")
-        if not self.safe:
-            raise RuntimeError("account is not safe")
-
-    async def publish_replacement(self, replacement):
-        self.runtime.events.append("publish")
-        self.published.append(replacement)
-
-    async def unpublish_after_commit(self):
-        self.runtime.events.append("unpublish")
-        self.unpublished = True
+def _pos(
+    key: PositionKey = BTC_KEY,
+    qty: D = D("0.002"),
+    entry: D = D("60000.0"),
+    mark: D = D("61000.0"),
+    liq: D = D("50000.0"),
+    lev: int = 200,
+    stop: ProtectiveOrder | None = None,
+    tp: ProtectiveOrder | None = None,
+    upnl: D = D("0"),
+) -> PositionState:
+    return PositionState(key, qty, entry, lev, mark, liq, stop, tp, unrealized_profit=upnl)
 
 
-class FakeEmergencyController:
-    def __init__(self):
-        self.account_calls = []
-        self.global_calls = []
-        self.success = True
-
-    async def emergency_account(self, account_id, *, operation_id=None):
-        self.account_calls.append((account_id, operation_id))
-        return SimpleNamespace(success=self.success)
-
-    async def emergency_global(self, account_ids, *, operation_id=None):
-        self.global_calls.append((tuple(account_ids), operation_id))
-        return SimpleNamespace(success=self.success)
+def _chk_risk(dto: Any, expected: D) -> None:
+    assert dto.risk_percent == expected and dto.min == D("0.005") and dto.max == D("0.05")
+    assert (
+        dto.step == D("0.005") and dto.presets == PRESETS and dto.risk_base == "available_balance"
+    )
+    assert not hasattr(dto, "max_leverage") and not hasattr(dto, "max_entry_deviation_pct")
 
 
-class FakeRuntime:
-    def __init__(self, db: Database):
-        self.db = db
-        self.testnet = True
-        self.ready = True
-        self.settings = SettingsRepo(db)
-        self.follower_registry = FakeRegistry({"tg-7"})
-        self.credentials = FakeCredentials()
-        self.actions: list[tuple] = []
-        self.master_has_open_positions = False
-        self.disconnect_called = False
-        self.emergency_controller = FakeEmergencyController()
-        self.lifecycle = FakeLifecycle(self)
-        self.fail_resume = False
-        self.fail_resume_safety = None
-        self.permission_refresh_calls = 0
-        self.permission_refresh_error = None
-        self.events: list[str] = []
-        self.admission_open = True
-        self.control_report_success = True
-        self.permission_override = False
-        self.account_version_value = "credentials-v1"
-        self.recover_runtime = False
-
-    async def snapshot_follower(self, account_id: str):
-        self.actions.append(("snapshot", account_id))
-        return {"positions": {}, "open_orders": []}
-
-    async def cached_snapshot(self, account_id: str):
-        self.actions.append(("cached_snapshot", account_id))
-        return {"positions": {}, "open_orders": []}
-
-    async def refresh_snapshot(self, account_id: str):
-        self.actions.append(("refresh_snapshot", account_id))
-        return {"positions": {}, "open_orders": []}
-
-    async def is_account_registered(self, account_id: str):
-        return self.follower_registry.get(account_id) is not None
-
-    async def account_version(self, account_id: str):
-        del account_id
-        return self.account_version_value
-
-    async def recover_account_runtime(
-        self, account_id: str, user_address: str, signer_address: str
-    ):
-        self.actions.append(("recover_runtime", account_id, user_address, signer_address))
-        if not self.recover_runtime:
-            return False
-        self.follower_registry.account_ids.add(account_id)
-        return True
-
-    async def validate_resume_safety(self, account_id: str, snapshot):
-        self.actions.append(("resume_safety", account_id))
-        if self.fail_resume_safety is not None:
-            raise self.fail_resume_safety
-
-    async def refresh_agent_permission(self, account_id: str):
-        self.permission_refresh_calls += 1
-        if self.permission_refresh_error is not None:
-            raise self.permission_refresh_error
-        return AgentValidation(
-            signer_address="0x2222222222222222222222222222222222222222",
-            can_read=True,
-            can_perp_trade=True,
-            can_withdraw=False,
-            expired_ms=2_000_000_000_000,
-            ip_whitelist="127.0.0.1/32",
-            status="VALID",
-            checked_at="2026-08-23T12:00:00+00:00",
-        )
-
-    async def permission_override_allowed(self, account_id: str):
-        return self.permission_override
-
-    async def reconcile_follower(self, account_id: str):
-        self.actions.append(("reconcile", account_id))
-
-    async def pause_account(self, account_id: str):
-        self.actions.append(("pause", account_id))
-
-    async def resume_account(self, account_id: str):
-        self.actions.append(("resume", account_id))
-        if self.fail_resume:
-            raise RuntimeError("resume failed")
-
-    async def pause_entries(self, timeout_s: float = 5.0):
-        self.actions.append(("pause_entries",))
-        self.admission_open = True
-
-    async def resume_entries(self):
-        self.actions.append(("resume_entries",))
-        self.admission_open = True
-
-    async def reopen_entries_while_paused(self):
-        self.actions.append(("reopen_entries_while_paused",))
-        self.admission_open = True
-
-    async def reconcile_account(self, account_id: str):
-        self.actions.append(("reconcile_account", account_id))
-
-    async def reconcile_all(self):
-        self.actions.append(("reconcile_all",))
-
-    async def emergency_account(self, account_id: str, operation_id: str):
-        self.actions.append(("emergency", account_id, operation_id))
-
-    async def emergency_all(self, operation_id: str):
-        self.actions.append(("global_emergency", operation_id))
-
-    async def disconnect_account(self, account_id: str):
-        self.disconnect_called = True
-        self.actions.append(("disconnect", account_id))
-        await self.db.execute_write("UPDATE accounts SET enabled=0 WHERE id=?", (account_id,))
-
-    def follower_lifecycle(self, account_id: str):
-        return self._lifecycle_context()
-
-    @asynccontextmanager
-    async def _lifecycle_context(self):
-        yield self.lifecycle
-
-    async def commit_disconnect(self, account_id: str):
-        self.disconnect_called = True
-        self.actions.append(("disconnect", account_id))
-        await self.db.execute_write("UPDATE accounts SET enabled=0 WHERE id=?", (account_id,))
-        await self.db.execute_write(
-            "UPDATE copy_settings SET enabled=0, allow_new_entries=0 WHERE account_id=?",
-            (account_id,),
-        )
-
-    async def build_replacement_runtime(self, account_id, request, preflight):
-        return object()
+def _msgs(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records]
 
 
-class Clock:
-    def __init__(self):
-        self.value = datetime(2026, 8, 23, 12, 0, tzinfo=UTC)
+def _has(msgs: list[str], *needles: str) -> bool:
+    return any(all(n in msg for n in needles) for msg in msgs)
 
-    def __call__(self):
-        return self.value
+
+async def _do_confirm(svc: UserApplicationService, uid: int, act: m.ConfirmationAction) -> Any:
+    return await svc.confirm_action(uid, await svc.begin_confirmation(uid, act))
+
+
+async def _assert_paused_pol(db: Database) -> None:
+    pol = await SettingsRepo(db).get_policy("tg-7")
+    assert pol is not None and pol.allow_new_entries is False
+
+
+async def _rec(
+    events: EventRepository,
+    kind: str,
+    ts: int,
+    facts: dict[str, str],
+    key: str,
+    ref: str | None = "ref-1",
+) -> None:
+    await events.record(
+        SCOPE,
+        kind=kind,
+        occurred_at=ts,
+        recorded_at=ts,
+        facts=facts,
+        dedup_key=key,
+        trade_ref=ref,
+        notify_eligible=False,
+    )
 
 
 @pytest.fixture
-async def environment(tmp_path: Path):
-    db = Database(tmp_path / "application.sqlite3")
-    await db.connect()
-    await db.migrate()
-    await AccountRepo(db).upsert(
-        "tg-7",
-        "follower",
-        "tg-7",
-        "0x1111111111111111111111111111111111111111",
-    )
-    await TelegramUserRepo(db).upsert(7, 700, account_id="tg-7")
-    await TelegramUserRepo(db).upsert(99, 990, role="ADMIN")
-    await TelegramUserRepo(db).upsert(100, 1000, role="ADMIN")
-    await SettingsRepo(db).upsert_policy(
-        RiskPolicy(
-            risk_percent=Decimal("0.01"),
-            max_leverage=3,
-            max_entry_deviation_pct=Decimal("0.02"),
-            enabled=True,
-            allow_new_entries=False,
-        ),
-        "tg-7",
-    )
-    now = datetime(2026, 8, 23, 11, 59, tzinfo=UTC).isoformat()
-    await AgentValidationRepo(db).upsert(
-        "tg-7",
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at=now,
-    )
+async def environment(db: Database):
+    await AccountRepo(db).upsert("tg-7", "follower", "tg-7", U1)
+    users = TelegramUserRepo(db)
+    await users.upsert(7, 700, account_id="tg-7")
+    await users.upsert(99, 990, role="ADMIN")
+    await users.upsert(100, 1000, role="ADMIN")
     settings = SettingsRepo(db)
-    await settings.set_flag("ready", "true")
-    await settings.set_flag("allow_new_entries", "true")
-    runtime = FakeRuntime(db)
-    onboarding = FakeOnboarding()
-    clock = Clock()
-    service = UserApplicationService(
-        runtime,
-        admin_ids=[100],
-        onboarding=onboarding,
-        emergency_controller=runtime.emergency_controller,
-        clock=clock,
+    await settings.upsert_policy(
+        RiskPolicy(D("0.01"), 3, D("0.02"), enabled=True, allow_new_entries=False), "tg-7"
     )
-    yield db, runtime, onboarding, clock, service
-    await db.close()
-
-
-async def test_authorization_is_private_numeric_and_env_admin_authoritative(environment):
-    _, _, _, _, service = environment
-
-    allowed = await service.authorize(7, 700, "private")
-    assert allowed.allowed and allowed.role is UserRole.USER
-    assert not (await service.authorize(7, 701, "private")).allowed
-    assert not (await service.authorize(7, 700, "group")).allowed
-    assert not (await service.authorize(True, 700, "private")).allowed
-    assert not (await service.authorize(99, 990, "private")).allowed
-
-    admin = await service.authorize(100, 1000, "private")
-    assert admin.allowed and admin.role is UserRole.ADMIN
-    assert not (await service.authorize(100, 1001, "private")).allowed
-    assert not (await service.authorize(100, 1000, "group")).allowed
-
-    with pytest.raises(AuthorizationError):
-        await service.dashboard(99)
-
-
-async def test_access_request_is_durable_and_env_admin_approval_opens_menu_access(environment):
-    _, _, _, _, service = environment
-
-    assert await service.access_request(8) is None
-    pending = await service.submit_access_request(
-        8,
-        800,
-        username="bad-name",
-        display_name="  Second\n Account  ",
+    t0 = datetime(2026, 8, 23, 11, 59, tzinfo=UTC).isoformat()
+    await AgentValidationRepo(db).upsert("tg-7", validation=_val(checked_at=t0))
+    await settings.set_flags({"ready": "true", "allow_new_entries": "true"})
+    rt, onb, clk = FakeRuntime(db), FakeOnboarding(), FakeClock()
+    svc = UserApplicationService(
+        rt, admin_ids=[100], onboarding=onb, emergency_controller=rt.emergency_controller, clock=clk
     )
-    duplicate = await service.submit_access_request(
-        8,
-        800,
-        username="ignored",
-        display_name="Ignored",
+    return db, rt, onb, clk, svc
+
+
+async def test_authorization_is_private_numeric_and_env_admin_authoritative(environment) -> None:
+    _, _, _, _, svc = environment
+    allowed = await svc.authorize(7, 700, "private")
+    assert allowed.allowed and allowed.role is m.UserRole.USER
+    for u, cid, ct in (
+        (7, 701, "private"),
+        (7, 700, "group"),
+        (True, 700, "private"),
+        (99, 990, "private"),
+    ):
+        assert not (await svc.authorize(u, cid, ct)).allowed
+    admin = await svc.authorize(100, 1000, "private")
+    assert admin.allowed and admin.role is m.UserRole.ADMIN
+    assert not (await svc.authorize(100, 1001, "private")).allowed
+    assert not (await svc.authorize(100, 1000, "group")).allowed
+    with pytest.raises(m.AuthorizationError):
+        await svc.dashboard(99)
+
+
+async def test_access_request_is_durable_and_env_admin_approval_opens_menu_access(
+    environment,
+) -> None:
+    _, _, _, _, svc = environment
+    assert await svc.access_request(8) is None
+    pending = await svc.submit_access_request(
+        8, 800, username="bad-name", display_name="  Second\n Account  "
     )
-    dashboard = await service.admin_dashboard(100)
-    page = await service.admin_access_requests(100)
+    dup = await svc.submit_access_request(8, 800, username="ignored", display_name="Ignored")
+    assert pending.status is m.AccessRequestStatus.PENDING and pending.created
+    assert dup.request_id == pending.request_id and not dup.created
+    assert pending.username is None and pending.display_name == "Second Account"
+    assert (await svc.admin_dashboard(100)).pending_access_requests == 1
+    assert (await svc.admin_access_requests(100)).items == (pending,)
+    with pytest.raises(m.AuthorizationError):
+        await svc.admin_decide_access(99, pending.request_id, approve=True)
 
-    assert pending.status is AccessRequestStatus.PENDING
-    assert pending.created
-    assert duplicate.request_id == pending.request_id
-    assert not duplicate.created
-    assert pending.username is None
-    assert pending.display_name == "Second Account"
-    assert dashboard.pending_access_requests == 1
-    assert page.items == (pending,)
-    with pytest.raises(AuthorizationError):
-        await service.admin_decide_access(99, pending.request_id, approve=True)
-
-    approved = await service.admin_decide_access(100, pending.request_id, approve=True)
-    repeated = await service.admin_decide_access(100, pending.request_id, approve=False)
-    context = await service.authorize(8, 800, "private")
-
-    assert approved.status is AccessRequestStatus.APPROVED
-    assert approved.decision_changed
-    assert repeated.status is AccessRequestStatus.APPROVED
-    assert not repeated.decision_changed
-    assert context.allowed and context.role is UserRole.USER
-    assert (await service.admin_dashboard(100)).pending_access_requests == 0
+    app = await svc.admin_decide_access(100, pending.request_id, approve=True)
+    rep = await svc.admin_decide_access(100, pending.request_id, approve=False)
+    assert app.status is m.AccessRequestStatus.APPROVED and app.decision_changed
+    assert rep.status is m.AccessRequestStatus.APPROVED and not rep.decision_changed
+    ctx = await svc.authorize(8, 800, "private")
+    assert ctx.allowed and ctx.role is m.UserRole.USER
+    assert (await svc.admin_dashboard(100)).pending_access_requests == 0
 
 
-async def test_dashboard_status_risk_activity_and_notifications_are_safe(environment):
-    db, runtime, _, _, service = environment
-    await EventRepository(db).record(
-        HistoryScope("tg-7", "testnet"),
-        kind="POSITION_OPENED",
-        occurred_at=1_700_000_000_000,
-        recorded_at=1_700_000_000_000,
-        facts={
-            "symbol": "BTCUSDT",
-            "side": "LONG",
-            "entry_qty": "0.016",
-            "entry_price": "62400",
-        },
-        dedup_key="evt:dashboard:opened",
-        trade_ref="ref-1",
-        notify_eligible=False,
+async def test_dashboard_status_risk_activity_and_notifications_are_safe(environment) -> None:
+    db, rt, _, _, svc = environment
+    facts = {"symbol": "BTCUSDT", "side": "LONG", "entry_qty": "0.016", "entry_price": "62400"}
+    await _rec(
+        EventRepository(db), "POSITION_OPENED", 1_700_000_000_000, facts, "evt:dashboard:opened"
     )
     await NotificationOutboxRepo(db).enqueue(
-        "event-1",
-        7,
-        700,
-        "status",
-        "INFO",
-        "safe text",
-        account_id="tg-7",
+        "event-1", 7, 700, "status", "INFO", "safe text", account_id="tg-7"
     )
 
-    dashboard = await service.dashboard(7)
-    assert dashboard.copy_state is CopyState.PAUSED
-    assert dashboard.account_masked != "0x1111111111111111111111111111111111111111"
-    assert dashboard.signer_masked == "0x2222…2222"
-    assert dashboard.risk_percent == Decimal("0.01")
+    dash = await svc.dashboard(7)
+    assert dash.copy_state is C.PAUSED and dash.account_masked != U1
+    assert dash.signer_masked == "0x2222…2222" and dash.risk_percent == D("0.01")
 
-    status = await service.status(7, refresh=True)
-    assert status.positions_count == 0
-    assert status.state is StatusState.READY
-    assert status.aster_state is AsterState.OK
-    assert status.permissions_state is PermissionsState.VALID
-    assert status.reason is StatusReason.NONE
-    assert status.remediation is None
-    assert any(action[0] == "refresh_snapshot" for action in runtime.actions)
+    st = await svc.status(7, refresh=True)
+    assert st.positions_count == 0 and st.state is S.READY and st.aster_state is m.AsterState.OK
+    assert st.permissions_state is P.VALID and st.reason is R.NONE and st.remediation is None
+    assert any(a[0] == "refresh_snapshot" for a in rt.actions)
 
-    risk = await service.risk(7)
-    assert risk.risk_percent == Decimal("0.01")
-    assert risk.min == Decimal("0.005")
-    assert risk.max == Decimal("0.05")
-    assert risk.step == Decimal("0.005")
-    assert risk.presets == (
-        Decimal("0.01"),
-        Decimal("0.02"),
-        Decimal("0.03"),
-        Decimal("0.05"),
+    _chk_risk(await svc.risk(7), D("0.01"))
+    act = await svc.activity(7)
+    it = act.items[0]
+    assert it.title.splitlines()[0] == "Открыта BTCUSDT · LONG" and it.category.value == "trade"
+    assert it.status.value == "completed" and it.remediation is None and act.filter.value == "all"
+    assert "never-display" not in it.title
+    notif = await svc.notification_settings(7)
+    assert notif.pending == 1 and notif.last_delivery_at is None
+
+
+async def test_positions_service_mapping_and_safety_checks(environment) -> None:
+    _, rt, _, _, svc = environment
+    btc_stop = _prot(coid="btc-stop-coid", order_id=12345, close_position=True, orig_qty=D(0))
+    btc_tp = _prot(
+        coid="btc-tp-coid",
+        order_id=12346,
+        otype="TAKE_PROFIT_MARKET",
+        stop_price=D("65000.0"),
+        close_position=True,
+        orig_qty=D(0),
     )
-    assert risk.risk_base == "available_balance"
-    assert not hasattr(risk, "max_leverage")
-    assert not hasattr(risk, "max_entry_deviation_pct")
-    activity = await service.activity(7)
-    assert activity.items[0].title.splitlines()[0] == "Открыта BTCUSDT · LONG"
-    assert activity.items[0].category.value == "trade"
-    assert activity.items[0].status.value == "completed"
-    assert activity.items[0].remediation is None
-    assert activity.filter.value == "all"
-    assert "never-display" not in activity.items[0].title
-
-    notifications = await service.notification_settings(7)
-    assert notifications.pending == 1
-    assert notifications.last_delivery_at is None
-
-
-async def test_positions_service_mapping_and_safety_checks(environment):
-    db, runtime, _, _, service = environment
-    from copytradeaster.domain.models import (
-        PositionKey,
-        PositionState,
-        PosSide,
-        ProtectiveOrder,
-        Side,
-    )
-
-    # Mock snapshot with a variety of positions:
-    # 1. ONE_WAY BTC LONG with valid stop and TP
-    btc_key = PositionKey(symbol="BTCUSDT", pos_side=PosSide.BOTH)
-    btc_pos = PositionState(
-        key=btc_key,
-        qty=Decimal("0.002"),
-        entry_price=Decimal("60000.0"),
-        mark_price=Decimal("61000.0"),
-        liquidation_price=Decimal("50000.0"),
-        leverage=200,
-        stop=ProtectiveOrder(
-            client_order_id="btc-stop-coid",
-            order_id=12345,
-            type="STOP_MARKET",
-            side=Side.SELL,
-            stop_price=Decimal("59000.0"),
-            reduce_only=True,
-            close_position=True,
-            working_type="CONTRACT_PRICE",
-            orig_qty=Decimal("0"),
-        ),
-        take_profit=ProtectiveOrder(
-            client_order_id="btc-tp-coid",
-            order_id=12346,
-            type="TAKE_PROFIT_MARKET",
-            side=Side.SELL,
-            stop_price=Decimal("65000.0"),
-            reduce_only=True,
-            close_position=True,
-            working_type="CONTRACT_PRICE",
-            orig_qty=Decimal("0"),
-        ),
-        unrealized_profit=Decimal("2.0"),
-    )
-
-    # 2. HEDGE ETH SHORT with missing stop
-    eth_key = PositionKey(symbol="ETHUSDT", pos_side=PosSide.SHORT)
-    eth_pos = PositionState(
-        key=eth_key,
-        qty=Decimal("0.05"),
-        entry_price=Decimal("3000.0"),
-        mark_price=Decimal("2950.0"),
-        liquidation_price=Decimal("3500.0"),
-        leverage=100,
-        stop=None,
-        take_profit=None,
-        unrealized_profit=Decimal("2.5"),
-    )
-
-    # 3. SOL with qty=0 (should be excluded)
-    sol_key = PositionKey(symbol="SOLUSDT", pos_side=PosSide.LONG)
-    sol_pos = PositionState(
-        key=sol_key,
-        qty=Decimal("0.0"),
-        entry_price=Decimal("150.0"),
-        mark_price=Decimal("150.0"),
-        liquidation_price=Decimal("0.0"),
-        leverage=50,
-    )
-
-    mock_snapshot = {
-        "positions": {btc_key: btc_pos, eth_key: eth_pos, sol_key: sol_pos},
+    eth_k, sol_k = PositionKey("ETHUSDT", PosSide.SHORT), PositionKey("SOLUSDT", PosSide.LONG)
+    snap = {
+        "positions": {
+            BTC_KEY: _pos(BTC_KEY, stop=btc_stop, tp=btc_tp, upnl=D("2.0")),
+            eth_k: _pos(
+                eth_k, D("0.05"), D("3000.0"), D("2950.0"), D("3500.0"), 100, upnl=D("2.5")
+            ),
+            sol_k: _pos(sol_k, D("0.0"), D("150.0"), D("150.0"), D("0.0"), 50),
+        },
         "open_orders": [],
     }
-    runtime.refresh_snapshot = lambda account_id: mock_snapshot
-    runtime.cached_snapshot = lambda account_id: mock_snapshot
+    rt.refresh_snapshot = rt.cached_snapshot = lambda _aid: snap
 
-    res = await service.positions(7, refresh=True)
-    assert res.count == 2
-    assert len(res.positions) == 2
-
-    # Sorted by symbol: BTCUSDT, ETHUSDT
-    btc_dto = res.positions[0]
-    assert btc_dto.symbol == "BTCUSDT"
-    assert btc_dto.side == PositionSide.LONG
-    assert btc_dto.qty == Decimal("0.002")
-    assert btc_dto.entry_price == Decimal("60000.0")
-    assert btc_dto.mark_price == Decimal("61000.0")
-    assert btc_dto.unrealized_profit == Decimal("2.0")
-    assert btc_dto.leverage == 200
-    assert btc_dto.protection_state == PositionProtectionState.PROTECTED
-    assert btc_dto.stop_price == Decimal("59000.0")
-    assert btc_dto.take_profit_price == Decimal("65000.0")
-    # Distance = |61000 - 59000| = 2000, per unit loss = 2000 * 1.001 = 2002.
-    # Risk = 0.002 * 2002 = 4.004
-    assert btc_dto.risk_to_stop_usdt == Decimal("4.004")
-
-    # Raw secrets/identifiers check
-    raw_str = repr(res)
-    assert "btc-stop-coid" not in raw_str
-    assert "12345" not in raw_str
-    assert "tg-7" not in raw_str
-
-    eth_dto = res.positions[1]
-    assert eth_dto.symbol == "ETHUSDT"
-    assert eth_dto.side == PositionSide.SHORT
-    assert eth_dto.protection_state == PositionProtectionState.MISSING_STOP
-    assert eth_dto.risk_to_stop_usdt is None
-
-
-async def test_positions_freshness_ttl_and_refresh_failure_fallback(environment):
-    """Fresh / expired TTL / refresh-failure fallback coverage for positions().
-
-    - A refresh read (fresh capture) is not stale and may expose risk.
-    - The same cached snapshot served after the TTL window must flip stale
-      and suppress risk_to_stop_usdt even while the system stays READY.
-    - A failed refresh falls back to the cached snapshot as stale data with
-      risk_to_stop_usdt=None and a human-readable message.
-    """
-    from datetime import timedelta
-
-    from copytradeaster.domain.models import (
-        PositionKey,
-        PositionState,
-        PosSide,
-        ProtectiveOrder,
-        Side,
+    res = await svc.positions(7, refresh=True)
+    assert res.count == 2 and len(res.positions) == 2
+    btc, eth = res.positions
+    assert btc.symbol == "BTCUSDT" and btc.side == m.PositionSide.LONG and btc.qty == D("0.002")
+    assert btc.entry_price == D("60000.0") and btc.mark_price == D("61000.0")
+    assert (
+        btc.unrealized_profit == D("2.0")
+        and btc.leverage == 200
+        and btc.protection_state == PP.PROTECTED
     )
+    assert btc.stop_price == D("59000.0") and btc.take_profit_price == D("65000.0")
+    assert btc.risk_to_stop_usdt == D("4.004")
+    raw = repr(res)
+    assert all(tok not in raw for tok in ("btc-stop-coid", "12345", "tg-7"))
+    assert eth.symbol == "ETHUSDT" and eth.side == m.PositionSide.SHORT
+    assert eth.protection_state == PP.MISSING_STOP and eth.risk_to_stop_usdt is None
 
-    _, runtime, _, clock, service = environment
 
-    btc_key = PositionKey(symbol="BTCUSDT", pos_side=PosSide.BOTH)
-    btc_pos = PositionState(
-        key=btc_key,
-        qty=Decimal("0.002"),
-        entry_price=Decimal("60000.0"),
-        mark_price=Decimal("61000.0"),
-        liquidation_price=Decimal("50000.0"),
-        leverage=200,
-        stop=ProtectiveOrder(
-            client_order_id="btc-stop-coid",
-            order_id=12345,
-            type="STOP_MARKET",
-            side=Side.SELL,
-            stop_price=Decimal("59000.0"),
-            reduce_only=True,
-            close_position=True,
-            working_type="CONTRACT_PRICE",
-            orig_qty=Decimal("0"),
-        ),
-        unrealized_profit=Decimal("2.0"),
-    )
-    mock_snapshot = {"positions": {btc_key: btc_pos}, "open_orders": []}
+async def test_positions_freshness_ttl_and_refresh_failure_fallback(environment) -> None:
+    _, rt, _, clk, svc = environment
+    stop = _prot(coid="btc-stop-coid", order_id=12345, close_position=True, orig_qty=D(0))
+    st: dict[str, Any] = {
+        "snap": {
+            "positions": {BTC_KEY: _pos(BTC_KEY, stop=stop, upnl=D("2.0"))},
+            "open_orders": [],
+        },
+        "at": None,
+    }
 
-    state: dict[str, object] = {"snapshot": mock_snapshot, "captured_at": None}
+    async def refresh_snap(_aid: str) -> Any:
+        st["at"] = clk()
+        return st["snap"], st["at"]
 
-    async def refresh_snapshot(account_id):
-        del account_id
-        captured = clock()
-        state["captured_at"] = captured
-        return state["snapshot"], captured
+    async def cached_snap(_aid: str) -> Any:
+        return st["snap"], st["at"]
 
-    async def cached_snapshot(account_id):
-        del account_id
-        return (state["snapshot"], state["captured_at"])
+    rt.refresh_snapshot, rt.cached_snapshot = refresh_snap, cached_snap
+    fresh = await svc.positions(7, refresh=True)
+    assert fresh.is_stale is False and fresh.positions[0].risk_to_stop_usdt == D("4.004")
 
-    runtime.refresh_snapshot = refresh_snapshot
-    runtime.cached_snapshot = cached_snapshot
+    clk.advance(45)
+    exp = await svc.positions(7, refresh=False)
+    assert exp.is_stale is True and exp.snapshot_captured_at is not None
+    assert exp.positions[0].risk_to_stop_usdt is None
 
-    # Fresh: refresh returns a just-captured snapshot.
-    fresh = await service.positions(7, refresh=True)
-    assert fresh.is_stale is False
-    assert fresh.positions[0].risk_to_stop_usdt == Decimal("4.004")
+    clk.advance(-45)
 
-    # Expired: the same cache served past the TTL window must be stale.
-    clock.value = clock.value + timedelta(seconds=45)
-    expired = await service.positions(7, refresh=False)
-    assert expired.is_stale is True
-    assert expired.snapshot_captured_at is not None
-    assert expired.positions[0].risk_to_stop_usdt is None
-
-    # Refresh failure falls back to the cached snapshot as stale with no risk.
-    clock.value = clock.value - timedelta(seconds=45)
-
-    async def failing_refresh(account_id):
-        del account_id
+    async def fail_refresh(_aid: str) -> None:
         raise RuntimeError("aster transport is down")
 
-    runtime.refresh_snapshot = failing_refresh
-    fallback = await service.positions(7, refresh=True)
-    assert fallback.is_stale is True
-    assert fallback.message is not None
-    assert fallback.positions[0].risk_to_stop_usdt is None
-    # The fallback page still exposes the position itself for context.
-    assert fallback.positions[0].symbol == "BTCUSDT"
+    rt.refresh_snapshot = fail_refresh
+    fb = await svc.positions(7, refresh=True)
+    assert fb.is_stale is True and fb.message is not None
+    assert fb.positions[0].risk_to_stop_usdt is None and fb.positions[0].symbol == "BTCUSDT"
 
 
-async def test_positions_stop_validation_strict_side_and_coverage(environment):
-    """Stop orders that do not strictly oppose the position, or carry an
-    invalid quantity for a quantity-based stop, must never be PROTECTED."""
-    from copytradeaster.domain.models import (
-        PositionKey,
-        PositionState,
-        PosSide,
-        ProtectiveOrder,
-        Side,
-    )
-
-    _, runtime, _, _, service = environment
-    btc_key = PositionKey(symbol="BTCUSDT", pos_side=PosSide.BOTH)
-
-    def make_position(stop: ProtectiveOrder) -> PositionState:
-        return PositionState(
-            key=btc_key,
-            qty=Decimal("0.002"),
-            entry_price=Decimal("60000.0"),
-            mark_price=Decimal("61000.0"),
-            liquidation_price=Decimal("50000.0"),
-            leverage=200,
-            stop=stop,
-            unrealized_profit=Decimal("0"),
-        )
-
-    def make_stop(
-        *,
-        side=Side.SELL,
-        reduce_only=True,
-        close_position=False,
-        orig_qty=Decimal("0.002"),
-        stop_price=Decimal("59000.0"),
-    ) -> ProtectiveOrder:
-        return ProtectiveOrder(
-            client_order_id="stop-coid",
-            order_id=1,
-            type="STOP_MARKET",
-            side=side,
-            stop_price=stop_price,
-            reduce_only=reduce_only,
-            close_position=close_position,
-            working_type="CONTRACT_PRICE",
-            orig_qty=orig_qty,
-        )
-
-    # Same-direction stop (LONG protected by a BUY stop) must be UNCONFIRMED.
-    wrong_side = make_position(make_stop(side=Side.BUY))
-
+async def test_positions_stop_validation_strict_side_and_coverage(environment) -> None:
+    _, rt, _, _, svc = environment
     cases = [
-        (wrong_side, PositionProtectionState.UNCONFIRMED),
-        # Quantity-based stop with zero qty: UNCONFIRMED (not full protection).
-        (
-            make_position(make_stop(close_position=False, orig_qty=Decimal("0"))),
-            PositionProtectionState.UNCONFIRMED,
-        ),
-        # Quantity-based stop covering only part of the position: PARTIAL_STOP.
-        (
-            make_position(make_stop(close_position=False, orig_qty=Decimal("0.001"))),
-            PositionProtectionState.PARTIAL_STOP,
-        ),
-        # Quantity-based stop covering the whole position: PROTECTED.
-        (
-            make_position(make_stop(close_position=False, orig_qty=Decimal("0.002"))),
-            PositionProtectionState.PROTECTED,
-        ),
+        (_prot(side=Side.BUY), PP.UNCONFIRMED),
+        (_prot(orig_qty=D("0")), PP.UNCONFIRMED),
+        (_prot(orig_qty=D("0.001")), PP.PARTIAL_STOP),
+        (_prot(orig_qty=D("0.002")), PP.PROTECTED),
     ]
-
-    for position, expected in cases:
-        snap = {"positions": {btc_key: position}, "open_orders": []}
-        runtime.refresh_snapshot = lambda account_id, snap=snap: snap
-        runtime.cached_snapshot = lambda account_id, snap=snap: snap
-        page = await service.positions(7, refresh=True)
-        dto = page.positions[0]
-        assert dto.protection_state is expected, (
-            f"expected {expected}, got {dto.protection_state} for stop={position.stop}"
-        )
-        if expected is not PositionProtectionState.PROTECTED:
+    for stop, expected in cases:
+        snap = {"positions": {BTC_KEY: _pos(BTC_KEY, stop=stop)}, "open_orders": []}
+        rt.refresh_snapshot = rt.cached_snapshot = lambda _aid, s=snap: s
+        dto = (await svc.positions(7, refresh=True)).positions[0]
+        assert dto.protection_state is expected
+        if expected is not PP.PROTECTED:
             assert dto.risk_to_stop_usdt is None
 
 
-async def test_user_views_reflect_global_pause_even_with_active_account_policy(environment):
-    db, _, _, _, service = environment
+async def test_user_views_reflect_global_pause_even_with_active_account_policy(environment) -> None:
+    db, _, _, _, svc = environment
     await SettingsRepo(db).patch_policy("tg-7", allow_new_entries=True)
     await SettingsRepo(db).set_flag("allow_new_entries", "false")
-
-    dashboard = await service.dashboard(7)
-    status = await service.status(7)
-
-    assert dashboard.copy_state is CopyState.PAUSED
-    assert dashboard.message == "global pause is active"
-    assert status.copy_state is CopyState.PAUSED
-
-
-async def test_status_cache_and_refresh_boundaries_are_explicit(environment):
-    _, runtime, _, _, service = environment
-    runtime.actions.clear()
-
-    await service.status(7, refresh=False)
-    assert any(action[0] == "cached_snapshot" for action in runtime.actions)
-    assert not any(action[0] == "refresh_snapshot" for action in runtime.actions)
-    assert runtime.permission_refresh_calls == 0
-
-    await service.status(7, refresh=True)
-    assert any(action[0] == "refresh_snapshot" for action in runtime.actions)
-    assert runtime.permission_refresh_calls == 1
-
-
-async def test_direct_connect_replacement_and_secret_safe_failures(environment):
-    _, _, onboarding, _, service = environment
-    credentials = DirectCredentialsInput(
-        user_address="0x1111111111111111111111111111111111111111",
-        signer_address="0x2222222222222222222222222222222222222222",
-        signer_private_key="private-key-value",
+    dash, st = await svc.dashboard(7), await svc.status(7)
+    assert (
+        dash.copy_state is C.PAUSED
+        and dash.message == "global pause is active"
+        and st.copy_state is C.PAUSED
     )
-    with pytest.raises(ValidationError):
-        await service.connect_direct(7, credentials)
-    assert not onboarding.connected
 
-    result = await service.replace_direct(7, credentials)
-    assert result.paused
-    assert onboarding.replaced[0].signer_private_key == "private-key-value"
-    assert "private-key-value" not in repr(result)
+
+async def test_status_cache_and_refresh_boundaries_are_explicit(environment) -> None:
+    _, rt, _, _, svc = environment
+    rt.actions.clear()
+    await svc.status(7, refresh=False)
+    assert any(a[0] == "cached_snapshot" for a in rt.actions)
+    assert (
+        not any(a[0] == "refresh_snapshot" for a in rt.actions) and rt.permission_refresh_calls == 0
+    )
+    await svc.status(7, refresh=True)
+    assert any(a[0] == "refresh_snapshot" for a in rt.actions) and rt.permission_refresh_calls == 1
+
+
+async def test_direct_connect_replacement_and_secret_safe_failures(environment) -> None:
+    _, _, onb, _, svc = environment
+    creds = _creds()
+    with pytest.raises(m.ValidationError):
+        await svc.connect_direct(7, creds)
+    assert not onb.connected
+    res = await svc.replace_direct(7, creds)
+    assert res.paused and onb.replaced[0].signer_private_key == "private-key-value"
+    assert "private-key-value" not in repr(res)
 
 
 @pytest.mark.parametrize(
@@ -812,981 +383,656 @@ async def test_direct_connect_replacement_and_secret_safe_failures(environment):
         OnboardingErrorCode.ACTIVATION_FAILED,
     ],
 )
-async def test_direct_connect_preserves_typed_onboarding_code_before_commit(environment, code):
-    db, _, onboarding, _, service = environment
+async def test_direct_connect_preserves_typed_onboarding_code_before_commit(
+    environment, code
+) -> None:
+    db, _, onb, _, svc = environment
     await TelegramUserRepo(db).upsert(8, 800, role="USER")
 
-    async def reject(request):
-        del request
+    async def reject(_req: Any) -> None:
         raise OnboardingError(code)
 
-    onboarding.onboard = reject
-    with pytest.raises(OnboardingApplicationError) as exc_info:
-        await service.connect_direct(
-            8,
-            DirectCredentialsInput(
-                "0x3333333333333333333333333333333333333333",
-                "0x4444444444444444444444444444444444444444",
-                "fresh-secret",
-            ),
-        )
-
-    assert exc_info.value.code is code
-    assert onboarding.connected == []
-    assert await AccountRepo(db).get("tg-8") is None
-    assert "fresh-secret" not in repr(exc_info.value)
+    onb.onboard = reject
+    with pytest.raises(m.OnboardingApplicationError) as exc:
+        await svc.connect_direct(8, _creds(U3, U4, "fresh-secret"))
+    assert (
+        exc.value.code is code and onb.connected == [] and await AccountRepo(db).get("tg-8") is None
+    )
+    assert "fresh-secret" not in repr(exc.value)
 
 
-async def test_connect_audit_keeps_typed_rejection_and_credentials_out_of_logs(environment, caplog):
-    db, _, onboarding, _, service = environment
+async def test_connect_audit_keeps_typed_rejection_and_credentials_out_of_logs(
+    environment, caplog
+) -> None:
+    db, _, onb, _, svc = environment
     await TelegramUserRepo(db).upsert(8, 800, role="USER")
-    user_address = "0x3333333333333333333333333333333333333333"
-    signer_address = "0x4444444444444444444444444444444444444444"
     secret = "connect-audit-private-secret"
 
-    async def reject(request):
-        del request
+    async def reject(_req: Any) -> None:
         raise OnboardingError(OnboardingErrorCode.AGENT_NOT_FOUND)
 
-    onboarding.onboard = reject
-    with caplog.at_level("INFO"), pytest.raises(OnboardingApplicationError):
-        await service.connect_direct(
-            8,
-            DirectCredentialsInput(user_address, signer_address, secret),
-        )
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "onboarding_audit event=attempt mode=connect user_id=8 account_id=tg-8" in message
-        and "paused=unknown" in message
-        for message in messages
+    onb.onboard = reject
+    with caplog.at_level("INFO"), pytest.raises(m.OnboardingApplicationError):
+        await svc.connect_direct(8, _creds(U3, U4, secret))
+    msgs = _msgs(caplog)
+    assert _has(
+        msgs,
+        "onboarding_audit event=attempt mode=connect user_id=8 account_id=tg-8",
+        "paused=unknown",
     )
-    assert any(
-        "onboarding_audit event=rejected mode=connect" in message
-        and "category=validation" in message
-        and "code=agent_not_found" in message
-        and "result=rejected" in message
-        and "paused=unknown" in message
-        for message in messages
+    assert _has(
+        msgs,
+        "onboarding_audit event=rejected mode=connect",
+        "category=validation",
+        "code=agent_not_found",
+        "result=rejected",
+        "paused=unknown",
     )
-    joined = "\n".join(messages)
-    assert user_address not in joined
-    assert signer_address not in joined
-    assert secret not in joined
+    joined = "\n".join(msgs)
+    assert all(tok not in joined for tok in (U3, U4, secret))
 
 
-async def test_connect_replace_and_recovery_audits_are_distinct_and_paused(environment, caplog):
-    db, runtime, _, _, service = environment
+async def test_connect_replace_and_recovery_audits_are_distinct_and_paused(
+    environment, caplog
+) -> None:
+    db, rt, _, _, svc = environment
     await TelegramUserRepo(db).upsert(8, 800, role="USER")
-    credentials = DirectCredentialsInput(
-        "0x3333333333333333333333333333333333333333",
-        "0x4444444444444444444444444444444444444444",
-        "fresh-audit-secret",
-    )
-
     with caplog.at_level("INFO"):
-        connected = await service.connect_direct(8, credentials)
-    assert connected.paused is True
-    assert any(
-        "event=success mode=connect" in record.getMessage()
-        and "account_id=tg-8" in record.getMessage()
-        and "paused=true" in record.getMessage()
-        for record in caplog.records
-    )
+        assert (await svc.connect_direct(8, _creds(U3, U4, "fresh-audit-secret"))).paused is True
+    assert _has(_msgs(caplog), "event=success mode=connect", "account_id=tg-8", "paused=true")
 
     caplog.clear()
-    runtime.follower_registry.account_ids.clear()
-    runtime.recover_runtime = True
-    recovery_credentials = DirectCredentialsInput(
-        "0x1111111111111111111111111111111111111111",
-        "0x2222222222222222222222222222222222222222",
-        "recovery-audit-secret",
-    )
+    rt.follower_registry.account_ids.clear()
+    rt.recover_runtime = True
+    rec = _creds(U1, U2, "recovery-audit-secret")
     with caplog.at_level("INFO"):
-        recovered = await service.connect_direct(7, recovery_credentials)
-    assert recovered.paused is True
-    assert any(
-        "event=recovered mode=connect" in record.getMessage()
-        and "result=recovered" in record.getMessage()
-        and "account_id=tg-7" in record.getMessage()
-        and "paused=true" in record.getMessage()
-        for record in caplog.records
+        assert (await svc.connect_direct(7, rec)).paused is True
+    assert _has(
+        _msgs(caplog),
+        "event=recovered mode=connect",
+        "result=recovered",
+        "account_id=tg-7",
+        "paused=true",
     )
 
     caplog.clear()
     with caplog.at_level("INFO"):
-        replaced = await service.replace_direct(7, recovery_credentials)
-    assert replaced.paused is True
-    assert any(
-        "event=attempt mode=replace" in record.getMessage()
-        and "account_id=tg-7" in record.getMessage()
-        and "paused=unknown" in record.getMessage()
-        for record in caplog.records
+        assert (await svc.replace_direct(7, rec)).paused is True
+    msgs = _msgs(caplog)
+    assert _has(msgs, "event=attempt mode=replace", "account_id=tg-7", "paused=unknown")
+    assert _has(msgs, "event=success mode=replace", "account_id=tg-7", "paused=true")
+
+
+async def test_unexpected_onboarding_failure_audit_has_type_without_payload(
+    environment, caplog
+) -> None:
+    _, _, onb, _, svc = environment
+    marker = "exchange raw payload should not be logged"
+
+    async def fail(_req: Any, *, preflight: Any) -> None:
+        raise RuntimeError(marker)
+
+    onb.fail_replace, onb.replace = True, fail
+    with caplog.at_level("INFO"), pytest.raises(m.ServiceUnavailableError):
+        await svc.replace_direct(7, _creds(U1, U2, "unexpected-audit-secret"))
+    msgs = _msgs(caplog)
+    assert _has(
+        msgs,
+        "event=rejected mode=replace",
+        "category=unexpected",
+        "exception_type=RuntimeError",
+        "paused=unknown",
     )
-    assert any(
-        "event=success mode=replace" in record.getMessage()
-        and "account_id=tg-7" in record.getMessage()
-        and "paused=true" in record.getMessage()
-        for record in caplog.records
-    )
+    joined = "\n".join(msgs)
+    assert marker not in joined and "unexpected-audit-secret" not in joined
 
 
-async def test_unexpected_onboarding_failure_audit_has_type_without_payload(environment, caplog):
-    _, _, onboarding, _, service = environment
-    payload_marker = "exchange raw payload should not be logged"
+async def test_replacement_preflight_error_keeps_old_account_and_typed_code(environment) -> None:
+    db, rt, onb, _, svc = environment
 
-    async def fail(request, *, preflight):
-        del request, preflight
-        raise RuntimeError(payload_marker)
-
-    onboarding.fail_replace = True
-    onboarding.replace = fail
-    with caplog.at_level("INFO"), pytest.raises(ServiceUnavailableError):
-        await service.replace_direct(
-            7,
-            DirectCredentialsInput(
-                "0x1111111111111111111111111111111111111111",
-                "0x2222222222222222222222222222222222222222",
-                "unexpected-audit-secret",
-            ),
-        )
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "event=rejected mode=replace" in message
-        and "category=unexpected" in message
-        and "exception_type=RuntimeError" in message
-        and "paused=unknown" in message
-        for message in messages
-    )
-    joined = "\n".join(messages)
-    assert payload_marker not in joined
-    assert "unexpected-audit-secret" not in joined
-
-
-@pytest.mark.asyncio
-async def test_replacement_preflight_error_keeps_old_account_and_typed_code(environment):
-    db, runtime, onboarding, _, service = environment
-
-    async def reject(request):
-        del request
+    async def reject(_req: Any) -> None:
         raise OnboardingError(OnboardingErrorCode.AGENT_NOT_FOUND)
 
-    onboarding.preflight = reject
-    with pytest.raises(OnboardingApplicationError) as exc_info:
-        await service.replace_direct(
-            7,
-            DirectCredentialsInput(
-                "0x1111111111111111111111111111111111111111",
-                "0x2222222222222222222222222222222222222222",
-                "replacement-secret",
-            ),
-        )
-
-    assert exc_info.value.code is OnboardingErrorCode.AGENT_NOT_FOUND
-    account = await AccountRepo(db).get("tg-7")
-    assert account is not None and int(account["enabled"]) == 1
-    assert runtime.events == []
-    assert onboarding.replaced == []
+    onb.preflight = reject
+    with pytest.raises(m.OnboardingApplicationError) as exc:
+        await svc.replace_direct(7, _creds(U1, U2, "replacement-secret"))
+    assert exc.value.code is OnboardingErrorCode.AGENT_NOT_FOUND
+    acc = await AccountRepo(db).get("tg-7")
+    assert acc is not None and int(acc["enabled"]) == 1 and rt.events == [] and onb.replaced == []
 
 
-async def test_direct_connect_recovers_committed_account_without_runtime(environment):
-    _, runtime, onboarding, _, service = environment
-    runtime.follower_registry.account_ids.clear()
-    runtime.recover_runtime = True
-    credentials = DirectCredentialsInput(
-        user_address="0x1111111111111111111111111111111111111111",
-        signer_address="0x2222222222222222222222222222222222222222",
-        signer_private_key="not-recommitted",
-    )
-
-    result = await service.connect_direct(7, credentials)
-
-    assert result.paused is True
-    assert result.message == "account runtime recovered paused"
-    assert not onboarding.connected
-    assert runtime.follower_registry.get("tg-7") is not None
+async def test_direct_connect_recovers_committed_account_without_runtime(environment) -> None:
+    _, rt, onb, _, svc = environment
+    rt.follower_registry.account_ids.clear()
+    rt.recover_runtime = True
+    res = await svc.connect_direct(7, _creds(U1, U2, "not-recommitted"))
+    assert res.paused is True and res.message == "account runtime recovered paused"
+    assert not onb.connected and rt.follower_registry.get("tg-7") is not None
 
 
-async def test_decimal_validation_and_pause_resume_confirmation(environment):
-    _, runtime, _, _, service = environment
-    with pytest.raises(ValidationError):
-        await service.update_risk(
-            7,
-            RiskUpdateInput(risk_percent=0.1),  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValidationError):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("1.1")))
+async def test_decimal_validation_and_pause_resume_confirmation(environment) -> None:
+    _, rt, _, _, svc = environment
+    bad: Any = 0.1
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=bad))
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("1.1")))
 
-    paused = await service.pause(7)
-    assert paused.copy_state is CopyState.PAUSED
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    resumed = await service.confirm_action(7, confirmation)
-    assert resumed.copy_state is CopyState.ACTIVE
-    assert ("reconcile_account", "tg-7") in runtime.actions
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(7, confirmation)
+    assert (await svc.pause(7)).copy_state is C.PAUSED
+    conf = await svc.begin_confirmation(7, A.RESUME)
+    assert (await svc.confirm_action(7, conf)).copy_state is C.ACTIVE
+    assert ("reconcile_account", "tg-7") in rt.actions
+    with pytest.raises(m.ConfirmationExpiredError):
+        await svc.confirm_action(7, conf)
 
 
-async def test_control_audit_logs_safe_control_round_trips_and_states(environment, caplog):
-    _, _, _, _, service = environment
+async def test_control_audit_logs_safe_control_round_trips_and_states(environment, caplog) -> None:
+    _, _, _, _, svc = environment
     caplog.clear()
     with caplog.at_level("INFO"):
-        with pytest.raises(ValidationError):
-            await service.update_risk(
+        with pytest.raises(m.ValidationError):
+            await svc.update_risk(
                 7,
-                RiskUpdateInput(
-                    risk_percent=Decimal("0.02"),
-                    max_leverage=5,
-                    max_entry_deviation_pct=Decimal("0.03"),
+                m.RiskUpdateInput(
+                    risk_percent=D("0.02"), max_leverage=5, max_entry_deviation_pct=D("0.03")
                 ),
             )
-        await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("0.04")))
-        await service.set_notifications(7, False)
-        await service.set_notifications(7, True)
-        await service.pause(7)
-        confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-        await service.confirm_action(7, confirmation)
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("0.04")))
+        await svc.set_notifications(7, False)
+        await svc.set_notifications(7, True)
+        await svc.pause(7)
+        await _do_confirm(svc, 7, A.RESUME)
 
-    messages = [record.getMessage() for record in caplog.records]
-    risk_success = [
-        message
-        for message in messages
-        if "control_audit action=update_risk result=success" in message
+    msgs = _msgs(caplog)
+    risk_ok = [msg for msg in msgs if "control_audit action=update_risk result=success" in msg]
+    assert (
+        len(risk_ok) == 1
+        and "changed_fields=risk_percent" in risk_ok[0]
+        and "0.04" not in risk_ok[0]
+    )
+    notif_ok = [
+        msg for msg in msgs if "control_audit action=set_notifications result=success" in msg
     ]
-    assert len(risk_success) == 1
-    assert "changed_fields=risk_percent" in risk_success[0]
-    assert all(value not in "\n".join(risk_success) for value in ("0.04",))
-    notification_success = [
-        message
-        for message in messages
-        if "control_audit action=set_notifications result=success" in message
-    ]
-    assert any("state=disabled" in message for message in notification_success)
-    assert any("state=enabled" in message for message in notification_success)
-    assert any(
-        "control_audit action=pause result=success" in message and "state=paused" in message
-        for message in messages
-    )
-    assert any(
-        "control_audit action=confirm_resume result=success" in message
-        and "state=resumed" in message
-        for message in messages
-    )
+    assert _has(notif_ok, "state=disabled") and _has(notif_ok, "state=enabled")
+    assert _has(msgs, "control_audit action=pause result=success", "state=paused")
+    assert _has(msgs, "control_audit action=confirm_resume result=success", "state=resumed")
 
 
-async def test_admin_control_audit_logs_terminal_state_and_safe_targets(environment, caplog):
-    db, _, _, _, service = environment
-    admin_id = next(iter(service._admin_ids))
-    target_user_id = max(service._admin_ids) + 1000
-    approved_user_id = target_user_id + 1
-    rejected_user_id = target_user_id + 2
-    account_id = str((await AccountRepo(db).get_all(role="follower"))[0]["id"])
-
-    approved_request = await service.submit_access_request(
-        approved_user_id,
-        approved_user_id * 10,
-        username=None,
-        display_name=None,
-    )
-    rejected_request = await service.submit_access_request(
-        rejected_user_id,
-        rejected_user_id * 10,
-        username=None,
-        display_name=None,
-    )
+async def test_admin_control_audit_logs_terminal_state_and_safe_targets(
+    environment, caplog
+) -> None:
+    db, _, _, _, svc = environment
+    admin_id = next(iter(svc._admin_ids))
+    t_uid = max(svc._admin_ids) + 1000
+    a_uid, r_uid = t_uid + 1, t_uid + 2
+    aid = str((await AccountRepo(db).get_all(role="follower"))[0]["id"])
+    a_req = await svc.submit_access_request(a_uid, a_uid * 10, username=None, display_name=None)
+    r_req = await svc.submit_access_request(r_uid, r_uid * 10, username=None, display_name=None)
 
     caplog.clear()
     with caplog.at_level("INFO"):
-        await service.admin_allow_user(admin_id, target_user_id)
-        await service.admin_set_user_access(admin_id, target_user_id, False)
-        await service.admin_set_user_access(admin_id, target_user_id, True)
-        await service.admin_decide_access(admin_id, approved_request.request_id, approve=True)
-        await service.admin_decide_access(admin_id, approved_request.request_id, approve=False)
-        await service.admin_decide_access(admin_id, rejected_request.request_id, approve=False)
-        await service.admin_reconcile(admin_id, account_id)
-        await service.admin_reconcile(admin_id)
-
-        pause = await service.begin_confirmation(admin_id, ConfirmationAction.GLOBAL_PAUSE)
-        await service.admin_pause(admin_id, pause)
-        resume = await service.begin_confirmation(admin_id, ConfirmationAction.GLOBAL_RESUME)
-        await service.admin_resume(admin_id, resume)
-        emergency = await service.begin_confirmation(
-            admin_id,
-            ConfirmationAction.GLOBAL_EMERGENCY,
+        await svc.admin_allow_user(admin_id, t_uid)
+        await svc.admin_set_user_access(admin_id, t_uid, False)
+        await svc.admin_set_user_access(admin_id, t_uid, True)
+        await svc.admin_decide_access(admin_id, a_req.request_id, approve=True)
+        await svc.admin_decide_access(admin_id, a_req.request_id, approve=False)
+        await svc.admin_decide_access(admin_id, r_req.request_id, approve=False)
+        await svc.admin_reconcile(admin_id, aid)
+        await svc.admin_reconcile(admin_id)
+        await svc.admin_pause(admin_id, await svc.begin_confirmation(admin_id, A.GLOBAL_PAUSE))
+        await svc.admin_resume(admin_id, await svc.begin_confirmation(admin_id, A.GLOBAL_RESUME))
+        await svc.admin_emergency(
+            admin_id, await svc.begin_confirmation(admin_id, A.GLOBAL_EMERGENCY)
         )
-        await service.admin_emergency(admin_id, emergency)
 
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "control_audit action=admin_allow_user result=success" in message
-        and f"target_user_id={target_user_id}" in message
-        and "changed_fields=access_enabled" in message
-        and "state=enabled" in message
-        for message in messages
+    msgs = _msgs(caplog)
+    assert _has(
+        msgs,
+        "control_audit action=admin_allow_user result=success",
+        f"target_user_id={t_uid}",
+        "changed_fields=access_enabled",
+        "state=enabled",
     )
-    set_success = [
-        message
-        for message in messages
-        if "control_audit action=admin_set_user_access result=success" in message
+    set_ok = [
+        msg for msg in msgs if "control_audit action=admin_set_user_access result=success" in msg
     ]
-    assert any(
-        f"target_user_id={target_user_id}" in message and "state=disabled" in message
-        for message in set_success
+    assert _has(set_ok, f"target_user_id={t_uid}", "state=disabled") and _has(
+        set_ok, f"target_user_id={t_uid}", "state=enabled"
     )
-    assert any(
-        f"target_user_id={target_user_id}" in message and "state=enabled" in message
-        for message in set_success
+    dec_ok = [
+        msg for msg in msgs if "control_audit action=admin_decide_access result=success" in msg
+    ]
+    app_ok = [msg for msg in dec_ok if f"target_user_id={a_uid}" in msg]
+    rej_ok = [msg for msg in dec_ok if f"target_user_id={r_uid}" in msg]
+    assert len(app_ok) == 2 and _has(
+        app_ok, "state=approved", "changed_fields=status,access_enabled"
     )
-    decision_success = [
-        message
-        for message in messages
-        if "control_audit action=admin_decide_access result=success" in message
+    assert any("state=approved" in msg and "changed_fields=" not in msg for msg in app_ok)
+    assert len(rej_ok) == 1 and "changed_fields=status state=rejected" in rej_ok[0]
+    dec_att = [
+        msg for msg in msgs if "control_audit action=admin_decide_access result=attempt" in msg
     ]
-    approved_success = [
-        message for message in decision_success if f"target_user_id={approved_user_id}" in message
-    ]
-    rejected_success = [
-        message for message in decision_success if f"target_user_id={rejected_user_id}" in message
-    ]
-    assert len(approved_success) == 2
-    assert any(
-        "state=approved" in message and "changed_fields=status,access_enabled" in message
-        for message in approved_success
-    )
-    assert any(
-        "state=approved" in message and "changed_fields=" not in message
-        for message in approved_success
-    )
-    assert len(rejected_success) == 1
-    assert "changed_fields=status state=rejected" in rejected_success[0]
-    decide_attempts = [
-        message
-        for message in messages
-        if "control_audit action=admin_decide_access result=attempt" in message
-    ]
-    assert len(decide_attempts) == 3
-    assert all("target_user_id=" not in message for message in decide_attempts)
+    assert len(dec_att) == 3 and all("target_user_id=" not in msg for msg in dec_att)
     assert all(
-        f"target_user_id={request_id}" not in message
-        for message in decide_attempts
-        for request_id in (approved_request.request_id, rejected_request.request_id)
+        f"target_user_id={rid}" not in msg
+        for msg in dec_att
+        for rid in (a_req.request_id, r_req.request_id)
     )
-    reconcile_success = [
-        message
-        for message in messages
-        if "control_audit action=admin_reconcile result=success" in message
-    ]
-    assert len(reconcile_success) == 2
-    assert any("state=account" in message for message in reconcile_success)
-    assert any("state=all" in message for message in reconcile_success)
-    account_address = (await AccountRepo(db).get(account_id))["user_address"]
-    assert all(
-        account_id not in message and account_address not in message and "0x" not in message
-        for message in reconcile_success
-    )
-    assert any(
-        "control_audit action=admin_pause result=success" in message
-        and "changed_fields=allow_new_entries" in message
-        and "state=paused" in message
-        for message in messages
-    )
-    assert any(
-        "control_audit action=admin_resume result=success" in message
-        and "changed_fields=allow_new_entries" in message
-        and "state=resumed" in message
-        for message in messages
-    )
-    assert any(
-        "control_audit action=admin_emergency result=success" in message
-        and "changed_fields=allow_new_entries,emergency_active" in message
-        and "state=emergency" in message
-        for message in messages
-    )
+    rec_ok = [msg for msg in msgs if "control_audit action=admin_reconcile result=success" in msg]
+    assert len(rec_ok) == 2 and _has(rec_ok, "state=account") and _has(rec_ok, "state=all")
+    addr = (await AccountRepo(db).get(aid))["user_address"]
+    assert all(aid not in msg and addr not in msg and "0x" not in msg for msg in rec_ok)
+    for act, fields, st in (
+        ("admin_pause", "allow_new_entries", "paused"),
+        ("admin_resume", "allow_new_entries", "resumed"),
+        ("admin_emergency", "allow_new_entries,emergency_active", "emergency"),
+    ):
+        assert _has(
+            msgs,
+            f"control_audit action={act} result=success",
+            f"changed_fields={fields}",
+            f"state={st}",
+        )
 
     caplog.clear()
-    with caplog.at_level("WARNING"), pytest.raises(ValidationError):
-        await service.admin_set_user_access(admin_id, target_user_id, "opaque token")  # type: ignore[arg-type]
-    rejected = [
-        record.getMessage()
-        for record in caplog.records
-        if "control_audit action=admin_set_user_access result=rejected" in record.getMessage()
+    bad_en: Any = "opaque token"
+    with caplog.at_level("WARNING"), pytest.raises(m.ValidationError):
+        await svc.admin_set_user_access(admin_id, t_uid, bad_en)
+    rej = [
+        msg
+        for msg in _msgs(caplog)
+        if "control_audit action=admin_set_user_access result=rejected" in msg
     ]
-    assert rejected
-    assert any("category=validation code=invalid_input" in message for message in rejected)
-    assert all("opaque token" not in message for message in rejected)
+    assert (
+        rej
+        and _has(rej, "category=validation code=invalid_input")
+        and all("opaque token" not in msg for msg in rej)
+    )
 
 
 async def test_control_audit_rejected_is_safe_and_logging_cannot_change_semantics(
     environment, caplog, monkeypatch
-):
-    _, _, _, _, service = environment
+) -> None:
+    _, _, _, _, svc = environment
     payload = "raw exchange payload private_key=never-log"
 
-    async def fail_patch(*args, **kwargs):
-        del args, kwargs
+    async def fail_patch(*_a: Any, **_kw: Any) -> None:
         raise RuntimeError(payload)
 
-    monkeypatch.setattr(service._settings, "patch_policy", fail_patch)
-    with caplog.at_level("INFO"), pytest.raises(ServiceUnavailableError):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("0.02")))
-
-    rejected = [
-        record.getMessage()
-        for record in caplog.records
-        if "control_audit action=update_risk result=rejected" in record.getMessage()
+    monkeypatch.setattr(svc._settings, "patch_policy", fail_patch)
+    with caplog.at_level("INFO"), pytest.raises(m.ServiceUnavailableError):
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("0.02")))
+    rej = [
+        msg for msg in _msgs(caplog) if "control_audit action=update_risk result=rejected" in msg
     ]
-    assert rejected
-    assert any(
-        "category=service_unavailable code=service_unavailable" in message for message in rejected
+    assert (
+        rej
+        and _has(rej, "category=service_unavailable code=service_unavailable")
+        and payload not in "\n".join(rej)
     )
-    assert payload not in "\n".join(rejected)
 
-    def broken_audit(*args, **kwargs):
-        del args, kwargs
+    def broken_audit(*_a: Any, **_kw: Any) -> None:
         raise RuntimeError("audit sink failure")
 
     monkeypatch.setattr(service_module, "log_control_audit", broken_audit)
-    result = await service.set_notifications(7, False)
-    assert result.enabled is False
-    with pytest.raises(ValidationError):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("1.1")))
+    assert (await svc.set_notifications(7, False)).enabled is False
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("1.1")))
 
 
-async def test_confirmation_is_ttl_bound_to_user_action_and_account(environment):
-    _, _, _, clock, service = environment
-    with pytest.raises(AuthorizationError):
-        await service.begin_confirmation(7, ConfirmationAction.EMERGENCY)
-    with pytest.raises(AuthorizationError):
-        await service.confirm_action(
-            7,
-            Confirmation("forged", ConfirmationAction.EMERGENCY, "tg-7"),
+async def test_confirmation_is_ttl_bound_to_user_action_and_account(environment) -> None:
+    _, _, _, clk, svc = environment
+    with pytest.raises(m.AuthorizationError):
+        await svc.begin_confirmation(7, A.EMERGENCY)
+    with pytest.raises(m.AuthorizationError):
+        await svc.confirm_action(7, m.Confirmation("forged", A.EMERGENCY, "tg-7"))
+    conf = await svc.begin_confirmation(7, A.RESUME)
+    with pytest.raises(m.AuthorizationError):
+        await svc.confirm_action(
+            7, m.Confirmation(conf.token, A.DISCONNECT, conf.account_id, conf.expires_at)
         )
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    forged = type(confirmation)(
-        token=confirmation.token,
-        action=ConfirmationAction.DISCONNECT,
-        account_id=confirmation.account_id,
-        expires_at=confirmation.expires_at,
+    clk.advance(61)
+    with pytest.raises(m.ConfirmationExpiredError):
+        await svc.confirm_action(7, conf)
+
+
+async def test_confirmation_is_invalidated_by_credential_replacement(environment) -> None:
+    _, rt, _, _, svc = environment
+    conf = await svc.begin_confirmation(7, A.DISCONNECT)
+    rt.account_version_value = "credentials-v2"
+    with pytest.raises(m.ConfirmationExpiredError, match="account has changed"):
+        await svc.confirm_action(7, conf)
+
+
+async def test_emergency_disconnect_and_admin_controls_are_real_effects(environment) -> None:
+    db, rt, _, _, svc = environment
+    with pytest.raises(m.AuthorizationError):
+        await svc.begin_confirmation(7, A.EMERGENCY)
+    assert (
+        not rt.emergency_controller.account_calls
+        and await SettingsRepo(db).get_flag("emergency_active") is None
     )
-    with pytest.raises(AuthorizationError):
-        await service.confirm_action(7, forged)
-
-    clock.value += timedelta(seconds=61)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(7, confirmation)
-
-
-async def test_confirmation_is_invalidated_by_credential_replacement(environment):
-    _, runtime, _, _, service = environment
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.DISCONNECT)
-    runtime.account_version_value = "credentials-v2"
-
-    with pytest.raises(ConfirmationExpiredError, match="account has changed"):
-        await service.confirm_action(7, confirmation)
+    disc = await _do_confirm(svc, 7, A.DISCONNECT)
+    assert rt.disconnect_called and disc.copy_state is C.EMPTY
+    await svc.admin_emergency(100, await svc.begin_confirmation(100, A.GLOBAL_EMERGENCY))
+    assert ("pause_entries",) in rt.actions and ("reopen_entries_while_paused",) in rt.actions
+    assert rt.emergency_controller.global_calls
+    with pytest.raises(m.AuthorizationError):
+        await svc.begin_confirmation(7, A.GLOBAL_PAUSE)
 
 
-async def test_emergency_disconnect_and_admin_controls_are_real_effects(environment):
-    db, runtime, _, _, service = environment
-    with pytest.raises(AuthorizationError):
-        await service.begin_confirmation(7, ConfirmationAction.EMERGENCY)
-    assert not runtime.emergency_controller.account_calls
-    assert await SettingsRepo(db).get_flag("emergency_active") is None
-
-    disconnect_confirmation = await service.begin_confirmation(7, ConfirmationAction.DISCONNECT)
-    disconnected = await service.confirm_action(7, disconnect_confirmation)
-    assert runtime.disconnect_called
-    assert disconnected.copy_state is CopyState.EMPTY
-
-    admin = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_EMERGENCY)
-    await service.admin_emergency(100, admin)
-    assert ("pause_entries",) in runtime.actions
-    assert ("reopen_entries_while_paused",) in runtime.actions
-    assert runtime.emergency_controller.global_calls
-    with pytest.raises(AuthorizationError):
-        await service.begin_confirmation(7, ConfirmationAction.GLOBAL_PAUSE)
-
-
-async def test_missing_destructive_adapter_fails_closed(environment):
-    db, runtime, _, _, _ = environment
-
-    class NoEmergencyRuntime(FakeRuntime):
-        emergency_controller = None
-
-    no_effect_runtime = NoEmergencyRuntime(db)
-    no_effect_runtime.follower_registry = runtime.follower_registry
-    no_effect_runtime.settings = runtime.settings
-    no_effect_runtime.emergency_controller = None
-    service = UserApplicationService(no_effect_runtime, admin_ids=[100])
-    with pytest.raises(AuthorizationError):
-        await service.begin_confirmation(7, ConfirmationAction.EMERGENCY)
-    assert not any(action[0] == "emergency" for action in no_effect_runtime.actions)
-
-
-async def test_confirmation_token_has_presenter_budget_and_is_single_use(environment):
-    _, _, _, _, service = environment
-
-    confirmations = [
-        await service.begin_confirmation(7, action)
-        for action in (ConfirmationAction.RESUME, ConfirmationAction.DISCONNECT)
-    ]
-    assert all(len(item.token.encode("utf-8")) <= 16 for item in confirmations)
-    assert all(item.token.isascii() for item in confirmations)
-    assert all("private" not in repr(item).casefold() for item in confirmations)
-
-    await service.confirm_action(7, confirmations[0])
-    # A second attempt cannot replay a consumed token.
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(7, confirmations[0])
-
-
-async def test_stale_permission_refresh_is_signed_adapter_result_and_persisted(environment):
-    db, runtime, _, clock, service = environment
-    stale = AgentValidation(
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at="2026-08-23T11:00:00+00:00",
+async def test_missing_destructive_adapter_fails_closed(environment) -> None:
+    db, rt, _, _, _ = environment
+    no_em = FakeRuntime(db)
+    no_em.follower_registry, no_em.settings, no_em.emergency_controller = (
+        rt.follower_registry,
+        rt.settings,
+        None,
     )
-    await AgentValidationRepo(db).upsert("tg-7", validation=stale)
-    clock.value = datetime(2026, 8, 23, 12, 2, tzinfo=UTC)
+    with pytest.raises(m.AuthorizationError):
+        await UserApplicationService(no_em, admin_ids=[100]).begin_confirmation(7, A.EMERGENCY)
+    assert not any(a[0] == "emergency" for a in no_em.actions)
 
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    await service.confirm_action(7, confirmation)
 
-    assert runtime.permission_refresh_calls == 1
+async def test_confirmation_token_has_presenter_budget_and_is_single_use(environment) -> None:
+    _, _, _, _, svc = environment
+    confs = [await svc.begin_confirmation(7, act) for act in (A.RESUME, A.DISCONNECT)]
+    assert all(
+        len(c.token.encode()) <= 16 and c.token.isascii() and "private" not in repr(c).casefold()
+        for c in confs
+    )
+    await svc.confirm_action(7, confs[0])
+    with pytest.raises(m.ConfirmationExpiredError):
+        await svc.confirm_action(7, confs[0])
+
+
+async def test_stale_permission_refresh_is_signed_adapter_result_and_persisted(environment) -> None:
+    db, rt, _, clk, svc = environment
+    await AgentValidationRepo(db).upsert(
+        "tg-7", validation=_val(checked_at="2026-08-23T11:00:00+00:00")
+    )
+    clk.value = datetime(2026, 8, 23, 12, 2, tzinfo=UTC)
+    await _do_confirm(svc, 7, A.RESUME)
     row = await AgentValidationRepo(db).get("tg-7")
-    assert row is not None
-    assert row["checked_at"] == "2026-08-23T12:02:00+00:00"
+    assert (
+        rt.permission_refresh_calls == 1
+        and row is not None
+        and row["checked_at"] == "2026-08-23T12:02:00+00:00"
+    )
 
 
-async def test_pause_missing_barrier_does_not_mutate_policy(environment):
-    db, runtime, _, _, service = environment
-    runtime.pause_account = None
-
-    with pytest.raises(ServiceUnavailableError):
-        await service.pause(7)
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
+async def test_pause_missing_barrier_does_not_mutate_policy(environment) -> None:
+    db, rt, _, _, svc = environment
+    rt.pause_account = None
+    with pytest.raises(m.ServiceUnavailableError):
+        await svc.pause(7)
+    await _assert_paused_pol(db)
 
 
-async def test_global_pause_resume_are_durable_and_reopen_admission(environment):
-    db, runtime, _, _, service = environment
+async def test_global_pause_resume_are_durable_and_reopen_admission(environment) -> None:
+    db, rt, _, _, svc = environment
+    await svc.admin_pause(100, await svc.begin_confirmation(100, A.GLOBAL_PAUSE))
+    assert await SettingsRepo(db).get_flag("allow_new_entries") == "false" and rt.admission_open
+    assert rt.actions.index(("pause_entries",)) < rt.actions.index(("reopen_entries_while_paused",))
+    assert ("resume_entries",) not in rt.actions
 
-    pause_confirmation = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_PAUSE)
-    await service.admin_pause(100, pause_confirmation)
-    assert await SettingsRepo(db).get_flag("allow_new_entries") == "false"
-    assert runtime.admission_open
-    pause_index = runtime.actions.index(("pause_entries",))
-    reopen_index = runtime.actions.index(("reopen_entries_while_paused",))
-    assert pause_index < reopen_index
-    assert ("resume_entries",) not in runtime.actions
-
-    resume_confirmation = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_RESUME)
-    await service.admin_resume(100, resume_confirmation)
-    assert await SettingsRepo(db).get_flag("allow_new_entries") == "true"
-    assert runtime.admission_open
-    assert ("resume_entries",) in runtime.actions
+    await svc.admin_resume(100, await svc.begin_confirmation(100, A.GLOBAL_RESUME))
+    assert await SettingsRepo(db).get_flag("allow_new_entries") == "true" and rt.admission_open
+    assert ("resume_entries",) in rt.actions
 
 
-async def test_resume_requires_confirmation_even_when_master_has_no_positions(environment):
-    db, runtime, _, _, service = environment
-    runtime.master_has_positions = False
-    await service.pause(7)
-    assert (await SettingsRepo(db).get_policy("tg-7")).allow_new_entries is False
-
-    with pytest.raises(ConfirmationExpiredError):
-        await service.resume(7)
-
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    dashboard = await service.resume(7, confirmation=confirmation)
-    assert dashboard.copy_state is CopyState.ACTIVE
-    assert (await SettingsRepo(db).get_policy("tg-7")).allow_new_entries is True
-
-
-async def test_resume_safety_rejects_manual_or_external_state_without_reopen(environment):
-    db, runtime, _, _, service = environment
-    runtime.fail_resume_safety = StaleOperationError("manual state")
-    await service.pause(7)
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-
-    with pytest.raises(StaleOperationError):
-        await service.confirm_action(7, confirmation)
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
-    assert not any(action[0] == "resume" for action in runtime.actions)
+async def test_resume_requires_confirmation_even_when_master_has_no_positions(environment) -> None:
+    db, rt, _, _, svc = environment
+    rt.master_has_positions = False
+    await svc.pause(7)
+    await _assert_paused_pol(db)
+    with pytest.raises(m.ConfirmationExpiredError):
+        await svc.resume(7)
+    dash = await svc.resume(7, confirmation=await svc.begin_confirmation(7, A.RESUME))
+    assert (
+        dash.copy_state is C.ACTIVE
+        and (await SettingsRepo(db).get_policy("tg-7")).allow_new_entries is True
+    )
 
 
-async def test_resume_rechecks_global_pause_at_mutation_boundary(environment):
-    db, runtime, _, _, service = environment
-    await service.pause(7)
+async def test_resume_safety_rejects_manual_or_external_state_without_reopen(environment) -> None:
+    db, rt, _, _, svc = environment
+    rt.fail_resume_safety = m.StaleOperationError("manual state")
+    await svc.pause(7)
+    with pytest.raises(m.StaleOperationError):
+        await _do_confirm(svc, 7, A.RESUME)
+    await _assert_paused_pol(db)
+    assert not any(a[0] == "resume" for a in rt.actions)
 
-    async def global_pause_race(account_id: str, snapshot):
-        del account_id, snapshot
+
+async def test_resume_rechecks_global_pause_at_mutation_boundary(environment) -> None:
+    db, rt, _, _, svc = environment
+    await svc.pause(7)
+
+    async def race(_aid: str, _snap: Any) -> None:
         await SettingsRepo(db).set_flag("allow_new_entries", "false")
 
-    runtime.validate_resume_safety = global_pause_race
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-
-    with pytest.raises(ServiceUnavailableError, match="global pause"):
-        await service.confirm_action(7, confirmation)
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
-    assert not any(action[0] == "resume" for action in runtime.actions)
+    rt.validate_resume_safety = race
+    with pytest.raises(m.ServiceUnavailableError, match="global pause"):
+        await _do_confirm(svc, 7, A.RESUME)
+    await _assert_paused_pol(db)
+    assert not any(a[0] == "resume" for a in rt.actions)
 
 
-async def test_resume_rejects_latched_global_gates_with_distinct_codes(environment):
-    db, runtime, _, _, service = environment
-    del runtime
-    await service.pause(7)
-
+async def test_resume_rejects_latched_global_gates_with_distinct_codes(environment) -> None:
+    db, _, _, _, svc = environment
+    await svc.pause(7)
     await SettingsRepo(db).set_flag("emergency_active", "true")
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(GlobalEmergencyActiveError) as emergency_info:
-        await service.confirm_action(7, confirmation)
-    assert emergency_info.value.public_code == "global_emergency_active"
+    with pytest.raises(m.GlobalEmergencyActiveError) as e1:
+        await _do_confirm(svc, 7, A.RESUME)
+    assert e1.value.public_code == "global_emergency_active"
 
-    await SettingsRepo(db).set_flag("emergency_active", "false")
-    await SettingsRepo(db).set_flag("allow_new_entries", "false")
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(GlobalPauseActiveError) as pause_info:
-        await service.confirm_action(7, confirmation)
-    assert pause_info.value.public_code == "global_pause_active"
+    await SettingsRepo(db).set_flags({"emergency_active": "false", "allow_new_entries": "false"})
+    with pytest.raises(m.GlobalPauseActiveError) as e2:
+        await _do_confirm(svc, 7, A.RESUME)
+    assert e2.value.public_code == "global_pause_active"
 
 
-async def test_resume_rejects_credential_change_after_signed_checks(environment):
-    db, runtime, _, _, service = environment
-    await service.pause(7)
+async def test_resume_rejects_credential_change_after_signed_checks(environment) -> None:
+    db, rt, _, _, svc = environment
+    await svc.pause(7)
 
-    async def replacement_race(account_id: str, snapshot):
-        del account_id, snapshot
-        runtime.account_version_value = "credentials-v2"
+    async def race(_aid: str, _snap: Any) -> None:
+        rt.account_version_value = "credentials-v2"
 
-    runtime.validate_resume_safety = replacement_race
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-
-    with pytest.raises(StaleOperationError, match="credentials changed"):
-        await service.confirm_action(7, confirmation)
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
-    assert not any(action[0] == "resume" for action in runtime.actions)
+    rt.validate_resume_safety = race
+    with pytest.raises(m.StaleOperationError, match="credentials changed"):
+        await _do_confirm(svc, 7, A.RESUME)
+    await _assert_paused_pol(db)
+    assert not any(a[0] == "resume" for a in rt.actions)
 
 
-async def test_valid_testnet_permission_override_requires_explicit_adapter_flag(environment):
-    db, runtime, _, clock, service = environment
-    override = AgentValidation(
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="",
-        status="VALID_OVERRIDE",
-        checked_at=clock.value.isoformat(),
-    )
-    await AgentValidationRepo(db).upsert("tg-7", validation=override)
-    runtime.permission_override = False
-    await service.pause(7)
-    denied = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(StaleOperationError):
-        await service.confirm_action(7, denied)
-
-    runtime.permission_override = True
-    allowed = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    result = await service.confirm_action(7, allowed)
-    assert result.copy_state is CopyState.ACTIVE
+async def test_valid_testnet_permission_override_requires_explicit_adapter_flag(
+    environment,
+) -> None:
+    db, rt, _, clk, svc = environment
+    v = _val(ip_whitelist="", status="VALID_OVERRIDE", checked_at=clk.value.isoformat())
+    await AgentValidationRepo(db).upsert("tg-7", validation=v)
+    rt.permission_override = False
+    await svc.pause(7)
+    with pytest.raises(m.StaleOperationError):
+        await _do_confirm(svc, 7, A.RESUME)
+    rt.permission_override = True
+    assert (await _do_confirm(svc, 7, A.RESUME)).copy_state is C.ACTIVE
 
 
-async def test_resume_uses_bounded_testnet_override_cache_on_unknown_agent_read(environment):
-    db, runtime, _, clock, service = environment
-    override = AgentValidation(
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="",
-        status="VALID_OVERRIDE",
-        checked_at=(clock.value - timedelta(minutes=2)).isoformat(),
-    )
-    await AgentValidationRepo(db).upsert("tg-7", validation=override)
-    runtime.permission_override = True
-    runtime.permission_refresh_error = ServiceUnavailableError("Aster unavailable")
-    await service.pause(7)
-
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    result = await service.resume(7, confirmation)
-
-    assert result.copy_state is CopyState.ACTIVE
-    assert runtime.permission_refresh_calls == 1
-
-
-async def test_resume_rejects_revoked_agent_without_override_fallback(environment):
-    db, runtime, _, clock, service = environment
-    override = AgentValidation(
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="",
-        status="VALID_OVERRIDE",
-        checked_at=(clock.value - timedelta(minutes=2)).isoformat(),
-    )
-    await AgentValidationRepo(db).upsert("tg-7", validation=override)
-    runtime.permission_override = True
-    runtime.permission_refresh_error = AsterError(-2015, "agent not found")
-    await service.pause(7)
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-
-    with pytest.raises(StaleOperationError):
-        await service.resume(7, confirmation)
-
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
-
-
-async def test_resume_rejects_expired_testnet_override_cache_on_unknown_agent_read(environment):
-    db, runtime, _, clock, service = environment
-    override = AgentValidation(
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="",
-        status="VALID_OVERRIDE",
-        checked_at=(clock.value - timedelta(days=2)).isoformat(),
-    )
-    await AgentValidationRepo(db).upsert("tg-7", validation=override)
-    runtime.permission_override = True
-    runtime.permission_refresh_error = ServiceUnavailableError("Aster unavailable")
-    await service.pause(7)
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-
-    with pytest.raises(ServiceUnavailableError):
-        await service.resume(7, confirmation)
-
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
-
-
-async def test_disconnect_safety_failure_keeps_account_enabled_and_credentials(environment):
-    db, runtime, _, _, service = environment
-    runtime.lifecycle.safe = False
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.DISCONNECT)
-
-    with pytest.raises(ServiceUnavailableError):
-        await service.confirm_action(7, confirmation)
-    account = await AccountRepo(db).get("tg-7")
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert account is not None and int(account["enabled"]) == 1
-    assert policy is not None and policy.allow_new_entries is False
-    assert not runtime.disconnect_called
-    assert not runtime.lifecycle.unpublished
-
-
-async def test_replacement_preflight_pause_safe_commit_and_runtime_cas(environment):
-    db, runtime, onboarding, _, service = environment
-    result = await service.replace_direct(
-        7,
-        DirectCredentialsInput(
-            user_address="0x1111111111111111111111111111111111111111",
-            signer_address="0x2222222222222222222222222222222222222222",
-            signer_private_key="private-key-value",
+@pytest.mark.parametrize(
+    ("age", "err", "exc"),
+    [
+        pytest.param(timedelta(minutes=2), m.ServiceUnavailableError("down"), None, id="bounded"),
+        pytest.param(
+            timedelta(minutes=2), AsterError(-2015, "gone"), m.StaleOperationError, id="revoked"
         ),
+        pytest.param(
+            timedelta(days=2),
+            m.ServiceUnavailableError("down"),
+            m.ServiceUnavailableError,
+            id="expired",
+        ),
+    ],
+)
+async def test_resume_testnet_override_cache_boundaries(
+    environment, age: timedelta, err: Exception, exc: type[Exception] | None
+) -> None:
+    db, rt, _, clk, svc = environment
+    v = _val(ip_whitelist="", status="VALID_OVERRIDE", checked_at=(clk.value - age).isoformat())
+    await AgentValidationRepo(db).upsert("tg-7", validation=v)
+    rt.permission_override, rt.permission_refresh_error = True, err
+    await svc.pause(7)
+    conf = await svc.begin_confirmation(7, A.RESUME)
+    if exc is None:
+        assert (
+            await svc.resume(7, conf)
+        ).copy_state is C.ACTIVE and rt.permission_refresh_calls == 1
+    else:
+        with pytest.raises(exc):
+            await svc.resume(7, conf)
+        await _assert_paused_pol(db)
+
+
+async def test_disconnect_safety_failure_keeps_account_enabled_and_credentials(environment) -> None:
+    db, rt, _, _, svc = environment
+    rt.lifecycle.safe = False
+    with pytest.raises(m.ServiceUnavailableError):
+        await _do_confirm(svc, 7, A.DISCONNECT)
+    acc = await AccountRepo(db).get("tg-7")
+    assert acc is not None and int(acc["enabled"]) == 1
+    await _assert_paused_pol(db)
+    assert not rt.disconnect_called and not rt.lifecycle.unpublished
+
+
+async def test_replacement_preflight_pause_safe_commit_and_runtime_cas(environment) -> None:
+    db, rt, onb, _, svc = environment
+    res = await svc.replace_direct(7, _creds())
+    assert res.paused and onb.events == ["preflight", "replace"] and rt.lifecycle.published
+    assert rt.events.index("safe") < rt.events.index("publish")
+    await _assert_paused_pol(db)
+
+
+async def test_replacement_failure_leaves_old_runtime_and_account_usable(environment) -> None:
+    db, rt, onb, _, svc = environment
+    onb.fail_replace = True
+    with pytest.raises(m.ServiceUnavailableError):
+        await svc.replace_direct(7, _creds())
+    acc = await AccountRepo(db).get("tg-7")
+    assert (
+        acc is not None
+        and int(acc["enabled"]) == 1
+        and not rt.lifecycle.published
+        and not rt.lifecycle.unpublished
     )
 
-    assert result.paused
-    assert onboarding.events == ["preflight", "replace"]
-    assert runtime.lifecycle.published
-    assert runtime.events.index("safe") < runtime.events.index("publish")
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
 
-
-async def test_replacement_failure_leaves_old_runtime_and_account_usable(environment):
-    db, runtime, onboarding, _, service = environment
-    onboarding.fail_replace = True
-
-    with pytest.raises(ServiceUnavailableError):
-        await service.replace_direct(
-            7,
-            DirectCredentialsInput(
-                user_address="0x1111111111111111111111111111111111111111",
-                signer_address="0x2222222222222222222222222222222222222222",
-                signer_private_key="private-key-value",
-            ),
-        )
-    account = await AccountRepo(db).get("tg-7")
-    assert account is not None and int(account["enabled"]) == 1
-    assert not runtime.lifecycle.published
-    assert not runtime.lifecycle.unpublished
-
-
-async def test_connect_fresh_account_and_recovery_rejection_are_explicit(environment):
-    db, runtime, onboarding, _, service = environment
+async def test_connect_fresh_account_and_recovery_rejection_are_explicit(environment) -> None:
+    db, rt, onb, _, svc = environment
     await TelegramUserRepo(db).upsert(8, 800, role="USER")
-    credentials = DirectCredentialsInput(
-        user_address="0x3333333333333333333333333333333333333333",
-        signer_address="0x4444444444444444444444444444444444444444",
-        signer_private_key="fresh-secret",
-    )
-    result = await service.connect_direct(8, credentials)
-    assert result.account_id == "tg-8"
-    assert onboarding.connected[-1].telegram_user_id == 8
-
-    runtime.follower_registry.account_ids.clear()
-    runtime.recover_runtime = False
-    with pytest.raises(ServiceUnavailableError):
-        await service.connect_direct(
-            7,
-            DirectCredentialsInput(
-                user_address="0x1111111111111111111111111111111111111111",
-                signer_address="0x2222222222222222222222222222222222222222",
-                signer_private_key="retry-secret",
-            ),
-        )
+    res = await svc.connect_direct(8, _creds(U3, U4, "fresh-secret"))
+    assert res.account_id == "tg-8" and onb.connected[-1].telegram_user_id == 8
+    rt.follower_registry.account_ids.clear()
+    rt.recover_runtime = False
+    with pytest.raises(m.ServiceUnavailableError):
+        await svc.connect_direct(7, _creds(U1, U2, "retry-secret"))
 
 
-async def test_connect_and_replace_validate_inputs_and_authority(environment):
-    _, _, onboarding, _, service = environment
-    with pytest.raises(AuthorizationError):
-        await service.connect_direct(404, DirectCredentialsInput("user", "signer", "key"))
-    admin_result = await service.connect_direct(
-        100,
-        DirectCredentialsInput(
-            user_address="0x4444444444444444444444444444444444444444",
-            signer_address="0x5555555555555555555555555555555555555555",
-            signer_private_key="admin-key",
-        ),
-    )
-    assert admin_result.account_id == "tg-100"
-    with pytest.raises(ValidationError):
-        await service.connect_direct(7, object())  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        await service.replace_direct(
-            7,
-            DirectCredentialsInput(
-                user_address="0x3333333333333333333333333333333333333333",
-                signer_address="0x2222222222222222222222222222222222222222",
-                signer_private_key="key",
-            ),
-        )
-    assert [request.telegram_user_id for request in onboarding.connected] == [100]
+async def test_connect_and_replace_validate_inputs_and_authority(environment) -> None:
+    _, _, onb, _, svc = environment
+    with pytest.raises(m.AuthorizationError):
+        await svc.connect_direct(404, _creds("user", "signer", "key"))
+    assert (await svc.connect_direct(100, _creds(U4, U5, "admin-key"))).account_id == "tg-100"
+    bad: Any = object()
+    with pytest.raises(m.ValidationError):
+        await svc.connect_direct(7, bad)
+    with pytest.raises(m.ValidationError):
+        await svc.replace_direct(7, _creds(U3, U2, "key"))
+    assert [r.telegram_user_id for r in onb.connected] == [100]
 
 
 @pytest.mark.parametrize(
     "values",
     [
-        RiskUpdateInput(risk_percent=Decimal("0")),
-        RiskUpdateInput(risk_percent=Decimal("1.01")),
-        RiskUpdateInput(risk_percent=Decimal("0.004")),
-        RiskUpdateInput(risk_percent=Decimal("0.06")),
-        RiskUpdateInput(risk_percent=Decimal("0.012")),
-        RiskUpdateInput(max_leverage=True),  # type: ignore[arg-type]
-        RiskUpdateInput(max_leverage=0),
-        RiskUpdateInput(max_entry_deviation_pct=Decimal("-0.1")),
-        RiskUpdateInput(max_entry_deviation_pct=Decimal("1.1")),
-        RiskUpdateInput(risk_percent=Decimal("NaN")),
+        m.RiskUpdateInput(risk_percent=D("0")),
+        m.RiskUpdateInput(risk_percent=D("1.01")),
+        m.RiskUpdateInput(risk_percent=D("0.004")),
+        m.RiskUpdateInput(risk_percent=D("0.06")),
+        m.RiskUpdateInput(risk_percent=D("0.012")),
+        m.RiskUpdateInput(max_leverage=True),
+        m.RiskUpdateInput(max_leverage=0),
+        m.RiskUpdateInput(max_entry_deviation_pct=D("-0.1")),
+        m.RiskUpdateInput(max_entry_deviation_pct=D("1.1")),
+        m.RiskUpdateInput(risk_percent=D("NaN")),
     ],
 )
-async def test_risk_update_rejects_invalid_values(environment, values):
-    _, _, _, _, service = environment
-    with pytest.raises(ValidationError):
-        await service.update_risk(7, values)
+async def test_risk_update_rejects_invalid_values(environment, values) -> None:
+    _, _, _, _, svc = environment
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(7, values)
 
 
-async def test_risk_update_empty_patch_and_missing_policy_are_safe(environment):
-    db, _, _, _, service = environment
-    with pytest.raises(ValidationError):
-        await service.update_risk(7, RiskUpdateInput())
-    await db.execute_write("DELETE FROM copy_settings WHERE account_id=?", ("tg-7",))
-    with pytest.raises(ServiceUnavailableError, match="risk"):
-        await service.risk(7)
+async def test_risk_update_empty_patch_and_missing_policy_are_safe(environment) -> None:
+    db, _, _, _, svc = environment
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(7, m.RiskUpdateInput())
+    await db.execute_write("DELETE FROM copy_settings WHERE account_id='tg-7'")
+    with pytest.raises(m.ServiceUnavailableError, match="risk"):
+        await svc.risk(7)
 
 
-async def test_dashboard_status_degraded_disconnected_and_refresh_failure(environment):
-    db, runtime, _, _, service = environment
+async def test_dashboard_status_degraded_disconnected_and_refresh_failure(environment) -> None:
+    db, rt, _, _, svc = environment
     await SettingsRepo(db).set_flag("degraded_active", "true")
-    degraded = await service.dashboard(7)
-    assert degraded.copy_state is CopyState.DEGRADED
-    assert degraded.message == "runtime requires attention"
+    deg = await svc.dashboard(7)
+    assert deg.copy_state is C.DEGRADED and deg.message == "runtime requires attention"
 
-    await db.execute_write("UPDATE accounts SET enabled=0 WHERE id=?", ("tg-7",))
-    disconnected = await service.status(7)
-    assert disconnected.copy_state is CopyState.EMPTY
-    assert disconnected.state is StatusState.BLOCKED
-    assert disconnected.reason is StatusReason.ACCOUNT_DISCONNECTED
-    assert disconnected.remediation is StatusRemediation.OPEN_BOT
+    await db.execute_write("UPDATE accounts SET enabled=0 WHERE id='tg-7'")
+    dis = await svc.status(7)
+    assert dis.copy_state is C.EMPTY and dis.state is S.BLOCKED
+    assert dis.reason is R.ACCOUNT_DISCONNECTED and dis.remediation is M.OPEN_BOT
 
-    await db.execute_write("UPDATE accounts SET enabled=1 WHERE id=?", ("tg-7",))
+    await db.execute_write("UPDATE accounts SET enabled=1 WHERE id='tg-7'")
     await SettingsRepo(db).set_flag("degraded_active", "false")
 
-    async def broken_refresh(account_id: str):
-        del account_id
+    async def broken_refresh(_aid: str) -> None:
         raise RuntimeError("exchange down")
 
-    runtime.refresh_snapshot = broken_refresh
-    refreshed = await service.status(7, refresh=True)
-    assert refreshed.state is StatusState.STALE
-    assert refreshed.reason is StatusReason.ASTER_UNAVAILABLE
-    assert refreshed.remediation is StatusRemediation.REFRESH
-    # The last useful snapshot is preserved without a minted timestamp.
-    assert refreshed.positions_count == 0
-    assert refreshed.snapshot_captured_at is None
-    assert refreshed.last_check_at is not None
+    rt.refresh_snapshot = broken_refresh
+    ref = await svc.status(7, refresh=True)
+    assert (
+        ref.state is S.STALE and ref.reason is R.ASTER_UNAVAILABLE and ref.remediation is M.REFRESH
+    )
+    assert (
+        ref.positions_count == 0
+        and ref.snapshot_captured_at is None
+        and ref.last_check_at is not None
+    )
 
 
-async def test_routine_master_reverification_is_not_a_user_facing_degradation(environment):
-    """The scheduled boundary must not read to a user as a fault.
-
-    ``_establish_master_boundary`` fail-closes on schedule (every few sweeps),
-    rebuilds the master against REST and proves convergence again within
-    seconds. Showing that as DEGRADED made Dashboard/Positions/Status flash
-    "requires attention" several times a minute for routine work. Only the
-    trading gate should care; every genuine fault stays visible.
-    """
-    db, _, _, _, service = environment
+async def test_routine_master_reverification_is_not_a_user_facing_degradation(environment) -> None:
+    db, _, _, _, svc = environment
     settings = SettingsRepo(db)
     await settings.set_flag("degraded", "periodic-snapshot")
-    await settings.set_flag("ready", "false")
-    await settings.set_flag("heartbeat_at", str(int(time.time() * 1000)))
+    await settings.set_flags({"ready": "false", "heartbeat_at": str(int(time.time() * 1000))})
+    dash = await svc.dashboard(7)
+    assert dash.system_state is SYS.READY and dash.copy_state is not C.DEGRADED
+    assert (await svc.positions(7)).is_stale is False and (
+        await svc.status(7)
+    ).system_state is SYS.READY
 
-    dashboard = await service.dashboard(7)
-    assert dashboard.system_state is SystemState.READY
-    assert dashboard.copy_state is not CopyState.DEGRADED
-    positions = await service.positions(7)
-    assert positions.is_stale is False
-    status = await service.status(7)
-    assert status.system_state is SystemState.READY
-
-    # A real fault is reported exactly as before.
     await settings.set_flag("degraded", "sweep-failed:tg-7:timeout")
-    faulted = await service.dashboard(7)
-    assert faulted.system_state is SystemState.DEGRADED
-    assert faulted.copy_state is CopyState.DEGRADED
-    assert faulted.message == "runtime requires attention"
-
-    # The latch still rules when no routine reason explains it.
+    fault = await svc.dashboard(7)
+    assert fault.system_state is SYS.DEGRADED and fault.copy_state is C.DEGRADED
+    assert fault.message == "runtime requires attention"
     await settings.set_flag("degraded", "")
-    assert (await service.dashboard(7)).system_state is SystemState.DEGRADED
+    assert (await svc.dashboard(7)).system_state is SYS.DEGRADED
 
 
-async def test_master_stream_blip_is_not_a_user_facing_fault(environment):
-    """Reconnect churn is engine work, not a user-visible incident.
-
-    A dropped master stream re-listens within seconds and the reconciler keeps
-    REST snapshots flowing, so painting "requires attention" for the blip would
-    jitter every screen; the recovery reasons inherit the same treatment.
-    """
-    db, _, _, _, service = environment
-    settings = SettingsRepo(db)
-    now_ms = int(time.time() * 1000)
+async def test_master_stream_blip_is_not_a_user_facing_fault(environment) -> None:
+    db, _, _, _, svc = environment
+    settings, now_ms = SettingsRepo(db), str(int(time.time() * 1000))
     for reason in (
         "stream-disconnected",
         "stream-reconnecting",
@@ -1796,169 +1042,106 @@ async def test_master_stream_blip_is_not_a_user_facing_fault(environment):
         "master-recovery:master-dirty:timeout",
     ):
         await settings.set_flag("degraded", reason)
-        await settings.set_flag("degraded_since", str(now_ms))
-        await settings.set_flag("ready", "false")
-        await settings.set_flag("heartbeat_at", str(now_ms))
-        dashboard = await service.dashboard(7)
-        assert dashboard.system_state is SystemState.READY, reason
+        await settings.set_flags(
+            {"degraded_since": now_ms, "ready": "false", "heartbeat_at": now_ms}
+        )
+        assert (await svc.dashboard(7)).system_state is SYS.READY, reason
 
 
-async def test_aged_verification_evidence_does_not_paint_the_status_stale(environment):
-    """Verification *age* is not a fault, and the evidence TTL is one minute.
+async def test_aged_verification_evidence_does_not_paint_the_status_stale(environment) -> None:
+    _, rt, _, clk, svc = environment
+    base = await svc.status(7, refresh=True)
+    assert base.state is S.READY and base.permissions_state is P.VALID
 
-    A cached triple (read/perp/withdraw) stays the last proven truth; the row
-    carries its age (`Проверка: 13:28`) and the screen re-verifies itself on
-    open. Collapsing the overall verdict for it told a healthy account "data is
-    stale" on every look. An attempted verification that fails is different and
-    must still be reported.
-    """
-    _, runtime, _, clock, service = environment
-    baseline = await service.status(7, refresh=True)
-    assert baseline.state is StatusState.READY
-    assert baseline.permissions_state is PermissionsState.VALID
-
-    # An hour later the evidence TTL (60 s) has long expired while the cached
-    # snapshot stays inside its own bound, exactly as in a real process.
-    async def cached_with_stamp(account_id: str):
+    async def cached_stamped(_aid: str) -> Any:
         return {"positions": {}, "open_orders": []}, datetime(2026, 8, 23, 12, 59, 45, tzinfo=UTC)
 
-    runtime.cached_snapshot = cached_with_stamp
-    clock.value = datetime(2026, 8, 23, 13, 0, tzinfo=UTC)
-    aged = await service.status(7)
-    assert aged.permissions_state is PermissionsState.STALE
-    assert aged.state is StatusState.READY
-    assert aged.reason is StatusReason.NONE
-    assert aged.remediation is None
+    rt.cached_snapshot = cached_stamped
+    clk.value = datetime(2026, 8, 23, 13, 0, tzinfo=UTC)
+    aged = await svc.status(7)
+    assert aged.permissions_state is P.STALE and aged.state is S.READY
+    assert aged.reason is R.NONE and aged.remediation is None
 
-    def failing_refresh(account_id: str):
-        raise ServiceUnavailableError("signed permission read failed")
+    def fail_refresh(_aid: str) -> None:
+        raise m.ServiceUnavailableError("signed permission read failed")
 
-    runtime.refresh_agent_permission = failing_refresh
-    failed = await service.status(7, refresh=True)
-    assert failed.state is StatusState.STALE
-    assert failed.reason is StatusReason.PERMISSION_STALE
+    rt.refresh_agent_permission = fail_refresh
+    failed = await svc.status(7, refresh=True)
+    assert failed.state is S.STALE and failed.reason is R.PERMISSION_STALE
 
 
-async def test_sustained_routine_window_finally_reads_as_degraded(environment):
-    """Churn that does not close stops being churn.
-
-    The same reason that is hidden for seconds must surface once the engine has
-    been fail-closed long enough that it is stuck rather than self-repairing.
-    """
-    db, _, _, _, service = environment
-    settings = SettingsRepo(db)
-    now_ms = int(time.time() * 1000)
+async def test_sustained_routine_window_finally_reads_as_degraded(environment) -> None:
+    db, _, _, _, svc = environment
+    settings, now_ms = SettingsRepo(db), int(time.time() * 1000)
     await settings.set_flag("degraded", "periodic-snapshot")
-    await settings.set_flag("degraded_since", str(now_ms - 30_000))
-    await settings.set_flag("ready", "false")
-    await settings.set_flag("heartbeat_at", str(now_ms))
-
-    dashboard = await service.dashboard(7)
-    assert dashboard.system_state is SystemState.DEGRADED
-    assert dashboard.copy_state is CopyState.DEGRADED
-    assert (await service.status(7)).system_state is SystemState.DEGRADED
+    await settings.set_flags(
+        {"degraded_since": str(now_ms - 30_000), "ready": "false", "heartbeat_at": str(now_ms)}
+    )
+    dash = await svc.dashboard(7)
+    assert dash.system_state is SYS.DEGRADED and dash.copy_state is C.DEGRADED
+    assert (await svc.status(7)).system_state is SYS.DEGRADED
 
 
-async def test_degraded_episode_clock_survives_rearming_but_not_recovery(environment):
-    """One episode keeps one start time; a cleared episode starts over."""
+async def test_degraded_episode_clock_survives_rearming_but_not_recovery(environment) -> None:
     db, _, _, _, _ = environment
-    settings = SettingsRepo(db)
-    now_ms = int(time.time() * 1000)
-
+    settings, now_ms = SettingsRepo(db), int(time.time() * 1000)
     await settings.set_flag("degraded", "periodic-snapshot")
     assert int(str(await settings.get_flag("degraded_since"))) > now_ms - 5_000
-    # A re-arm inside the same episode (the next boundary, or a stream blip)
-    # must not restart the clock, or a stuck engine could hide forever.
     await settings.set_flag("degraded_since", str(now_ms - 60_000))
     await settings.set_flag("degraded", "master-dirty")
     assert str(await settings.get_flag("degraded_since")) == str(now_ms - 60_000)
-
     await settings.clear_degraded()
     assert await settings.get_flag("degraded_since") == ""
     await settings.set_flag("degraded", "master-dirty")
     assert int(str(await settings.get_flag("degraded_since"))) > now_ms - 5_000
 
 
-async def test_system_state_handles_stale_bad_heartbeat_and_unknown_runtime(environment):
-    db, runtime, _, _, service = environment
-    await SettingsRepo(db).set_flag("ready", "true")
-    await SettingsRepo(db).set_flag("heartbeat_at", "not-a-number")
-    stale = await service.dashboard(7)
-    assert stale.system_state.value == "stale"
-
+async def test_system_state_handles_stale_bad_heartbeat_and_unknown_runtime(environment) -> None:
+    db, rt, _, _, svc = environment
+    await SettingsRepo(db).set_flags({"ready": "true", "heartbeat_at": "not-a-number"})
+    assert (await svc.dashboard(7)).system_state.value == "stale"
     await SettingsRepo(db).set_flag("ready", "mystery")
-    runtime.ready = False
-    unknown = await service.dashboard(7)
-    assert unknown.system_state.value == "unknown"
-
+    rt.ready = False
+    assert (await svc.dashboard(7)).system_state.value == "unknown"
     await SettingsRepo(db).set_flag("ready", "false")
-    assert (await service.dashboard(7)).system_state.value == "unknown"
+    assert (await svc.dashboard(7)).system_state.value == "unknown"
 
 
-async def test_activity_paging_validation_and_notification_toggle(environment):
-    db, _, _, clock, service = environment
-    events = EventRepository(db)
-    scope = HistoryScope("tg-7", "testnet")
-    base_ms = int(clock().timestamp() * 1000) - 600_000
-    for index in range(11):
-        await events.record(
-            scope,
-            kind="POSITION_OPENED",
-            occurred_at=base_ms + index,
-            recorded_at=base_ms + index,
-            facts={"symbol": "BTCUSDT", "side": "LONG", "entry_qty": "0.1"},
-            dedup_key=f"evt:page:{index}",
-            trade_ref="ref-1",
-            notify_eligible=False,
+async def test_activity_paging_validation_and_notification_toggle(environment) -> None:
+    db, _, _, clk, svc = environment
+    events, base_ms = EventRepository(db), clk.ms() - 600_000
+    for i in range(11):
+        await _rec(
+            events,
+            "POSITION_OPENED",
+            base_ms + i,
+            {"symbol": "BTCUSDT", "side": "LONG", "entry_qty": "0.1"},
+            f"evt:page:{i}",
         )
-    first = await service.activity(7)
-    second = await service.activity(7, page=1)
-    assert first.has_next is True
-    assert second.has_previous is True
-    assert second.page == 1
-    assert len(first.items) == 10
-    assert len(second.items) == 1
-    # The adapter reads confirmed user events: titles come from the shared
-    # presenter and the status surface is always the completed fact.
-    assert first.items[0].category.value == "trade"
-    assert first.items[0].title.splitlines()[0] == "Открыта BTCUSDT · LONG"
-    assert first.items[0].status.value == "completed"
-    assert first.items[0].symbol == "BTCUSDT"
-    with pytest.raises(ValidationError):
-        await service.activity(7, page=-1)
-    with pytest.raises(ValidationError):
-        await service.activity(7, page=True)
-    with pytest.raises(ValidationError):
-        await service.activity(7, filter="invalid_filter")  # type: ignore[arg-type]
-
-    disabled = await service.set_notifications(7, False)
-    assert disabled.enabled is False
-    assert (await service.notification_settings(7)).enabled is False
-    with pytest.raises(ValidationError):
-        await service.set_notifications(7, "false")  # type: ignore[arg-type]
+    p0, p1 = await svc.activity(7), await svc.activity(7, page=1)
+    assert (
+        p0.has_next
+        and p1.has_previous
+        and p1.page == 1
+        and len(p0.items) == 10
+        and len(p1.items) == 1
+    )
+    it = p0.items[0]
+    assert it.category.value == "trade" and it.title.splitlines()[0] == "Открыта BTCUSDT · LONG"
+    assert it.status.value == "completed" and it.symbol == "BTCUSDT"
+    bad: Any = svc
+    for kw in ({"page": -1}, {"page": True}, {"filter": "invalid_filter"}):
+        with pytest.raises(m.ValidationError):
+            await bad.activity(7, **kw)
+    assert (await svc.set_notifications(7, False)).enabled is False
+    assert (await svc.notification_settings(7)).enabled is False
+    with pytest.raises(m.ValidationError):
+        await bad.set_notifications(7, "false")
 
 
-async def test_activity_safe_mapping_filters_and_sorts(environment):
-    """The activity view-model never leaks journal/event internals to the UI.
-
-    The legacy adapter now reads the user-event feed: trade kinds map to the
-    trade category, system kinds to system, titles come from the shared
-    presenter, and ordering is ``occurred_at DESC`` (newest first).  The test
-    then asserts:
-
-    * all forbidden fields stay out of the DTO;
-    * categories split cleanly into trade / system;
-    * filtering by ``ActivityFilter`` returns exactly the expected subset;
-    * ordering is newest first;
-    * every confirmed event is a completed fact with no remediation copy.
-    """
-    from copytradeaster.application.models import ActivityCategory
-
-    db, _, _, clock, service = environment
-    events = EventRepository(db)
-    scope = HistoryScope("tg-7", "testnet")
-    now_ms = int(clock().timestamp() * 1000)
-    base = now_ms - 1_800_000
+async def test_activity_safe_mapping_filters_and_sorts(environment) -> None:
+    db, _, _, clk, svc = environment
+    events, base = EventRepository(db), clk.ms() - 1_800_000
     specs: list[tuple[str, str, dict[str, str], str | None]] = [
         (
             "trade-open",
@@ -1984,40 +1167,16 @@ async def test_activity_safe_mapping_filters_and_sorts(environment):
             },
             "ref-close",
         ),
-        (
-            "sys-risk",
-            "RISK_CHANGED",
-            {"risk_percent": "0.02", "previous_percent": "0.01"},
-            None,
-        ),
+        ("sys-risk", "RISK_CHANGED", {"risk_percent": "0.02", "previous_percent": "0.01"}, None),
         ("sys-pause", "COPY_PAUSED", {"symbol": "BTCUSDT"}, None),
-        (
-            "sys-skip",
-            "ENTRY_SKIPPED",
-            {"symbol": "SOLUSDT", "reason": "ENTRY_DEVIATION"},
-            None,
-        ),
+        ("sys-skip", "ENTRY_SKIPPED", {"symbol": "SOLUSDT", "reason": "ENTRY_DEVIATION"}, None),
     ]
-    for position, (name, kind, facts, ref) in enumerate(specs):
-        await events.record(
-            scope,
-            kind=kind,
-            occurred_at=base + position * 60_000,
-            recorded_at=base + position * 60_000,
-            facts=facts,
-            dedup_key=f"evt:safe:{name}",
-            trade_ref=ref,
-            notify_eligible=False,
-        )
+    for i, (name, kind, facts, ref) in enumerate(specs):
+        await _rec(events, kind, base + i * 60_000, facts, f"evt:safe:{name}", ref)
 
-    # --- default (all) -------------------------------------------------------
-    all_page = await service.activity(7)
-    assert all_page.filter.value == "all"
-    assert all_page.page == 0
-    assert all_page.has_next is False
-    titles = [item.title.splitlines()[0] for item in all_page.items]
-    # Newest first by ``occurred_at``: the entry skip is newest, the open oldest.
-    assert titles == [
+    all_p = await svc.activity(7)
+    assert all_p.filter.value == "all" and all_p.page == 0 and all_p.has_next is False
+    assert [i.title.splitlines()[0] for i in all_p.items] == [
         "Вход SOLUSDT пропущен",
         "Копирование приостановлено. Открытые позиции и защита продолжают работать.",
         "Риск на сделку изменён: 1,0% → 2,0%",
@@ -2025,850 +1184,603 @@ async def test_activity_safe_mapping_filters_and_sorts(environment):
         "Стоп BTCUSDT установлен: 61 500",
         "Открыта BTCUSDT · LONG",
     ]
-
-    # --- filter trade --------------------------------------------------------
-    trade_page = await service.activity(7, filter="trade")
-    trade_categories = {item.category for item in trade_page.items}
-    assert trade_categories == {ActivityCategory.TRADE}
-    assert all(item.symbol for item in trade_page.items)
-    assert trade_page.filter.value == "trade"
-
-    # --- filter system -------------------------------------------------------
-    system_page = await service.activity(7, filter="system")
-    assert {item.category for item in system_page.items} == {ActivityCategory.SYSTEM}
-
-    # --- filter=str variants -------------------------------------------------
-    by_string = await service.activity(7, filter="trade")
-    assert [item.title for item in by_string.items] == [item.title for item in trade_page.items]
-
-    # --- confirmed events only: no pending/failed remediation copy -----------
-    for item in all_page.items:
-        assert item.status.value == "completed"
-        assert item.remediation is None
-
-    # --- forbidden fields never appear on the DTO ----------------------------
-    for item in all_page.items:
-        for forbidden in (
-            "ref-open",
-            "ref-close",
-            "evt:safe:",
-            "dedup_key",
-            "tg-7",
-            "0x1111111111111111111111111111111111111111",
-            "0x2222222222222222222222222222222222222222",
-            "client_order_id",
-            "nonce",
-        ):
-            assert forbidden not in (item.title or "")
+    trd_p, sys_p = await svc.activity(7, filter="trade"), await svc.activity(7, filter="system")
+    assert {i.category for i in trd_p.items} == {m.ActivityCategory.TRADE} and all(
+        i.symbol for i in trd_p.items
+    )
+    assert trd_p.filter.value == "trade" and {i.category for i in sys_p.items} == {
+        m.ActivityCategory.SYSTEM
+    }
+    assert [i.title for i in (await svc.activity(7, filter="trade")).items] == [
+        i.title for i in trd_p.items
+    ]
+    forbidden = (
+        "ref-open",
+        "ref-close",
+        "evt:safe:",
+        "dedup_key",
+        "tg-7",
+        U1,
+        U2,
+        "client_order_id",
+        "nonce",
+    )
+    for it in all_p.items:
+        assert it.status.value == "completed" and it.remediation is None
+        assert all(tok not in (it.title or "") for tok in forbidden)
 
 
-def _as_iso_datetime(value: str | datetime) -> datetime:
-    if isinstance(value, datetime):
-        return value
-    if value.endswith("Z"):
-        value = value[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+async def test_activity_pagination_boundary(environment) -> None:
+    db, _, _, clk, svc = environment
+    events, base_ms = EventRepository(db), clk.ms() - 3_600_000
+    for i in range(25):
+        await _rec(
+            events,
+            "POSITION_OPENED",
+            base_ms + i,
+            {"symbol": "BTCUSDT", "side": "LONG", "entry_qty": "0.1"},
+            f"evt:pg:{i:02d}",
+        )
+    pages = [await svc.activity(7, page=p) for p in range(4)]
+    assert [(p.has_next, p.has_previous, len(p.items)) for p in pages] == [
+        (True, False, 10),
+        (True, True, 10),
+        (False, True, 5),
+        (False, True, 0),
+    ]
+    seen = [
+        it.symbol
+        for p in pages[:3]
+        for it in p.items
+        if it.category is m.ActivityCategory.TRADE
+        and it.status.value == "completed"
+        and it.title.splitlines()[0] == "Открыта BTCUSDT · LONG"
+    ]
+    assert seen == ["BTCUSDT"] * 25
 
 
-async def test_activity_pagination_boundary(environment):
-    """Pagination is stable: pages slice the same feed cursor in order."""
-    from copytradeaster.application.models import ActivityCategory
-
-    db, _, _, clock, service = environment
-    events = EventRepository(db)
-    scope = HistoryScope("tg-7", "testnet")
-    base_ms = int(clock().timestamp() * 1000) - 3_600_000
-    for index in range(25):
-        await events.record(
-            scope,
-            kind="POSITION_OPENED",
-            occurred_at=base_ms + index,
-            recorded_at=base_ms + index,
-            facts={"symbol": "BTCUSDT", "side": "LONG", "entry_qty": "0.1"},
-            dedup_key=f"evt:pg:{index:02d}",
-            trade_ref="ref-1",
-            notify_eligible=False,
+async def test_activity_category_filter_paginates_the_filtered_set(environment) -> None:
+    db, _, _, clk, svc = environment
+    events, base_ms = EventRepository(db), clk.ms() - 7_200_000
+    specs = [(f"sys-{i:02d}", "ENTRY_SKIPPED") for i in range(14)] + [
+        (f"trd-{i:02d}", "POSITION_OPENED") for i in range(14)
+    ]
+    for pos, (name, kind) in enumerate(specs):
+        is_sys = kind == "ENTRY_SKIPPED"
+        extra = (
+            {"reason": f"ENTRY_DEVIATION_{pos:02d}"}
+            if is_sys
+            else {"side": "LONG", "entry_qty": "0.1"}
+        )
+        await _rec(
+            events,
+            kind,
+            base_ms + pos * 60_000,
+            {"symbol": "BTCUSDT", **extra},
+            f"evt:cat:{name}",
+            None if is_sys else "ref-1",
         )
 
-    page0 = await service.activity(7)
-    page1 = await service.activity(7, page=1)
-    page2 = await service.activity(7, page=2)
-    page3 = await service.activity(7, page=3)
+    async def collect(flt: str) -> list[Any]:
+        out: list[Any] = []
+        for page in range(20):
+            res = await svc.activity(7, page=page, filter=flt)
+            if flt != "all":
+                exp = m.ActivityCategory.TRADE if flt == "trade" else m.ActivityCategory.SYSTEM
+                assert {i.category for i in res.items} <= {exp}
+            out.extend(res.items)
+            if not res.has_next:
+                return out
+        raise AssertionError("pagination did not terminate")
 
-    assert page0.has_next is True
-    assert page1.has_next is True
-    assert page2.has_next is False
-    assert page3.has_next is False
-    assert page0.has_previous is False
-    assert page1.has_previous is True
-    assert page2.has_previous is True
-    assert page3.has_previous is True
+    all_it, trd_it, sys_it = await collect("all"), await collect("trade"), await collect("system")
+    s0, s1 = (
+        await svc.activity(7, page=0, filter="system"),
+        await svc.activity(7, page=1, filter="system"),
+    )
+    t0, t1 = (
+        await svc.activity(7, page=0, filter="trade"),
+        await svc.activity(7, page=1, filter="trade"),
+    )
+    assert (
+        len(s0.items) == 10
+        and s0.has_next
+        and len(s1.items) == 4
+        and not s1.has_next
+        and s1.has_previous
+    )
+    assert len(t0.items) == 10 and t0.has_next and len(t1.items) == 4 and not t1.has_next
 
-    assert len(page0.items) == 10
-    assert len(page1.items) == 10
-    assert len(page2.items) == 5
-    assert page3.items == ()
+    all_k = [(i.title, i.occurred_at) for i in all_it]
+    trd_k, sys_k = (
+        {(i.title, i.occurred_at) for i in trd_it},
+        {(i.title, i.occurred_at) for i in sys_it},
+    )
+    assert (
+        len(all_it) == len(set(all_k)) == 28
+        and len(trd_it) == len(trd_k) == 14
+        and len(sys_it) == len(sys_k) == 14
+    )
+    assert trd_k | sys_k == set(all_k) and not (trd_k & sys_k)
+    assert {i.category for i in trd_it} == {m.ActivityCategory.TRADE} and {
+        i.category for i in sys_it
+    } == {m.ActivityCategory.SYSTEM}
+    assert all(i.title.splitlines()[0] == "Открыта BTCUSDT · LONG" for i in trd_it)
+    assert all(i.title.startswith("Вход BTCUSDT пропущен") for i in sys_it)
+    for items in (all_it, trd_it, sys_it):
+        stamps = [i.occurred_at for i in items]
+        assert stamps == sorted(stamps, reverse=True)
 
-    # Each item is a trade event with the expected safe title.
-    seen_symbols = []
-    for page in (page0, page1, page2):
-        for item in page.items:
-            assert item.category is ActivityCategory.TRADE
-            assert item.status.value == "completed"
-            assert item.symbol == "BTCUSDT"
-            assert item.title.splitlines()[0] == "Открыта BTCUSDT · LONG"
-            seen_symbols.append(item.symbol)
-    assert seen_symbols == ["BTCUSDT"] * 25
+
+async def test_permission_refresh_failures_and_expiry_fail_closed(environment) -> None:
+    db, rt, _, _, svc = environment
+    await svc.pause(7)
+    conf = await svc.begin_confirmation(7, A.RESUME)
+    rt.refresh_agent_permission = lambda _aid: _val(signer="")
+    await AgentValidationRepo(db).upsert(
+        "tg-7", validation=_val(checked_at="2026-08-23T11:00:00+00:00")
+    )
+    with pytest.raises(m.StaleOperationError):
+        await svc.confirm_action(7, conf)
+
+    await AgentValidationRepo(db).upsert("tg-7", validation=_val(expired_ms=1))
+
+    def fail_perm(_aid: str) -> None:
+        raise m.ServiceUnavailableError("signed read unavailable")
+
+    rt.refresh_agent_permission = fail_perm
+    with pytest.raises(m.ServiceUnavailableError):
+        await _do_confirm(svc, 7, A.RESUME)
 
 
-async def test_activity_category_filter_paginates_the_filtered_set(environment):
-    """The trade/system filter must run in SQL, before LIMIT.
+async def test_resume_runtime_failure_rolls_policy_back(environment) -> None:
+    db, rt, _, _, svc = environment
+    await svc.pause(7)
+    rt.fail_resume = True
+    with pytest.raises(m.ServiceUnavailableError):
+        await _do_confirm(svc, 7, A.RESUME)
+    await _assert_paused_pol(db)
 
-    Regression for a P1 pagination bug, kept for the feed read path: the
-    kind predicate is applied by the repository SQL *before* the LIMIT
-    window.  If it were applied in Python after truncation:
 
-    * a ``system`` page could come back **empty** with ``has_next=False``
-      although matching rows existed further down the feed;
-    * page N would offset the **general** feed, so rows were silently skipped.
+async def test_resume_rejects_account_disabled_or_runtime_removed_during_checks(
+    environment,
+) -> None:
+    db, rt, _, _, svc = environment
+    await svc.pause(7)
 
-    The feed here is laid out so every system row sits outside the first
-    11 general rows: 14 system rows (older) followed by 14 trade rows
-    (newest), each with a unique strictly-ordered ``occurred_at``.
-    """
-    from copytradeaster.application.models import ActivityCategory
+    async def disable(aid: str, _snap: Any) -> None:
+        await db.execute_write("UPDATE accounts SET enabled=0 WHERE id=?", (aid,))
 
-    db, _, _, clock, service = environment
-    events = EventRepository(db)
-    scope = HistoryScope("tg-7", "testnet")
-    base_ms = int(clock().timestamp() * 1000) - 7_200_000
+    rt.validate_resume_safety = disable
+    with pytest.raises(m.AuthorizationError, match="disconnected"):
+        await _do_confirm(svc, 7, A.RESUME)
 
-    # Oldest -> newest: system rows first, then trade rows on top.
-    specs: list[tuple[str, str]] = [(f"sys-{i:02d}", "ENTRY_SKIPPED") for i in range(14)]
-    specs += [(f"trd-{i:02d}", "POSITION_OPENED") for i in range(14)]
+    await db.execute_write("UPDATE accounts SET enabled=1 WHERE id='tg-7'")
+    rt.follower_registry.account_ids.add("tg-7")
 
-    for position, (name, kind) in enumerate(specs):
-        facts: dict[str, str] = {"symbol": "BTCUSDT"}
-        trade_ref: str | None = "ref-1"
-        if kind == "ENTRY_SKIPPED":
-            # Distinct synthetic reasons stay out of the copy by design: an
-            # unknown code must never reach the user, so these rows share one
-            # title and stay distinct by ``occurred_at``.
-            facts["reason"] = f"ENTRY_DEVIATION_{position:02d}"
-            trade_ref = None
-        else:
-            facts.update({"side": "LONG", "entry_qty": "0.1"})
-        await events.record(
-            scope,
-            kind=kind,
-            occurred_at=base_ms + position * 60_000,
-            recorded_at=base_ms + position * 60_000,
-            facts=facts,
-            dedup_key=f"evt:cat:{name}",
-            trade_ref=trade_ref,
-            notify_eligible=False,
+    async def remove_rt(_aid: str, _snap: Any) -> None:
+        rt.follower_registry.account_ids.clear()
+
+    rt.validate_resume_safety = remove_rt
+    with pytest.raises(m.StaleOperationError, match="runtime changed"):
+        await _do_confirm(svc, 7, A.RESUME)
+
+
+async def test_confirmation_shape_owner_action_and_token_errors(environment) -> None:
+    _, _, _, _, svc = environment
+    conf = await svc.begin_confirmation(7, A.RESUME)
+    bad_svc: Any = svc
+    for bad in (
+        object(),
+        m.Confirmation("", conf.action, conf.account_id),
+        m.Confirmation("x" * 17, conf.action, conf.account_id),
+    ):
+        with pytest.raises(m.ConfirmationExpiredError):
+            await bad_svc.confirm_action(7, bad)
+    own = await svc.begin_confirmation(7, A.DISCONNECT)
+    with pytest.raises(m.AuthorizationError):
+        await svc.confirm_action(8, own)
+    with pytest.raises(m.AuthorizationError):
+        await svc.confirm_action(
+            7, m.Confirmation(own.token, own.action, "tg-other", own.expires_at)
         )
 
-    def identity(item: object) -> tuple[str, object]:
-        return (item.title, item.occurred_at)  # type: ignore[attr-defined]
 
-    async def collect(flt: str) -> list[object]:
-        collected: list[object] = []
-        page = 0
-        while True:
-            result = await service.activity(7, page=page, filter=flt)
-            if flt == "trade":
-                assert {i.category for i in result.items} <= {ActivityCategory.TRADE}
-            elif flt == "system":
-                assert {i.category for i in result.items} <= {ActivityCategory.SYSTEM}
-            collected.extend(result.items)
-            if not result.has_next:
-                return collected
-            page += 1
-            assert page < 20, "pagination did not terminate"
-
-    all_items = await collect("all")
-    trade_items = await collect("trade")
-    system_items = await collect("system")
-
-    # --- the exact failure the old code produced ----------------------------
-    # The first 11 general rows were all trade, so a Python-side filter left
-    # the first system page empty and reported has_next=False.
-    first_system = await service.activity(7, page=0, filter="system")
-    assert len(first_system.items) == 10
-    assert first_system.has_next is True
-    second_system = await service.activity(7, page=1, filter="system")
-    assert len(second_system.items) == 4
-    assert second_system.has_next is False
-    assert second_system.has_previous is True
-
-    first_trade = await service.activity(7, page=0, filter="trade")
-    assert len(first_trade.items) == 10
-    assert first_trade.has_next is True
-    second_trade = await service.activity(7, page=1, filter="trade")
-    assert len(second_trade.items) == 4
-    assert second_trade.has_next is False
-
-    # --- completeness: no gaps, no duplicates -------------------------------
-    assert len(all_items) == 28
-    assert len(trade_items) == 14
-    assert len(system_items) == 14
-
-    all_keys = [identity(i) for i in all_items]
-    trade_keys = {identity(i) for i in trade_items}
-    system_keys = {identity(i) for i in system_items}
-    assert len(set(all_keys)) == 28, "duplicate rows across pages"
-    assert len(trade_keys) == 14, "duplicate trade rows across pages"
-    assert len(system_keys) == 14, "duplicate system rows across pages"
-
-    # trade + system is an exact partition of the unfiltered journal.
-    assert trade_keys | system_keys == set(all_keys)
-    assert not trade_keys & system_keys
-
-    # --- category purity ----------------------------------------------------
-    assert {i.category for i in trade_items} == {ActivityCategory.TRADE}
-    assert {i.category for i in system_items} == {ActivityCategory.SYSTEM}
-    assert all(i.title.splitlines()[0] == "Открыта BTCUSDT · LONG" for i in trade_items)
-    assert all(i.title.startswith("Вход BTCUSDT пропущен") for i in system_items)
-
-    # --- ordering holds across page boundaries ------------------------------
-    for items in (all_items, trade_items, system_items):
-        stamps = [i.occurred_at for i in items]  # type: ignore[attr-defined]
-        assert stamps == sorted(stamps, reverse=True), "order broken across pages"
-
-
-async def test_permission_refresh_failures_and_expiry_fail_closed(environment):
-    db, runtime, _, _, service = environment
-    await service.pause(7)
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-
-    runtime.refresh_agent_permission = lambda account_id: AgentValidation(
-        signer_address="",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at="2026-08-23T12:00:00+00:00",
-    )
-    await AgentValidationRepo(db).upsert(
-        "tg-7",
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at="2026-08-23T11:00:00+00:00",
-    )
-    with pytest.raises(StaleOperationError):
-        await service.confirm_action(7, confirmation)
-
-    await AgentValidationRepo(db).upsert(
-        "tg-7",
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=1,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at="2026-08-23T12:00:00+00:00",
-    )
-    runtime.refresh_agent_permission = lambda account_id: (_ for _ in ()).throw(
-        ServiceUnavailableError("signed read unavailable")
-    )
-    next_confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(ServiceUnavailableError):
-        await service.confirm_action(7, next_confirmation)
-
-
-async def test_resume_runtime_failure_rolls_policy_back(environment):
-    db, runtime, _, _, service = environment
-    await service.pause(7)
-    runtime.fail_resume = True
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(ServiceUnavailableError):
-        await service.confirm_action(7, confirmation)
-    policy = await SettingsRepo(db).get_policy("tg-7")
-    assert policy is not None and policy.allow_new_entries is False
-
-
-async def test_resume_rejects_account_disabled_or_runtime_removed_during_checks(environment):
-    db, runtime, _, _, service = environment
-    await service.pause(7)
-
-    async def disable(account_id: str, snapshot):
-        del snapshot
-        await db.execute_write("UPDATE accounts SET enabled=0 WHERE id=?", (account_id,))
-
-    runtime.validate_resume_safety = disable
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(AuthorizationError, match="disconnected"):
-        await service.confirm_action(7, confirmation)
-
-    await db.execute_write("UPDATE accounts SET enabled=1 WHERE id=?", ("tg-7",))
-    runtime.follower_registry.account_ids.add("tg-7")
-
-    async def remove_runtime(account_id: str, snapshot):
-        del account_id, snapshot
-        runtime.follower_registry.account_ids.clear()
-
-    runtime.validate_resume_safety = remove_runtime
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(StaleOperationError, match="runtime changed"):
-        await service.confirm_action(7, confirmation)
-
-
-async def test_confirmation_shape_owner_action_and_token_errors(environment):
-    _, _, _, _, service = environment
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(7, object())  # type: ignore[arg-type]
-    malformed = type(confirmation)("", confirmation.action, confirmation.account_id)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(7, malformed)
-    oversized = type(confirmation)("x" * 17, confirmation.action, confirmation.account_id)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(7, oversized)
-    wrong_owner = await service.begin_confirmation(7, ConfirmationAction.DISCONNECT)
-    with pytest.raises(AuthorizationError):
-        await service.confirm_action(8, wrong_owner)
-    wrong_scope = type(wrong_owner)(
-        wrong_owner.token,
-        wrong_owner.action,
-        "tg-other",
-        wrong_owner.expires_at,
-    )
-    with pytest.raises(AuthorizationError):
-        await service.confirm_action(7, wrong_scope)
-
-
-async def test_admin_reconcile_and_confirmation_required_paths(environment):
-    db, runtime, _, _, service = environment
-    dashboard = await service.admin_dashboard(100)
-    assert dashboard.accounts_count == 1
-    await service.admin_reconcile(100, "tg-7")
-    assert ("reconcile_account", "tg-7") in runtime.actions
-    await service.admin_reconcile(100)
-    assert ("reconcile_all",) in runtime.actions
-    with pytest.raises(ValidationError):
-        await service.admin_reconcile(100, "not-follower")
-    with pytest.raises(ConfirmationExpiredError):
-        await service.admin_pause(100)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.admin_resume(100)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.admin_emergency(100)
-
-    runtime.emergency_controller.success = False
-    confirmation = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_EMERGENCY)
-    with pytest.raises(ServiceUnavailableError):
-        await service.admin_emergency(100, confirmation)
+async def test_admin_reconcile_and_confirmation_required_paths(environment) -> None:
+    db, rt, _, _, svc = environment
+    assert (await svc.admin_dashboard(100)).accounts_count == 1
+    await svc.admin_reconcile(100, "tg-7")
+    await svc.admin_reconcile(100)
+    assert ("reconcile_account", "tg-7") in rt.actions and ("reconcile_all",) in rt.actions
+    with pytest.raises(m.ValidationError):
+        await svc.admin_reconcile(100, "not-follower")
+    for call in (svc.admin_pause, svc.admin_resume, svc.admin_emergency):
+        with pytest.raises(m.ConfirmationExpiredError):
+            await call(100)
+    rt.emergency_controller.success = False
+    with pytest.raises(m.ServiceUnavailableError):
+        await svc.admin_emergency(100, await svc.begin_confirmation(100, A.GLOBAL_EMERGENCY))
     assert await SettingsRepo(db).get_flag("allow_new_entries") == "false"
 
 
-async def test_admin_user_and_follower_pages_are_bounded_and_idempotent(environment):
-    db, runtime, _, _, service = environment
+async def test_admin_user_and_follower_pages_are_bounded_and_idempotent(environment) -> None:
+    db, rt, _, _, svc = environment
     users = TelegramUserRepo(db)
     for target in range(200, 212):
         await users.upsert(target, target)
+    p0, p1 = await svc.admin_users(100), await svc.admin_users(100, page=1)
+    assert len(p0.items) == 10 and p0.has_next and p1.has_previous
 
-    first = await service.admin_users(100)
-    second = await service.admin_users(100, page=1)
-    assert len(first.items) == 10 and first.has_next
-    assert second.has_previous
-
-    await service.admin_allow_user(100, 999)
-    await service.admin_allow_user(100, 999)
+    await svc.admin_allow_user(100, 999)
+    await svc.admin_allow_user(100, 999)
     assert (await users.get(999))["role"] == "USER"
-    await service.admin_set_user_access(100, 999, False)
-    assert not (await service.authorize(999, 999, "private")).allowed
-    assert (await users.get(999))["notifications_enabled"] == 1
-    await service.admin_set_user_access(100, 999, True)
-    assert (await service.authorize(999, 999, "private")).allowed
-    with pytest.raises(ValidationError):
-        await service.admin_set_user_access(100, 100, False)
-    with pytest.raises(AuthorizationError):
-        await service.admin_allow_user(7, 998)
-    with pytest.raises(ValidationError):
-        await service.admin_allow_user(100, True)  # type: ignore[arg-type]
+    await svc.admin_set_user_access(100, 999, False)
+    assert (
+        not (await svc.authorize(999, 999, "private")).allowed
+        and (await users.get(999))["notifications_enabled"] == 1
+    )
+    await svc.admin_set_user_access(100, 999, True)
+    assert (await svc.authorize(999, 999, "private")).allowed
+    with pytest.raises(m.ValidationError):
+        await svc.admin_set_user_access(100, 100, False)
+    with pytest.raises(m.AuthorizationError):
+        await svc.admin_allow_user(7, 998)
+    bad: Any = svc
+    with pytest.raises(m.ValidationError):
+        await bad.admin_allow_user(100, True)
 
-    followers = await service.admin_followers(100)
-    assert len(followers.items) == 1
-    assert followers.items[0].account_id == "tg-7"
-    assert followers.items[0].owner_user_id == 7
-    assert followers.items[0].account_masked != (await AccountRepo(db).get("tg-7"))["user_address"]
-    assert followers.items[0].copy_state is CopyState.PAUSED
-    runtime.follower_registry.account_ids.clear()
-    assert (await service.admin_followers(100)).items[0].copy_state is CopyState.DEGRADED
+    fol = (await svc.admin_followers(100)).items
+    assert (
+        len(fol) == 1
+        and fol[0].account_id == "tg-7"
+        and fol[0].owner_user_id == 7
+        and fol[0].copy_state is C.PAUSED
+    )
+    assert fol[0].account_masked != (await AccountRepo(db).get("tg-7"))["user_address"]
+    rt.follower_registry.account_ids.clear()
+    assert (await svc.admin_followers(100)).items[0].copy_state is C.DEGRADED
 
 
-async def test_dashboard_read_rejects_broken_reverse_ownership(environment):
-    _, _, _, _, service = environment
+async def test_dashboard_read_rejects_broken_reverse_ownership(environment) -> None:
+    _, _, _, _, svc = environment
 
-    class BrokenOwnershipUsers:
-        async def get(self, user_id: int):
+    class _BrokenUsers:
+        async def get(self, uid: int) -> dict[str, Any]:
             return {
-                "telegram_user_id": user_id,
+                "telegram_user_id": uid,
                 "chat_id": 700,
                 "account_id": "tg-7",
                 "role": "USER",
                 "notifications_enabled": 1,
             }
 
-        async def by_account(self, account_id: str):
-            return {"telegram_user_id": 99, "account_id": account_id, "role": "USER"}
+        async def by_account(self, aid: str) -> dict[str, Any]:
+            return {"telegram_user_id": 99, "account_id": aid, "role": "USER"}
 
-    service._users = BrokenOwnershipUsers()
-    with pytest.raises(AuthorizationError):
-        await service.dashboard(7)
+    svc._users = _BrokenUsers()
+    with pytest.raises(m.AuthorizationError):
+        await svc.dashboard(7)
 
 
-async def test_admin_follower_list_paginates_thirty_accounts(environment):
-    db, runtime, _, _, service = environment
-    accounts = AccountRepo(db)
-    users = TelegramUserRepo(db)
-    settings = SettingsRepo(db)
-    for index in range(29):
-        user_id = 2000 + index
-        account_id = f"tg-{user_id}"
-        await accounts.upsert(
-            account_id,
-            "follower",
-            account_id,
-            f"0x{user_id:040x}",
+async def test_admin_follower_list_paginates_thirty_accounts(environment) -> None:
+    db, rt, _, _, svc = environment
+    accs, users, settings = AccountRepo(db), TelegramUserRepo(db), SettingsRepo(db)
+    for i in range(29):
+        uid, aid = 2000 + i, f"tg-{2000 + i}"
+        await accs.upsert(aid, "follower", aid, f"0x{uid:040x}")
+        await users.upsert(uid, uid, account_id=aid)
+        await settings.upsert_policy(RiskPolicy(D("0.01"), 3, D("0.02")), aid)
+        rt.follower_registry.account_ids.add(aid)
+    pages = [await svc.admin_followers(100, page=p) for p in range(3)]
+    assert [(len(p.items), p.has_previous, p.has_next) for p in pages] == [
+        (10, False, True),
+        (10, True, True),
+        (10, True, False),
+    ]
+
+
+async def test_service_constructor_admin_parser_and_testnet_guards(environment) -> None:
+    _, rt, _, _, _ = environment
+    bad_none: Any = None
+    bad_admins: Any = [True]
+    for args, kw in (
+        ((bad_none,), {}),
+        ((rt,), {"confirmation_ttl_seconds": 0}),
+        ((rt,), {"permission_ttl_seconds": 0}),
+        ((rt,), {"activity_page_size": 101}),
+        ((rt,), {"admin_ids": bad_admins}),
+        ((rt,), {"admin_ids": "[100, nope]"}),
+    ):
+        with pytest.raises(ValueError):
+            UserApplicationService(*args, **kw)
+    assert UserApplicationService._parse_admin_ids("[100, 100, 101]", rt) == [100, 101]
+    with pytest.raises(m.ServiceUnavailableError):
+        await UserApplicationService(rt, testnet_check=False).connect_direct(
+            7, _creds("u", "s", "k")
         )
-        await users.upsert(user_id, user_id, account_id=account_id)
-        await settings.upsert_policy(
-            RiskPolicy(Decimal("0.01"), 3, Decimal("0.02")),
-            account_id,
-        )
-        runtime.follower_registry.account_ids.add(account_id)
-
-    pages = [await service.admin_followers(100, page=page) for page in range(3)]
-    assert [len(page.items) for page in pages] == [10, 10, 10]
-    assert not pages[0].has_previous and pages[0].has_next
-    assert pages[1].has_previous and pages[1].has_next
-    assert pages[2].has_previous and not pages[2].has_next
-
-
-async def test_service_constructor_admin_parser_and_testnet_guards(environment):
-    db, runtime, _, _, _ = environment
-    with pytest.raises(ValueError):
-        UserApplicationService(None)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        UserApplicationService(runtime, confirmation_ttl_seconds=0)
-    with pytest.raises(ValueError):
-        UserApplicationService(runtime, permission_ttl_seconds=0)
-    with pytest.raises(ValueError):
-        UserApplicationService(runtime, activity_page_size=101)
-    with pytest.raises(ValueError):
-        UserApplicationService(runtime, admin_ids=[True])  # type: ignore[list-item]
-    with pytest.raises(ValueError):
-        UserApplicationService(runtime, admin_ids="[100, nope]")
-    assert UserApplicationService._parse_admin_ids("[100, 100, 101]", runtime) == [100, 101]
-
-    guarded = UserApplicationService(runtime, testnet_check=False)
-    with pytest.raises(ServiceUnavailableError):
-        await guarded.connect_direct(7, DirectCredentialsInput("u", "s", "k"))
-
-    runtime.cfg = SimpleNamespace(
-        rest_base_url="https://not-testnet.example",
-        ws_user_base="wss://not-testnet.example/ws",
+    rt.cfg = SimpleNamespace(
+        rest_base_url="https://not-testnet.example", ws_user_base="wss://not-testnet.example/ws"
     )
-    with pytest.raises(ServiceUnavailableError):
-        await UserApplicationService(runtime).pause(7)
-    del runtime.cfg
-    runtime.testnet = False
-    with pytest.raises(ServiceUnavailableError):
-        await UserApplicationService(runtime).pause(7)
-    del db
+    with pytest.raises(m.ServiceUnavailableError):
+        await UserApplicationService(rt).pause(7)
+    del rt.cfg
+    rt.testnet = False
+    with pytest.raises(m.ServiceUnavailableError):
+        await UserApplicationService(rt).pause(7)
 
 
-async def test_authorize_database_error_and_context_ownership_fail_closed(environment):
-    db, runtime, _, _, service = environment
-    original_get = service._users.get
+async def test_authorize_database_error_and_context_ownership_fail_closed(
+    environment, monkeypatch
+) -> None:
+    db, _, _, _, svc = environment
 
-    async def broken_get(user_id: int):
-        del user_id
+    async def broken_get(_uid: int) -> None:
         raise RuntimeError("database down")
 
-    service._users.get = broken_get
-    with pytest.raises(ServiceUnavailableError, match="authorization backend unavailable") as exc:
-        await service.authorize(7, 700, "private")
-    assert "database down" not in str(exc.value)
-    service._users.get = original_get
+    with monkeypatch.context() as mp:
+        mp.setattr(svc._users, "get", broken_get)
+        with pytest.raises(
+            m.ServiceUnavailableError, match="authorization backend unavailable"
+        ) as exc:
+            await svc.authorize(7, 700, "private")
+        assert "database down" not in str(exc.value)
+    bad: Any = svc
+    with pytest.raises(m.AuthorizationError):
+        await bad.dashboard(True)
+    with pytest.raises(m.AuthorizationError):
+        await svc.admin_dashboard(7)
+    await db.execute_write("UPDATE accounts SET execution_mode='SHADOW' WHERE id='tg-7'")
+    with pytest.raises(m.ServiceUnavailableError, match="REAL"):
+        await svc.risk(7)
+    await db.execute_write("UPDATE accounts SET execution_mode='REAL' WHERE id='tg-7'")
 
-    with pytest.raises(AuthorizationError):
-        await service.dashboard(True)  # type: ignore[arg-type]
-    with pytest.raises(AuthorizationError):
-        await service.admin_dashboard(7)
 
-    await db.execute_write("UPDATE accounts SET execution_mode='SHADOW' WHERE id=?", ("tg-7",))
-    with pytest.raises(ServiceUnavailableError, match="REAL"):
-        await service.risk(7)
-    await db.execute_write("UPDATE accounts SET execution_mode='REAL' WHERE id=?", ("tg-7",))
-
-
-async def test_system_ready_paths_and_normalized_datetime_shapes(environment):
-    db, runtime, _, _, service = environment
+async def test_system_ready_paths_and_normalized_datetime_shapes(environment) -> None:
+    db, rt, _, _, svc = environment
     await db.execute_write("DELETE FROM app_state WHERE key IN ('ready', 'heartbeat_at')")
-    ready = await service.dashboard(7)
-    assert ready.system_state.value == "ready"
+    assert (await svc.dashboard(7)).system_state.value == "ready"
+    await SettingsRepo(db).set_flags(
+        {"ready": "true", "heartbeat_at": str(int(datetime.now(UTC).timestamp() * 1000))}
+    )
+    assert (await svc.dashboard(7)).system_state.value == "ready"
 
-    await SettingsRepo(db).set_flag("ready", "true")
-    await SettingsRepo(db).set_flag("heartbeat_at", str(int(datetime.now(UTC).timestamp() * 1000)))
-    assert (await service.dashboard(7)).system_state.value == "ready"
-
-    class BrokenSettings:
-        async def get_flag(self, key: str):
-            del key
+    class _BrokenSettings:
+        async def get_flag(self, _k: str) -> None:
             raise RuntimeError("flag store down")
 
-    broken = UserApplicationService(runtime, settings=BrokenSettings())
-    assert (await broken._system_state()).value == "unknown"
-
-    shaped_snapshot = {
-        "positions": [
-            {"qty": "1"},
-            {"qty": "bad"},
-            {"position_amt": "0"},
-        ]
-    }
-    runtime.snapshot_follower = lambda account_id: shaped_snapshot
-    runtime.refresh_snapshot = lambda account_id: shaped_snapshot
-    status = await service.status(7, refresh=True)
-    assert status.positions_count == 2
+    assert (
+        await UserApplicationService(rt, settings=_BrokenSettings())._system_state()
+    ).value == "unknown"
+    snap = {"positions": [{"qty": "1"}, {"qty": "bad"}, {"position_amt": "0"}]}
+    rt.snapshot_follower = rt.refresh_snapshot = lambda _aid: snap
+    assert (await svc.status(7, refresh=True)).positions_count == 2
 
 
-async def test_dashboard_policy_emergency_and_unconnected_admin_views(environment):
-    db, _, _, _, service = environment
-    admin = await service.dashboard(100)
-    assert admin.message == "account is not connected"
+async def test_dashboard_policy_emergency_and_unconnected_admin_views(environment) -> None:
+    db, _, _, _, svc = environment
+    assert (await svc.dashboard(100)).message == "account is not connected"
     await SettingsRepo(db).patch_policy("tg-7", enabled=False, allow_new_entries=True)
-    blocked = await service.dashboard(7)
-    assert blocked.copy_state is CopyState.BLOCKED
+    assert (await svc.dashboard(7)).copy_state is C.BLOCKED
     await SettingsRepo(db).patch_policy("tg-7", enabled=True, allow_new_entries=True)
     await SettingsRepo(db).set_flag("emergency_active", "true")
-    emergency = await service.dashboard(7)
-    assert emergency.copy_state is CopyState.PAUSED
-    assert emergency.message == "global emergency is active"
+    em = await svc.dashboard(7)
+    assert em.copy_state is C.PAUSED and em.message == "global emergency is active"
 
 
-async def test_permission_summary_missing_pending_and_refresh_validation(environment):
-    db, runtime, _, _, service = environment
-    await db.execute_write("DELETE FROM agent_validations WHERE account_id=?", ("tg-7",))
-    unavailable = await service.dashboard(7)
-    assert unavailable.permission.warning == "permission_check_unavailable"
-
+async def test_permission_summary_missing_pending_and_refresh_validation(environment) -> None:
+    db, rt, _, _, svc = environment
+    await db.execute_write("DELETE FROM agent_validations WHERE account_id='tg-7'")
+    assert (await svc.dashboard(7)).permission.warning == "permission_check_unavailable"
     await AgentValidationRepo(db).upsert(
         "tg-7",
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=False,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="",
-        status="PENDING",
-        checked_at="not-a-date",
+        validation=_val(can_read=False, ip_whitelist="", status="PENDING", checked_at="not-a-date"),
     )
-    pending = await service.dashboard(7)
-    assert pending.permission.warning == "permission_check_pending"
-    assert pending.permission.whitelist_ok is None
-
-    runtime.refresh_agent_permission = lambda account_id: AgentValidation(
-        signer_address="0x2222222222222222222222222222222222222222",
-        can_read=False,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at="2026-08-23T12:00:00+00:00",
+    pend = await svc.dashboard(7)
+    assert (
+        pend.permission.warning == "permission_check_pending"
+        and pend.permission.whitelist_ok is None
     )
-    # A proven signed rejection never surfaces the old valid cache as fresh:
-    # System Status degrades to a typed blocked DTO instead of raising.
-    blocked = await service.status(7, refresh=True)
-    assert blocked.state is StatusState.BLOCKED
-    assert blocked.permissions_state is PermissionsState.BLOCKED
-    assert blocked.reason is StatusReason.PERMISSION_INVALID
-    assert blocked.remediation is StatusRemediation.OPEN_BOT
+    rt.refresh_agent_permission = lambda _aid: _val(can_read=False)
+    blk = await svc.status(7, refresh=True)
+    assert blk.state is S.BLOCKED and blk.permissions_state is P.BLOCKED
+    assert blk.reason is R.PERMISSION_INVALID and blk.remediation is M.OPEN_BOT
 
 
-async def test_risk_success_updates_each_field_and_invalid_storage_is_typed(environment):
-    _, _, _, _, service = environment
-    with pytest.raises(ValidationError):
-        await service.update_risk(
+async def test_risk_success_updates_each_field_and_invalid_storage_is_typed(environment) -> None:
+    _, _, _, _, svc = environment
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(
             7,
-            RiskUpdateInput(
-                risk_percent=Decimal("0.02"),
-                max_leverage=5,
-                max_entry_deviation_pct=Decimal("0.03"),
+            m.RiskUpdateInput(
+                risk_percent=D("0.02"), max_leverage=5, max_entry_deviation_pct=D("0.03")
             ),
         )
-    result = await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("0.02")))
-    assert result.risk_percent == Decimal("0.02")
-    assert result.min == Decimal("0.005")
-    assert result.max == Decimal("0.05")
-    assert result.step == Decimal("0.005")
-    assert result.presets == (
-        Decimal("0.01"),
-        Decimal("0.02"),
-        Decimal("0.03"),
-        Decimal("0.05"),
-    )
-    assert result.risk_base == "available_balance"
-    assert not hasattr(result, "max_leverage")
-    assert not hasattr(result, "max_entry_deviation_pct")
-    # The save is durable: the next read sees the new value.
-    assert (await service.risk(7)).risk_percent == Decimal("0.02")
+    _chk_risk(await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("0.02"))), D("0.02"))
+    assert (await svc.risk(7)).risk_percent == D("0.02")
 
-    class InvalidSettings:
-        async def get_policy(self, account_id: str):
-            del account_id
+    class _InvalidSettings:
+        async def get_policy(self, _aid: str) -> SimpleNamespace:
             return SimpleNamespace(
-                risk_percent="not-decimal",
-                max_entry_deviation_pct="0.1",
-                max_leverage=3,
+                risk_percent="not-decimal", max_entry_deviation_pct="0.1", max_leverage=3
             )
 
-    invalid = UserApplicationService(service._runtime, settings=InvalidSettings())
-    with pytest.raises(ValidationError):
-        await invalid.risk(7)
+    with pytest.raises(m.ValidationError):
+        await UserApplicationService(svc._runtime, settings=_InvalidSettings()).risk(7)
 
 
-async def test_onboarding_result_validation_and_notification_failures(environment):
-    db, _, onboarding, _, service = environment
+async def test_onboarding_result_validation_and_notification_failures(environment) -> None:
+    db, _, onb, _, svc = environment
     await TelegramUserRepo(db).upsert(8, 800, role="USER")
-    original_onboard = onboarding.onboard
+    orig_onboard = onb.onboard
 
-    async def return_unpaused(request):
-        result = await original_onboard(request)
-        return type(result)(
-            account_id=result.account_id,
-            masked_user_address=result.masked_user_address,
-            masked_signer_address=result.masked_signer_address,
-            position_mode=result.position_mode,
-            balance_assets=result.balance_assets,
-            position_count=result.position_count,
-            available_usdt=result.available_usdt,
+    async def return_unpaused(req: Any) -> Any:
+        r = await orig_onboard(req)
+        return type(r)(
+            r.account_id,
+            r.masked_user_address,
+            r.masked_signer_address,
+            r.position_mode,
+            r.balance_assets,
+            r.position_count,
+            r.available_usdt,
             paused=False,
         )
 
-    onboarding.onboard = return_unpaused
-    with pytest.raises(ValidationError):
-        await service.connect_direct(
-            8,
-            DirectCredentialsInput("0x3333333333333333333333333333333333333333", "s", "k"),
-        )
-    onboarding.onboard = original_onboard
+    onb.onboard = return_unpaused
+    with pytest.raises(m.ValidationError):
+        await svc.connect_direct(8, _creds(U3, "s", "k"))
+    onb.onboard = orig_onboard
 
-    class BrokenOutbox:
-        async def counts_for_user(self, user_id: int):
-            del user_id
+    class _BrokenOutbox:
+        async def counts_for_user(self, _uid: int) -> None:
             raise RuntimeError("outbox down")
 
-    broken = UserApplicationService(service._runtime, outbox=BrokenOutbox())
-    with pytest.raises(ServiceUnavailableError):
-        await broken.notification_settings(7)
+    with pytest.raises(m.ServiceUnavailableError):
+        await UserApplicationService(svc._runtime, outbox=_BrokenOutbox()).notification_settings(7)
     await db.execute_write(
         "UPDATE telegram_users SET notifications_enabled=1 WHERE telegram_user_id=7"
     )
 
 
-async def test_confirm_account_version_unavailable_disconnect_and_emergency_failures(environment):
-    db, runtime, _, _, service = environment
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.DISCONNECT)
-
-    async def unavailable_version(account_id: str):
-        del account_id
-        return None
-
-    runtime.account_version = unavailable_version
-    with pytest.raises(ConfirmationExpiredError, match="version"):
-        await service.confirm_action(7, confirmation)
-
-    runtime.account_version = lambda account_id: "credentials-v1"
-    runtime.commit_disconnect = lambda account_id: False
-    disconnect = await service.begin_confirmation(7, ConfirmationAction.DISCONNECT)
-    with pytest.raises(ServiceUnavailableError):
-        await service.confirm_action(7, disconnect)
-    account = await AccountRepo(db).get("tg-7")
-    assert account is not None and int(account["enabled"]) == 1
+async def test_confirm_account_version_unavailable_disconnect_and_emergency_failures(
+    environment,
+) -> None:
+    db, rt, _, _, svc = environment
+    conf = await svc.begin_confirmation(7, A.DISCONNECT)
+    rt.account_version = lambda _aid: None
+    with pytest.raises(m.ConfirmationExpiredError, match="version"):
+        await svc.confirm_action(7, conf)
+    rt.account_version, rt.commit_disconnect = lambda _aid: "credentials-v1", lambda _aid: False
+    with pytest.raises(m.ServiceUnavailableError):
+        await _do_confirm(svc, 7, A.DISCONNECT)
+    acc = await AccountRepo(db).get("tg-7")
+    assert acc is not None and int(acc["enabled"]) == 1
 
 
-async def test_global_resume_rolls_back_flag_and_confirmation_unknown_action(environment):
-    db, runtime, _, _, service = environment
-    original_resume = runtime.resume_entries
+async def test_global_resume_rolls_back_flag_and_confirmation_unknown_action(environment) -> None:
+    db, rt, _, _, svc = environment
+    orig_resume = rt.resume_entries
 
-    async def broken_resume():
+    async def broken_resume() -> None:
         raise RuntimeError("admission unavailable")
 
-    runtime.resume_entries = broken_resume
-    pause = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_PAUSE)
-    await service.admin_pause(100, pause)
-    resume = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_RESUME)
-    with pytest.raises(ServiceUnavailableError):
-        await service.admin_resume(100, resume)
+    rt.resume_entries = broken_resume
+    await svc.admin_pause(100, await svc.begin_confirmation(100, A.GLOBAL_PAUSE))
+    with pytest.raises(m.ServiceUnavailableError):
+        await svc.admin_resume(100, await svc.begin_confirmation(100, A.GLOBAL_RESUME))
     assert await SettingsRepo(db).get_flag("allow_new_entries") == "false"
-    runtime.resume_entries = original_resume
+    rt.resume_entries = orig_resume
 
-    confirmation = await service.begin_confirmation(100, ConfirmationAction.GLOBAL_PAUSE)
-    forged = type(confirmation)(confirmation.token, "not-action", None, confirmation.expires_at)
-    with pytest.raises(ConfirmationExpiredError):
-        await service.confirm_action(100, forged)
+    conf = await svc.begin_confirmation(100, A.GLOBAL_PAUSE)
+    bad_act: Any = "not-action"
+    with pytest.raises(m.ConfirmationExpiredError):
+        await svc.confirm_action(100, m.Confirmation(conf.token, bad_act, None, conf.expires_at))
 
 
 async def test_miniapp_session_unexpected_log_omits_exception_payload(
     environment, caplog, monkeypatch
-):
-    _, _, _, _, service = environment
+) -> None:
+    _, _, _, _, svc = environment
     secret = "remote-response-secret-must-not-be-logged"
 
-    async def broken_account_row(_account_id: str):
+    async def broken_row(_aid: str) -> None:
         raise RuntimeError(secret)
 
-    monkeypatch.setattr(service, "_account_row", broken_account_row)
-    with caplog.at_level("ERROR"), pytest.raises(ServiceUnavailableError):
-        await service.miniapp_session(7)
-
-    messages = "\n".join(record.getMessage() for record in caplog.records)
-    assert "miniapp_session failed class=RuntimeError" in messages
-    assert secret not in messages
+    monkeypatch.setattr(svc, "_account_row", broken_row)
+    with caplog.at_level("ERROR"), pytest.raises(m.ServiceUnavailableError):
+        await svc.miniapp_session(7)
+    joined = "\n".join(_msgs(caplog))
+    assert "miniapp_session failed class=RuntimeError" in joined and secret not in joined
 
 
-def test_service_public_surface_matches_application_protocol():
-    protocol_methods = {
-        name
-        for name, method in inspect.getmembers(ApplicationProtocol, inspect.isfunction)
-        if not name.startswith("_")
+def test_service_public_surface_matches_application_protocol() -> None:
+    proto = {
+        n
+        for n, _ in inspect.getmembers(m.ApplicationProtocol, inspect.isfunction)
+        if not n.startswith("_")
     }
-    service_methods = {
-        name
-        for name, method in inspect.getmembers(UserApplicationService, inspect.iscoroutinefunction)
-        if not name.startswith("_")
+    impl = {
+        n
+        for n, _ in inspect.getmembers(UserApplicationService, inspect.iscoroutinefunction)
+        if not n.startswith("_")
     }
-    assert service_methods == protocol_methods
-    assert not hasattr(UserApplicationService, "emergency")
-    assert not hasattr(UserApplicationService, "start_emergency")
-    assert not hasattr(UserApplicationService, "disconnect")
+    assert impl == proto
+    assert all(
+        not hasattr(UserApplicationService, name)
+        for name in ("emergency", "start_emergency", "disconnect")
+    )
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        Decimal("0.004"),  # below min
-        Decimal("0.055"),  # above max
-        Decimal("0.06"),  # above max
-        Decimal("0.012"),  # off-step
-        Decimal("0.007"),  # off-step
-        Decimal("0.011"),  # off-step
-        Decimal("NaN"),
-        Decimal("Infinity"),
-        Decimal("-Infinity"),
+        D("0.004"),
+        D("0.055"),
+        D("0.06"),
+        D("0.012"),
+        D("0.007"),
+        D("0.011"),
+        D("NaN"),
+        D("Infinity"),
+        D("-Infinity"),
     ],
 )
-async def test_risk_p24_rejects_out_of_policy_values(environment, raw):
-    _, _, _, _, service = environment
-    with pytest.raises(ValidationError):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=raw))
+async def test_risk_p24_rejects_out_of_policy_values(environment, raw: D) -> None:
+    _, _, _, _, svc = environment
+    with pytest.raises(m.ValidationError):
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=raw))
 
 
 @pytest.mark.parametrize("raw", [0.02, True, False, None, [0.02], {"v": 1}])
-async def test_risk_p24_rejects_non_decimal_inputs(environment, raw):
-    _, _, _, _, service = environment
-    with pytest.raises((ValidationError, ServiceUnavailableError)):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=raw))  # type: ignore[arg-type]
+async def test_risk_p24_rejects_non_decimal_inputs(environment, raw: Any) -> None:
+    _, _, _, _, svc = environment
+    with pytest.raises((m.ValidationError, m.ServiceUnavailableError)):
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=raw))
 
 
-async def test_risk_p24_policy_round_trip_and_audit(environment, caplog):
-    db, _, _, _, service = environment
-    # Public DTO carries only the safe contract with backend-owned constraints.
-    current = await service.risk(7)
-    assert current.risk_percent == Decimal("0.01")
-    assert current.min == Decimal("0.005")
-    assert current.max == Decimal("0.05")
-    assert current.step == Decimal("0.005")
-    assert current.presets == (
-        Decimal("0.01"),
-        Decimal("0.02"),
-        Decimal("0.03"),
-        Decimal("0.05"),
-    )
-    assert current.risk_base == "available_balance"
-    assert not hasattr(current, "max_leverage")
-    assert not hasattr(current, "max_entry_deviation_pct")
-
-    # Forged legacy fields stay fail-closed.
-    with pytest.raises(ValidationError):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("0.02"), max_leverage=10))
-    with pytest.raises(ValidationError):
-        await service.update_risk(
-            7,
-            RiskUpdateInput(
-                risk_percent=Decimal("0.02"),
-                max_entry_deviation_pct=Decimal("0.01"),
-            ),
-        )
-
-    # Grid edges and a mid-grid step are accepted (exact Decimal checks).
+async def test_risk_p24_policy_round_trip_and_audit(environment, caplog) -> None:
+    db, _, _, _, svc = environment
+    _chk_risk(await svc.risk(7), D("0.01"))
+    for bad in (
+        m.RiskUpdateInput(risk_percent=D("0.02"), max_leverage=10),
+        m.RiskUpdateInput(risk_percent=D("0.02"), max_entry_deviation_pct=D("0.01")),
+    ):
+        with pytest.raises(m.ValidationError):
+            await svc.update_risk(7, bad)
     for raw in ("0.005", "0.05", "0.015", "0.03"):
-        updated = await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal(raw)))
-        assert updated.risk_percent == Decimal(raw)
-        assert (await service.risk(7)).risk_percent == Decimal(raw)
+        assert (await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D(raw)))).risk_percent == D(
+            raw
+        )
+        assert (await svc.risk(7)).risk_percent == D(raw)
+    row = await db.fetchone("SELECT * FROM copy_settings WHERE account_id='tg-7'")
+    assert row is not None and D(row["risk_percent"]) == D("0.03") and int(row["max_leverage"]) == 3
+    assert D(row["max_entry_deviation_pct"]) == D("0.02")
 
-    # Internal engine semantics are untouched: legacy storage columns keep
-    # serving the trading core with their pre-existing values.
-    row = await db.fetchone("SELECT * FROM copy_settings WHERE account_id=?", ("tg-7",))
-    assert row is not None
-    assert Decimal(row["risk_percent"]) == Decimal("0.03")
-    assert int(row["max_leverage"]) == 3
-    assert Decimal(row["max_entry_deviation_pct"]) == Decimal("0.02")
-
-    # Control audit keeps attempt/success semantics for the new policy.
     caplog.clear()
     with caplog.at_level("INFO"):
-        await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("0.02")))
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("control_audit action=update_risk result=attempt" in message for message in messages)
-    success = [
-        message
-        for message in messages
-        if "control_audit action=update_risk result=success" in message
-    ]
-    assert len(success) == 1
-    assert "changed_fields=risk_percent" in success[0]
+        await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("0.02")))
+    msgs = _msgs(caplog)
+    assert _has(msgs, "control_audit action=update_risk result=attempt")
+    ok = [msg for msg in msgs if "control_audit action=update_risk result=success" in msg]
+    assert len(ok) == 1 and "changed_fields=risk_percent" in ok[0]
 
 
-async def test_pause_records_system_event_in_feed(environment):
-    _, _, _, _, service = environment
-    await service.pause(7)
-    feed = await service.activity_feed(7)
-    assert "COPY_PAUSED" in [item.kind for item in feed.items]
+async def test_pause_records_system_event_in_feed(environment) -> None:
+    _, _, _, _, svc = environment
+    await svc.pause(7)
+    assert "COPY_PAUSED" in [i.kind for i in (await svc.activity_feed(7)).items]
 
 
-async def test_resume_records_system_event_in_feed(environment):
-    _, _, _, _, service = environment
-    await service.pause(7)
-    confirmation = await service.begin_confirmation(7, ConfirmationAction.RESUME)
-    await service.resume(7, confirmation=confirmation)
-    kinds = [item.kind for item in (await service.activity_feed(7)).items]
+async def test_resume_records_system_event_in_feed(environment) -> None:
+    _, _, _, _, svc = environment
+    await svc.pause(7)
+    await svc.resume(7, confirmation=await svc.begin_confirmation(7, A.RESUME))
+    kinds = [i.kind for i in (await svc.activity_feed(7)).items]
     assert "COPY_PAUSED" in kinds and "COPY_RESUMED" in kinds
 
 
-async def test_update_risk_records_percent_change_in_feed(environment):
-    from copytradeaster.application.models import RiskUpdateInput
-
-    _, _, _, _, service = environment
-    await service.update_risk(7, RiskUpdateInput(risk_percent=Decimal("0.02")))
-    (item,) = [
-        item for item in (await service.activity_feed(7)).items if item.kind == "RISK_CHANGED"
-    ]
-    assert item.facts["risk_percent"] == "0.02"
-    assert item.facts["previous_percent"] == "0.01"
+async def test_update_risk_records_percent_change_in_feed(environment) -> None:
+    _, _, _, _, svc = environment
+    await svc.update_risk(7, m.RiskUpdateInput(risk_percent=D("0.02")))
+    (it,) = [i for i in (await svc.activity_feed(7)).items if i.kind == "RISK_CHANGED"]
+    assert it.facts["risk_percent"] == "0.02" and it.facts["previous_percent"] == "0.01"

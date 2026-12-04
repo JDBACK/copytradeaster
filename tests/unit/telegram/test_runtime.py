@@ -10,23 +10,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot
-from aiogram.client.session.base import BaseSession
-from aiogram.exceptions import AiogramError, TelegramBadRequest
+from aiogram.exceptions import AiogramError
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.types import Message, ReplyKeyboardMarkup, WebhookInfo
+from aiogram.types import ReplyKeyboardMarkup, WebhookInfo
 
 from copytradeaster.application.models import (
     AccessRequestDTO,
     AccessRequestStatus,
-    ActivityPage,
-    AdminAccessRequestPage,
-    AdminDashboardDTO,
     AdminFollowerItem,
-    AdminFollowerPage,
-    AdminUserItem,
-    AdminUserPage,
     ApplicationError,
-    AsterState,
     Confirmation,
     ConfirmationAction,
     CopyState,
@@ -35,15 +27,10 @@ from copytradeaster.application.models import (
     NotificationSettingsDTO,
     OnboardingApplicationError,
     OnboardingResult,
-    PermissionsState,
-    PermissionSummary,
     RiskDTO,
     RiskUpdateInput,
     ServiceUnavailableError,
     StatusDTO,
-    StatusReason,
-    StatusState,
-    SystemState,
     UserContext,
     UserRole,
 )
@@ -55,7 +42,7 @@ from copytradeaster.telegram.access import (
     GuestAccessAction,
     GuestAccessCallback,
 )
-from copytradeaster.telegram.flow import SingleUseConfirmationStore
+from copytradeaster.telegram.flow import OnboardingFlow, RiskFlow, SingleUseConfirmationStore
 from copytradeaster.telegram.menu import (
     MenuAction,
     MenuCallback,
@@ -70,462 +57,88 @@ from copytradeaster.telegram.runtime import (
     ensure_webhook_clean,
     register_commands,
 )
+from tests.conftest import make_settings
+from tests.support import FakeApplication as _BaseFakeApp
+from tests.support import StubSession
 
 
-class StubSession(BaseSession):
-    """Small real-BaseSession Bot API double used through feed_raw_update."""
-
-    def __init__(
-        self,
-        *,
-        webhook_url: str = "",
-        delete_fails: bool = False,
-        edit_failure: str | None = None,
-        send_failure_chat_ids: set[int] | None = None,
-    ) -> None:
-        super().__init__()
-        self.calls: list[Any] = []
-        self.messages: dict[int, str] = {}
-        self.next_message_id = 100
-        self.webhook_url = webhook_url
-        self.close_count = 0
-        self.delete_fails = delete_fails
-        self.edit_failure = edit_failure
-        self.send_failure_chat_ids = send_failure_chat_ids or set()
-
-    async def make_request(self, bot: Bot, method: Any, timeout: int | None = None) -> Any:
-        del timeout
-        self.calls.append(method)
-        name = type(method).__name__
-        if name == "SendMessage":
-            if method.chat_id in self.send_failure_chat_ids:
-                raise RuntimeError("simulated send failure")
-            self.next_message_id += 1
-            message_id = self.next_message_id
-            self.messages[message_id] = method.text
-            return Message.model_validate(
-                {
-                    "message_id": message_id,
-                    "date": 0,
-                    "chat": {"id": method.chat_id, "type": "private"},
-                    "text": method.text,
-                    "reply_markup": method.reply_markup,
-                },
-                context={"bot": bot},
-            )
-        if name == "EditMessageText":
-            if self.edit_failure is not None:
-                raise TelegramBadRequest(method=method, message=self.edit_failure)
-            message_id = method.message_id or self.next_message_id
-            self.messages[message_id] = method.text
-            return Message.model_validate(
-                {
-                    "message_id": message_id,
-                    "date": 0,
-                    "chat": {"id": method.chat_id or 42, "type": "private"},
-                    "text": method.text,
-                    "reply_markup": method.reply_markup,
-                },
-                context={"bot": bot},
-            )
-        if name == "GetWebhookInfo":
-            return WebhookInfo(
-                url=self.webhook_url,
-                has_custom_certificate=False,
-                pending_update_count=0,
-            )
-        if name == "DeleteWebhook":
-            self.webhook_url = ""
-        if name == "DeleteMessage" and self.delete_fails:
-            raise TelegramBadRequest(method=method, message="delete failed")
-        return True
-
-    async def close(self) -> None:
-        self.close_count += 1
-
-    async def stream_content(self, *args: Any, **kwargs: Any):
-        del args, kwargs
-        yield b""
-
-
-class FakeApplication:
-    def __init__(self, *, allowed: bool = True) -> None:
-        self.allowed = allowed
-        self.copy_state = CopyState.EMPTY
-        self.notifications = True
-        self.connected: list[DirectCredentialsInput] = []
-        self.confirmed: list[Confirmation] = []
-        self.updated_risk: list[RiskUpdateInput] = []
-        self.pauses: list[int] = []
-        self.replaced: list[DirectCredentialsInput] = []
-        self.admin_calls: list[str] = []
-        self.allowed_users: list[int] = []
-        self.disabled_users: set[int] = set()
-        self.admin_follower_items = [
-            AdminFollowerItem(
-                account_id="tg-11",
-                owner_user_id=11,
-                account_masked="0x1234…abcd",
-                copy_state=CopyState.ACTIVE,
-                risk_percent=Decimal("0.01"),
-            )
-        ]
-        self.authorized: list[tuple[int, int, str]] = []
-        self.status_refreshes: list[bool] = []
-        self.access_request_value: AccessRequestDTO | None = None
-        self.dashboard_calls: list[int] = []
-
-    async def access_request(self, user_id: int) -> AccessRequestDTO | None:
-        return self.access_request_value
-
-    async def submit_access_request(
-        self,
-        user_id: int,
-        chat_id: int,
-        *,
-        username: str | None,
-        display_name: str | None,
-    ) -> AccessRequestDTO:
-        if self.access_request_value is None:
-            self.access_request_value = AccessRequestDTO(
-                request_id=1,
-                user_id=user_id,
-                chat_id=chat_id,
-                status=AccessRequestStatus.PENDING,
-                username=username,
-                display_name=display_name,
-                requested_at=datetime.now(UTC),
-                created=True,
-            )
-        return self.access_request_value
-
-    async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
-        self.authorized.append((user_id, chat_id, chat_type))
-        return UserContext(
-            user_id=user_id,
-            chat_id=chat_id,
-            role=UserRole.USER,
-            allowed=self.allowed,
-        )
-
-    async def dashboard(self, user_id: int) -> DashboardDTO:
-        self.dashboard_calls.append(user_id)
-        return DashboardDTO(
-            copy_state=self.copy_state,
-            system_state=SystemState.READY,
-            account_id="tg-7" if self.copy_state is not CopyState.EMPTY else None,
-            account_masked="0x1234…abcd" if self.copy_state is not CopyState.EMPTY else None,
-            signer_masked="0xabcd…1234" if self.copy_state is not CopyState.EMPTY else None,
-            risk_percent=Decimal("0.01"),
-            max_leverage=3,
-            open_positions=0,
-        )
-
-    async def status(self, user_id: int, refresh: bool = False) -> StatusDTO:
-        self.status_refreshes.append(refresh)
-        return StatusDTO(
-            state=StatusState.READY,
-            system_state=SystemState.READY,
-            copy_state=self.copy_state,
-            aster_state=AsterState.OK,
-            permissions_state=PermissionsState.VALID,
-            account_masked="0x1234…abcd",
-            positions_count=0,
-            permissions=PermissionSummary(can_perp_trade=True, whitelist_ok=True),
-            reason=StatusReason.NONE,
-            remediation=None,
-        )
-
-    async def risk(self, user_id: int) -> RiskDTO:
-        return RiskDTO(Decimal("0.01"))
-
-    async def activity(self, user_id: int, page: int = 0) -> ActivityPage:
-        return ActivityPage(page=page)
-
-    async def notification_settings(self, user_id: int) -> NotificationSettingsDTO:
-        return NotificationSettingsDTO(enabled=self.notifications)
-
-    async def set_notifications(self, user_id: int, enabled: bool) -> NotificationSettingsDTO:
-        self.notifications = enabled
-        return NotificationSettingsDTO(enabled=enabled)
-
-    async def connect_direct(
-        self, user_id: int, credentials: DirectCredentialsInput
-    ) -> OnboardingResult:
-        self.connected.append(credentials)
-        self.copy_state = CopyState.PAUSED
-        return OnboardingResult("tg-7", "0x1234…abcd", "0xabcd…1234", paused=True)
-
-    async def replace_direct(
-        self, user_id: int, credentials: DirectCredentialsInput
-    ) -> OnboardingResult:
-        self.replaced.append(credentials)
-        self.copy_state = CopyState.PAUSED
-        return OnboardingResult("tg-7", "0x1234…abcd", "0xabcd…1234", paused=True)
-
-    async def update_risk(self, user_id: int, values: RiskUpdateInput) -> RiskDTO:
-        self.updated_risk.append(values)
-        return await self.risk(user_id)
-
-    async def pause(self, user_id: int) -> DashboardDTO:
-        self.pauses.append(user_id)
-        self.copy_state = CopyState.PAUSED
-        return await self.dashboard(user_id)
-
-    async def begin_confirmation(
-        self,
-        user_id: int,
-        action: ConfirmationAction,
-        account_id: str | None = None,
-    ) -> Confirmation:
-        return Confirmation(
-            token=f"token-{action.value}",
-            action=action,
-            account_id=account_id,
-            expires_at=datetime.now(UTC) + timedelta(seconds=60),
-        )
-
-    async def resume(self, user_id: int, confirmation: Confirmation | None = None) -> DashboardDTO:
-        self.copy_state = CopyState.ACTIVE
-        return await self.dashboard(user_id)
-
-    async def confirm_action(self, user_id: int, confirmation: Confirmation) -> DashboardDTO:
-        self.confirmed.append(confirmation)
-        if confirmation.action is ConfirmationAction.RESUME:
-            self.copy_state = CopyState.ACTIVE
-        return await self.dashboard(user_id)
-
-    async def admin_dashboard(self, user_id: int):
-        return AdminDashboardDTO(system_state=SystemState.READY)
-
-    async def admin_users(self, user_id: int, page: int = 0) -> AdminUserPage:
-        return AdminUserPage(
-            items=tuple(
-                AdminUserItem(
-                    target,
-                    account_connected=False,
-                    access_enabled=target not in self.disabled_users,
-                )
-                for target in self.allowed_users
-            ),
-            page=page,
-        )
-
-    async def admin_allow_user(self, user_id: int, target_user_id: int) -> AdminUserPage:
-        if target_user_id not in self.allowed_users:
-            self.allowed_users.append(target_user_id)
-        return await self.admin_users(user_id)
-
-    async def admin_set_user_access(
-        self, user_id: int, target_user_id: int, enabled: bool
-    ) -> AdminUserPage:
-        if enabled:
-            self.disabled_users.discard(target_user_id)
-        else:
-            self.disabled_users.add(target_user_id)
-        return await self.admin_users(user_id)
-
-    async def admin_access_requests(self, user_id: int, page: int = 0) -> AdminAccessRequestPage:
-        items = (
-            (self.access_request_value,)
-            if self.access_request_value is not None
-            and self.access_request_value.status is AccessRequestStatus.PENDING
-            else ()
-        )
-        return AdminAccessRequestPage(items=items, page=page)
-
-    async def admin_decide_access(
-        self, user_id: int, request_id: int, *, approve: bool
-    ) -> AccessRequestDTO:
-        assert self.access_request_value is not None
-        current = self.access_request_value
-        changed = current.status is AccessRequestStatus.PENDING
-        if changed:
-            self.access_request_value = AccessRequestDTO(
-                request_id=current.request_id,
-                user_id=current.user_id,
-                chat_id=current.chat_id,
-                status=(AccessRequestStatus.APPROVED if approve else AccessRequestStatus.REJECTED),
-                username=current.username,
-                display_name=current.display_name,
-                requested_at=current.requested_at,
-                decided_at=datetime.now(UTC),
-                decision_changed=True,
-            )
-        else:
-            self.access_request_value = AccessRequestDTO(
-                request_id=current.request_id,
-                user_id=current.user_id,
-                chat_id=current.chat_id,
-                status=current.status,
-                username=current.username,
-                display_name=current.display_name,
-                requested_at=current.requested_at,
-                decided_at=current.decided_at,
-                decision_changed=False,
-            )
-        return self.access_request_value
-
-    async def admin_followers(self, user_id: int, page: int = 0) -> AdminFollowerPage:
-        return AdminFollowerPage(
-            items=tuple(self.admin_follower_items),
-            page=page,
-        )
-
-    async def admin_reconcile(
-        self, user_id: int, account_id: str | None = None
-    ) -> AdminDashboardDTO:
-        self.admin_calls.append(f"reconcile:{account_id or 'all'}")
-        return AdminDashboardDTO(system_state=SystemState.READY)
-
-    async def admin_pause(
-        self, user_id: int, confirmation: Confirmation | None = None
-    ) -> AdminDashboardDTO:
-        self.admin_calls.append("pause")
-        return AdminDashboardDTO(system_state=SystemState.READY, global_pause=True)
-
-    async def admin_resume(
-        self, user_id: int, confirmation: Confirmation | None = None
-    ) -> AdminDashboardDTO:
-        self.admin_calls.append("resume")
-        return AdminDashboardDTO(system_state=SystemState.READY, global_pause=False)
-
-    async def admin_emergency(
-        self, user_id: int, confirmation: Confirmation | None = None
-    ) -> AdminDashboardDTO:
-        self.admin_calls.append("emergency")
-        return AdminDashboardDTO(system_state=SystemState.DEGRADED, global_emergency=True)
-
-
-class BrokenApplication(FakeApplication):
-    async def status(self, user_id: int, refresh: bool = False) -> StatusDTO:
-        raise RuntimeError("opaque internal failure")
-
-
-class AuthorizationUnavailableApplication(FakeApplication):
-    async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
-        del user_id, chat_id, chat_type
-        raise ServiceUnavailableError("authorization backend unavailable")
-
-
-class BlockingPauseApplication(FakeApplication):
-    def __init__(self) -> None:
-        super().__init__()
-        self.pause_started = asyncio.Event()
-        self.release_pause = asyncio.Event()
-
-    async def pause(self, user_id: int) -> DashboardDTO:
-        self.pauses.append(user_id)
-        self.pause_started.set()
-        await self.release_pause.wait()
-        self.copy_state = CopyState.PAUSED
-        return await self.dashboard(user_id)
-
-
-class FailingConnectApplication(FakeApplication):
-    async def connect_direct(
-        self, user_id: int, credentials: DirectCredentialsInput
-    ) -> OnboardingResult:
-        raise ApplicationError("private-key-value must never be exposed")
-
-
-class TypedFailingConnectApplication(FakeApplication):
-    def __init__(self, code: OnboardingErrorCode) -> None:
-        super().__init__()
-        self.code = code
-
-    async def connect_direct(
-        self, user_id: int, credentials: DirectCredentialsInput
-    ) -> OnboardingResult:
-        del user_id, credentials
-        raise OnboardingApplicationError(self.code)
-
-
-class TypedFailingReplaceApplication(FakeApplication):
-    def __init__(self, code: OnboardingErrorCode) -> None:
-        super().__init__()
-        self.code = code
-
-    async def replace_direct(
-        self, user_id: int, credentials: DirectCredentialsInput
-    ) -> OnboardingResult:
-        del user_id, credentials
-        raise OnboardingApplicationError(self.code)
+class FakeApplication(_BaseFakeApp):
+    def __init__(self, *, allowed: bool = True, **ov: Any) -> None:
+        super().__init__(allowed=allowed, dynamic_dashboard=True, **ov)
 
 
 class AdminApplication(FakeApplication):
-    async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
-        self.authorized.append((user_id, chat_id, chat_type))
-        return UserContext(
-            user_id=user_id,
-            chat_id=chat_id,
-            role=UserRole.ADMIN,
-            allowed=True,
-        )
+    async def authorize(self, uid: int, cid: int, chat_type: str) -> UserContext:
+        self.authorized.append((uid, cid, chat_type))
+        return UserContext(uid, cid, UserRole.ADMIN, allowed=True)
 
-    async def dashboard(self, user_id: int) -> DashboardDTO:
-        dto = await super().dashboard(user_id)
+    async def dashboard(self, uid: int) -> DashboardDTO:
+        d = await self._run_op("dashboard", uid)
         return DashboardDTO(
-            copy_state=dto.copy_state,
-            system_state=dto.system_state,
-            account_id=dto.account_id,
-            account_masked=dto.account_masked,
-            signer_masked=dto.signer_masked,
-            risk_percent=dto.risk_percent,
-            max_leverage=dto.max_leverage,
-            open_positions=dto.open_positions,
+            d.copy_state,
+            d.system_state,
+            d.account_id,
+            d.account_masked,
+            d.signer_masked,
+            d.risk_percent,
+            d.max_leverage,
+            d.open_positions,
             is_admin=True,
         )
 
 
-def settings(*, admin_ids: str = "[]") -> Settings:
-    return Settings(
-        _env_file=None,
-        encryption_key="ab" * 32,
-        telegram_bot_token="123456:dummy",
-        telegram_admin_ids=admin_ids,
-    )
+class BlockingPauseApplication(FakeApplication):
+    def __init__(self) -> None:
+        super().__init__(copy_state=CopyState.ACTIVE)
+        self.pause_started, self.release_pause = asyncio.Event(), asyncio.Event()
+
+    async def pause(self, uid: int) -> DashboardDTO:
+        self.pauses.append(uid)
+        self.pause_started.set()
+        await self.release_pause.wait()
+        self.copy_state = CopyState.PAUSED
+        return await self.dashboard(uid)
 
 
-def bot_update_user() -> dict[str, Any]:
+def _settings(*, admin_ids: str = "[]", **ov: Any) -> Settings:
+    return make_settings(telegram_bot_token="123456:dummy", telegram_admin_ids=admin_ids, **ov)
+
+
+def _user() -> dict[str, Any]:
     return {"id": 7, "is_bot": False, "first_name": "Test"}
 
 
-def private_chat() -> dict[str, Any]:
+def _chat() -> dict[str, Any]:
     return {"id": 42, "type": "private"}
 
 
 def message_update(
-    update_id: int, message_id: int, text: str, *, chat: dict[str, Any] | None = None
-):
+    uid: int, mid: int, text: str, *, chat: dict[str, Any] | None = None
+) -> dict[str, Any]:
     return {
-        "update_id": update_id,
+        "update_id": uid,
         "message": {
-            "message_id": message_id,
+            "message_id": mid,
             "date": 0,
-            "chat": chat or private_chat(),
-            "from": bot_update_user(),
+            "chat": chat or _chat(),
+            "from": _user(),
             "text": text,
         },
     }
 
 
 def callback_update(
-    update_id: int,
-    message_id: int,
-    data: str,
-    *,
-    chat: dict[str, Any] | None = None,
+    uid: int, mid: int, data: str, *, chat: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     return {
-        "update_id": update_id,
+        "update_id": uid,
         "callback_query": {
-            "id": f"query-{update_id}",
-            "from": bot_update_user(),
+            "id": f"query-{uid}",
+            "from": _user(),
             "message": {
-                "message_id": message_id,
+                "message_id": mid,
                 "date": 0,
-                "chat": chat or private_chat(),
+                "chat": chat or _chat(),
                 "from": {"id": 999, "is_bot": True, "first_name": "Bot"},
                 "text": "old",
             },
@@ -536,445 +149,377 @@ def callback_update(
 
 
 def packed_callback(
-    action: MenuAction,
-    *,
-    revision: int = 0,
-    key: str = "",
-    page: int = 0,
-    token: str = "",
+    action: MenuAction, *, revision: int = 0, key: str = "", page: int = 0, token: str = ""
 ) -> str:
-    return MenuCallback(
-        action=action,
-        key=key,
-        page=page,
-        revision=revision,
-        token=token,
-    ).pack()
+    return MenuCallback(action=action, key=key, page=page, revision=revision, token=token).pack()
 
 
-async def make_runtime(
-    *,
-    application: FakeApplication | None = None,
-    settings_obj: Settings | None = None,
-    api: StubSession | None = None,
-):
-    api = api or StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(
-        settings_obj or settings(),
-        application,
-        allow_test_only_application=application is None,
+class TgHarness:
+    def __init__(
+        self,
+        application: FakeApplication | None = None,
+        *,
+        settings_obj: Settings | None = None,
+        api: StubSession | None = None,
+    ) -> None:
+        self.app = application
+        self.api = api or StubSession()
+        self.bot = Bot("123456:dummy", session=self.api)
+        self.dp = create_dispatcher(
+            settings_obj or _settings(),
+            application,
+            allow_test_only_application=application is None,
+        )
+        self.key = StorageKey(bot_id=self.bot.id, chat_id=42, user_id=7)
+        self._seq = 0
+
+    def _next(self, uid: int | None) -> int:
+        if uid is not None:
+            self._seq = max(self._seq, uid)
+            return uid
+        self._seq += 1
+        return self._seq
+
+    async def msg(
+        self,
+        text: str,
+        *,
+        mid: int | None = None,
+        uid: int | None = None,
+        chat: dict[str, Any] | None = None,
+    ) -> None:
+        seq = self._next(uid)
+        await self.dp.feed_raw_update(
+            self.bot, message_update(seq, mid if mid is not None else seq, text, chat=chat)
+        )
+
+    async def cb(
+        self,
+        action_or_data: MenuAction | str,
+        *,
+        mid: int = 101,
+        uid: int | None = None,
+        chat: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> None:
+        data = (
+            packed_callback(action_or_data, **kw)
+            if isinstance(action_or_data, MenuAction)
+            else action_or_data
+        )
+        await self.dp.feed_raw_update(
+            self.bot, callback_update(self._next(uid), mid, data, chat=chat)
+        )
+
+    def calls(self, kind: str) -> list[Any]:
+        return [c for c in self.api.calls if type(c).__name__ == kind]
+
+    async def state(self) -> str | None:
+        return await self.dp.storage.get_state(self.key)
+
+    async def data(self) -> dict[str, Any]:
+        return await self.dp.storage.get_data(self.key)
+
+    async def start_connect(self, *, replace: bool = False) -> None:
+        await self.msg("/start", mid=1)
+        if replace:
+            await self.cb(MenuAction.ACCOUNT)
+            await self.cb(MenuAction.REPLACE, revision=1)
+            await self.cb(MenuAction.CONSENT, revision=2)
+        else:
+            await self.cb(MenuAction.CONNECT)
+            await self.cb(MenuAction.CONSENT, revision=1)
+
+    async def submit_creds(
+        self, user: str = "0xuser", signer: str = "0xsigner", key: str = "private-key-value"
+    ) -> None:
+        await self.msg(user, mid=10)
+        await self.msg(signer, mid=11)
+        await self.msg(key, mid=12)
+
+    def solve_captcha(self) -> tuple[int, str]:
+        msg = self.calls("SendMessage")[-1]
+        eq = msg.text.rsplit("Сколько будет ", 1)[1].removesuffix("= ?").strip()
+        left, right = (int(v.strip()) for v in eq.split("+"))
+        ans = left + right
+        data = next(
+            b.callback_data
+            for row in msg.reply_markup.inline_keyboard
+            for b in row
+            if int(b.text) == ans
+        )
+        return ans, data
+
+
+def _lifecycle(
+    app: FakeApplication | None = None, *, api: StubSession | None = None
+) -> tuple[StubSession, Bot, Any, TelegramRuntime]:
+    sess = api or StubSession()
+    bot = Bot("123456:dummy", session=sess)
+    dp = create_dispatcher(_settings(), app or FakeApplication(), allow_test_only_application=False)
+    rt = TelegramRuntime(
+        settings=_settings(), bot=bot, dispatcher=dp, tracker=BoundedTaskTracker(2)
     )
-    return bot, dispatcher, api
+    return sess, bot, dp, rt
 
 
-def lifecycle_runtime(
-    api: StubSession,
-    dispatcher: Any,
-    bot: Bot,
-) -> TelegramRuntime:
-    return TelegramRuntime(
-        settings=settings(),
-        bot=bot,
-        dispatcher=dispatcher,
-        tracker=BoundedTaskTracker(2),
+def _pending_req(req_id: int, uid: int, cid: int, **ov: Any) -> AccessRequestDTO:
+    return AccessRequestDTO(
+        request_id=req_id,
+        user_id=uid,
+        chat_id=cid,
+        status=AccessRequestStatus.PENDING,
+        requested_at=datetime.now(UTC),
+        **ov,
     )
 
 
 @pytest.mark.asyncio
 async def test_feed_raw_update_start_and_only_commands() -> None:
-    bot, dispatcher, api = await make_runtime()
-
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, message_update(2, 2, "/help"))
-    await dispatcher.feed_raw_update(bot, message_update(3, 3, "/menu"))
-    await dispatcher.feed_raw_update(bot, message_update(4, 4, "/cancel"))
-
-    send_calls = [call for call in api.calls if type(call).__name__ == "SendMessage"]
-    assert len(send_calls) == 4
-    assert all(call.reply_markup.inline_keyboard for call in send_calls)
-    assert not any(
-        type(call).__name__ == "SendMessage" and isinstance(call.reply_markup, ReplyKeyboardMarkup)
-        for call in api.calls
-    )
+    h = TgHarness()
+    for cmd in ("/start", "/help", "/menu", "/cancel"):
+        await h.msg(cmd)
+    sends = h.calls("SendMessage")
+    assert len(sends) == 4
+    assert all(c.reply_markup.inline_keyboard for c in sends)
+    assert not any(isinstance(c.reply_markup, ReplyKeyboardMarkup) for c in sends)
 
 
 @pytest.mark.asyncio
 async def test_callback_fresh_render_answer_and_stale_revision() -> None:
-    app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
+    h = TgHarness(FakeApplication())
+    await h.msg("/start")
+    await h.cb("m:s::0:0:")
+    assert h.calls("AnswerCallbackQuery")
+    assert any(c.text.startswith("Статус") for c in h.calls("EditMessageText"))
 
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:s::0:0:"))
-    assert any(type(call).__name__ == "AnswerCallbackQuery" for call in api.calls)
-    assert any(
-        type(call).__name__ == "EditMessageText" and call.text.startswith("Статус")
-        for call in api.calls
-    )
-
-    answer_count = len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"])
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:s::0:0:"))
-    assert (
-        len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"])
-        == answer_count + 1
-    )
-    assert any(type(call).__name__ == "EditMessageReplyMarkup" for call in api.calls)
-    assert any(
-        type(call).__name__ == "EditMessageText" and call.text.startswith("Aster Copy")
-        for call in api.calls
-    )
+    n = len(h.calls("AnswerCallbackQuery"))
+    await h.cb("m:s::0:0:")
+    assert len(h.calls("AnswerCallbackQuery")) == n + 1
+    assert h.calls("EditMessageReplyMarkup")
+    assert any(c.text.startswith("Aster Copy") for c in h.calls("EditMessageText"))
 
 
 @pytest.mark.asyncio
 async def test_duplicate_pause_callback_has_one_application_effect() -> None:
-    app = FakeApplication()
-    app.copy_state = CopyState.ACTIVE
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:pa::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:pa::0:0:"))
-
-    assert app.pauses == [7]
-    assert len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) == 2
+    app = FakeApplication(copy_state=CopyState.ACTIVE)
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb("m:pa::0:0:")
+    await h.cb("m:pa::0:0:")
+    assert app.pauses == [7] and len(h.calls("AnswerCallbackQuery")) == 2
 
 
 @pytest.mark.asyncio
 async def test_callback_answers_before_anchor_lock_and_mutates_once() -> None:
     app = BlockingPauseApplication()
-    app.copy_state = CopyState.ACTIVE
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-
-    first = asyncio.create_task(
-        dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:pa::0:0:"))
-    )
+    h = TgHarness(app)
+    await h.msg("/start")
+    first = asyncio.create_task(h.cb("m:pa::0:0:"))
     await asyncio.wait_for(app.pause_started.wait(), timeout=1)
-    second = asyncio.create_task(
-        dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:pa::0:0:"))
-    )
+    second = asyncio.create_task(h.cb("m:pa::0:0:"))
     try:
         for _ in range(100):
-            if (
-                len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"])
-                == 2
-            ):
+            if len(h.calls("AnswerCallbackQuery")) == 2:
                 break
             await asyncio.sleep(0)
-        assert (
-            len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) == 2
-        )
+        assert len(h.calls("AnswerCallbackQuery")) == 2
     finally:
         app.release_pause.set()
         await asyncio.gather(first, second)
-
-    assert app.pauses == [7]
-    assert len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) == 2
+    assert app.pauses == [7] and len(h.calls("AnswerCallbackQuery")) == 2
 
 
 @pytest.mark.asyncio
 async def test_deleted_anchor_falls_back_and_noop_edit_does_not_duplicate_message() -> None:
-    app = FakeApplication()
-    app.copy_state = CopyState.ACTIVE
-    deleted_api = StubSession(edit_failure="message to edit not found")
-    deleted_bot = Bot("123456:dummy", session=deleted_api)
-    deleted_dispatcher = create_dispatcher(settings(), app)
-    await deleted_dispatcher.feed_raw_update(deleted_bot, message_update(1, 1, "/start"))
-    sends_before = len([call for call in deleted_api.calls if type(call).__name__ == "SendMessage"])
-    await deleted_dispatcher.feed_raw_update(
-        deleted_bot,
-        callback_update(2, 101, "m:s::0:0:"),
+    h_del = TgHarness(
+        FakeApplication(copy_state=CopyState.ACTIVE),
+        api=StubSession(edit_failure="message to edit not found"),
     )
-    sends_after = len([call for call in deleted_api.calls if type(call).__name__ == "SendMessage"])
-    assert sends_after == sends_before + 1
+    await h_del.msg("/start")
+    before = len(h_del.calls("SendMessage"))
+    await h_del.cb("m:s::0:0:")
+    assert len(h_del.calls("SendMessage")) == before + 1
 
-    noop_api = StubSession(edit_failure="message is not modified")
-    noop_bot = Bot("123456:dummy", session=noop_api)
-    noop_dispatcher = create_dispatcher(settings(), FakeApplication())
-    await noop_dispatcher.feed_raw_update(noop_bot, message_update(1, 1, "/start"))
-    sends_before = len([call for call in noop_api.calls if type(call).__name__ == "SendMessage"])
-    await noop_dispatcher.feed_raw_update(noop_bot, callback_update(2, 101, "m:s::0:0:"))
-    sends_after = len([call for call in noop_api.calls if type(call).__name__ == "SendMessage"])
-    assert sends_after == sends_before
+    h_noop = TgHarness(FakeApplication(), api=StubSession(edit_failure="message is not modified"))
+    await h_noop.msg("/start")
+    before = len(h_noop.calls("SendMessage"))
+    await h_noop.cb("m:s::0:0:")
+    assert len(h_noop.calls("SendMessage")) == before
 
 
 @pytest.mark.asyncio
 async def test_fsm_prompt_fallback_remembers_new_anchor_for_next_step() -> None:
-    app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:c::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:co::0:1:"))
-
-    api.edit_failure = "message to edit not found"
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xuser"))
-
-    key = StorageKey(bot_id=bot.id, chat_id=42, user_id=7)
-    state_data = await dispatcher.storage.get_data(key=key)
-    assert state_data["anchor_message_id"] == 103
-    menu = dispatcher.workflow_data["menu"]
-    session = await menu.sessions.get(7, 42, 103)
-    assert session is not None and session.message_id == 103
+    h = TgHarness(FakeApplication())
+    await h.start_connect()
+    h.api.edit_failure = "message to edit not found"
+    await h.msg("0xuser", mid=10)
+    assert (await h.data())["anchor_message_id"] == 103
+    sess = await h.dp.workflow_data["menu"].sessions.get(7, 42, 103)
+    assert sess is not None and sess.message_id == 103
 
 
 @pytest.mark.asyncio
 async def test_stale_account_callback_on_empty_scope_returns_safe_dashboard() -> None:
-    bot, dispatcher, api = await make_runtime(application=FakeApplication())
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:ac::0:0:"))
-
-    edit = [call for call in api.calls if type(call).__name__ == "EditMessageText"][-1]
+    h = TgHarness(FakeApplication())
+    await h.msg("/start")
+    await h.cb("m:ac::0:0:")
+    edit = h.calls("EditMessageText")[-1]
     actions = {
-        MenuCallback.unpack(button.callback_data).action
+        MenuCallback.unpack(b.callback_data).action
         for row in edit.reply_markup.inline_keyboard
-        for button in row
-        if button.callback_data is not None
+        for b in row
+        if b.callback_data is not None
     }
     assert MenuAction.CONNECT in actions
-    assert "em" not in {action.value for action in actions}
+    assert "em" not in {a.value for a in actions}
 
 
 @pytest.mark.asyncio
 async def test_inline_callback_is_denied_and_answered_without_chat_facts() -> None:
     app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(
-        bot,
+    h = TgHarness(app)
+    await h.dp.feed_raw_update(
+        h.bot,
         {
             "update_id": 1,
             "callback_query": {
                 "id": "inline-query",
-                "from": bot_update_user(),
+                "from": _user(),
                 "chat_instance": "test-chat-instance",
                 "inline_message_id": "inline-message",
                 "data": "m:h::0:0:",
             },
         },
     )
-    assert app.authorized == []
-    assert len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) == 1
+    assert app.authorized == [] and len(h.calls("AnswerCallbackQuery")) == 1
 
 
 @pytest.mark.asyncio
 async def test_cancel_clears_every_production_fsm_state() -> None:
-    bot, dispatcher, api = await make_runtime(application=FakeApplication())
-    key = StorageKey(
-        bot_id=bot.id,
-        chat_id=42,
-        user_id=7,
-    )
-    from copytradeaster.telegram.flow import OnboardingFlow, RiskFlow
-
-    states = [
+    h = TgHarness(FakeApplication())
+    states = (
         OnboardingFlow.consent,
         OnboardingFlow.user_address,
         OnboardingFlow.signer_address,
         OnboardingFlow.private_key,
         OnboardingFlow.checking,
         RiskFlow.value,
-    ]
-    for index, state in enumerate(states, start=1):
-        await dispatcher.storage.set_state(key, state)
-        await dispatcher.storage.set_data(key, {"started_at": 1, "secret": "must-not-survive"})
-        await dispatcher.feed_raw_update(bot, message_update(index, index, "/cancel"))
-        assert await dispatcher.storage.get_state(key) is None
-        assert await dispatcher.storage.get_data(key) == {}
-    assert not any("must-not-survive" in str(call) for call in api.calls)
+    )
+    for st in states:
+        await h.dp.storage.set_state(h.key, st)
+        await h.dp.storage.set_data(h.key, {"started_at": 1, "secret": "must-not-survive"})
+        await h.msg("/cancel")
+        assert await h.state() is None and await h.data() == {}
+    assert not any("must-not-survive" in str(c) for c in h.api.calls)
 
 
 @pytest.mark.asyncio
 async def test_new_dispatcher_does_not_resume_old_onboarding_state() -> None:
-    first_app = FakeApplication()
-    first_bot, first_dispatcher, _ = await make_runtime(application=first_app)
-    await first_dispatcher.feed_raw_update(first_bot, message_update(1, 1, "/start"))
-    await first_dispatcher.feed_raw_update(first_bot, callback_update(2, 101, "m:c::0:0:"))
-    await first_dispatcher.feed_raw_update(first_bot, callback_update(3, 101, "m:co::0:1:"))
-
-    second_app = FakeApplication()
-    second_bot, second_dispatcher, second_api = await make_runtime(application=second_app)
-    await second_dispatcher.feed_raw_update(
-        second_bot,
-        message_update(4, 10, "0xshould-not-be-treated-as-user-address"),
-    )
-    assert second_app.connected == []
-    assert any(
-        "Используйте /menu" in call.text
-        for call in second_api.calls
-        if type(call).__name__ == "SendMessage"
-    )
+    await TgHarness(FakeApplication()).start_connect()
+    app2 = FakeApplication()
+    h2 = TgHarness(app2)
+    await h2.msg("0xshould-not-be-treated-as-user-address", mid=10)
+    assert app2.connected == []
+    assert any("Используйте /menu" in c.text for c in h2.calls("SendMessage"))
 
 
 @pytest.mark.asyncio
 async def test_group_and_denied_callbacks_are_answered_without_handler_access() -> None:
-    app = FakeApplication(allowed=False)
-    bot, dispatcher, api = await make_runtime(application=app)
+    h = TgHarness(FakeApplication(allowed=False))
     group = {"id": -100, "type": "supergroup"}
+    await h.msg("/start", chat=group)
+    await h.cb("m:h::0:0:", chat=group)
+    assert not h.calls("SendMessage") and len(h.calls("AnswerCallbackQuery")) == 1
 
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start", chat=group))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:h::0:0:", chat=group))
-
-    assert not any(type(call).__name__ == "SendMessage" for call in api.calls)
-    assert len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) == 1
-
-    private_app = FakeApplication(allowed=False)
-    private_bot, private_dispatcher, private_api = await make_runtime(application=private_app)
-    await private_dispatcher.feed_raw_update(private_bot, message_update(3, 3, "/start"))
-    assert any(
-        type(call).__name__ == "SendMessage" and "короткая проверка" in call.text
-        for call in private_api.calls
-    )
-    assert private_app.authorized == [(7, 42, "private")]
+    app_p = FakeApplication(allowed=False)
+    hp = TgHarness(app_p)
+    await hp.msg("/start")
+    assert any("короткая проверка" in c.text for c in hp.calls("SendMessage"))
+    assert app_p.authorized == [(7, 42, "private")]
 
 
 @pytest.mark.asyncio
 async def test_authorization_backend_failure_blocks_guest_start_before_captcha() -> None:
-    app = AuthorizationUnavailableApplication(allowed=False)
-    bot, dispatcher, api = await make_runtime(application=app)
+    class AuthDown(FakeApplication):
+        async def authorize(self, _u: int, _c: int, _t: str) -> UserContext:
+            raise ServiceUnavailableError("authorization backend unavailable")
 
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-
+    app = AuthDown(allowed=False)
+    h = TgHarness(app)
+    await h.msg("/start")
     assert app.access_request_value is None
-    assert any(
-        type(call).__name__ == "SendMessage" and "Доступ пока не открыт" in call.text
-        for call in api.calls
-    )
-    assert not any(
-        type(call).__name__ == "SendMessage" and "короткая проверка" in call.text
-        for call in api.calls
-    )
+    assert any("Доступ пока не открыт" in c.text for c in h.calls("SendMessage"))
+    assert not any("короткая проверка" in c.text for c in h.calls("SendMessage"))
 
 
 @pytest.mark.asyncio
 async def test_unknown_user_captcha_creates_request_and_notifies_admin() -> None:
     app = FakeApplication(allowed=False)
-    bot, dispatcher, api = await make_runtime(
-        application=app,
-        settings_obj=settings(admin_ids="[100]"),
-    )
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    captcha_message = [call for call in api.calls if type(call).__name__ == "SendMessage"][-1]
-    equation = captcha_message.text.rsplit("Сколько будет ", 1)[1].removesuffix("= ?").strip()
-    left, right = (int(value.strip()) for value in equation.split("+"))
-    correct = left + right
-    answer_data = next(
-        button.callback_data
-        for row in captcha_message.reply_markup.inline_keyboard
-        for button in row
-        if int(button.text) == correct
-    )
-    assert GuestAccessCallback.unpack(answer_data).choice == correct
-
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, answer_data))
-
-    assert app.access_request_value is not None
-    assert app.access_request_value.status is AccessRequestStatus.PENDING
-    assert any(
-        type(call).__name__ == "SendMessage"
-        and call.chat_id == 100
-        and "Новая заявка на доступ" in call.text
-        for call in api.calls
+    h = TgHarness(app, settings_obj=_settings(admin_ids="[100]"))
+    await h.msg("/start")
+    ans, data = h.solve_captcha()
+    assert GuestAccessCallback.unpack(data).choice == ans
+    await h.cb(data)
+    assert (
+        app.access_request_value and app.access_request_value.status is AccessRequestStatus.PENDING
     )
     assert any(
-        type(call).__name__ == "EditMessageText"
-        and "Заявка отправлена" in call.text
-        and "видна администратору" in call.text
-        for call in api.calls
+        c.chat_id == 100 and "Новая заявка на доступ" in c.text for c in h.calls("SendMessage")
+    )
+    assert any(
+        "Заявка отправлена" in c.text and "видна администратору" in c.text
+        for c in h.calls("EditMessageText")
     )
 
 
 @pytest.mark.asyncio
 async def test_access_request_survives_direct_admin_delivery_failure() -> None:
     app = FakeApplication(allowed=False)
-    api = StubSession(send_failure_chat_ids={100})
-    bot, dispatcher, api = await make_runtime(
-        application=app,
-        settings_obj=settings(admin_ids="[100]"),
-        api=api,
+    h = TgHarness(
+        app, settings_obj=_settings(admin_ids="[100]"), api=StubSession(send_failure_chat_ids={100})
     )
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    captcha_message = [call for call in api.calls if type(call).__name__ == "SendMessage"][-1]
-    equation = captcha_message.text.rsplit("Сколько будет ", 1)[1].removesuffix("= ?").strip()
-    left, right = (int(value.strip()) for value in equation.split("+"))
-    correct = left + right
-    answer_data = next(
-        button.callback_data
-        for row in captcha_message.reply_markup.inline_keyboard
-        for button in row
-        if int(button.text) == correct
+    await h.msg("/start")
+    _, data = h.solve_captcha()
+    await h.cb(data)
+    assert (
+        app.access_request_value and app.access_request_value.status is AccessRequestStatus.PENDING
     )
-
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, answer_data))
-
-    assert app.access_request_value is not None
-    assert app.access_request_value.status is AccessRequestStatus.PENDING
     assert any(
-        type(call).__name__ == "EditMessageText"
-        and "Заявка отправлена" in call.text
-        and "видна администратору" in call.text
-        for call in api.calls
+        "Заявка отправлена" in c.text and "видна администратору" in c.text
+        for c in h.calls("EditMessageText")
     )
 
 
 @pytest.mark.asyncio
 async def test_duplicate_admin_decision_does_not_send_dashboard_twice() -> None:
-    app = AdminApplication()
-    app.access_request_value = AccessRequestDTO(
-        request_id=7,
-        user_id=8,
-        chat_id=800,
-        status=AccessRequestStatus.PENDING,
-        requested_at=datetime.now(UTC),
-    )
-    bot, dispatcher, api = await make_runtime(
-        application=app,
-        settings_obj=settings(admin_ids="[7]"),
-    )
-    data = AccessDecisionCallback(
-        action=AccessDecisionAction.APPROVE,
-        request_id=7,
-    ).pack()
-
-    await dispatcher.feed_raw_update(bot, callback_update(1, 500, data))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 500, data))
-
-    user_menus = [
-        call for call in api.calls if type(call).__name__ == "SendMessage" and call.chat_id == 800
-    ]
-    assert len(user_menus) == 1
-    retired = [
-        call
-        for call in api.calls
-        if type(call).__name__ == "EditMessageText" and call.message_id == 500
-    ]
-    assert len(retired) == 2
-    assert all(call.reply_markup is None for call in retired)
+    app = AdminApplication(access_request_value=_pending_req(7, 8, 800))
+    h = TgHarness(app, settings_obj=_settings(admin_ids="[7]"))
+    data = AccessDecisionCallback(action=AccessDecisionAction.APPROVE, request_id=7).pack()
+    await h.cb(data, mid=500)
+    await h.cb(data, mid=500)
+    assert len([c for c in h.calls("SendMessage") if c.chat_id == 800]) == 1
+    retired = [c for c in h.calls("EditMessageText") if c.message_id == 500]
+    assert len(retired) == 2 and all(c.reply_markup is None for c in retired)
 
 
 @pytest.mark.asyncio
 async def test_unknown_user_forged_menu_callback_never_reaches_dashboard() -> None:
     app = FakeApplication(allowed=False)
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    before = list(app.dashboard_calls)
-
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:s::0:0:"))
-
-    assert app.dashboard_calls == before == []
-    assert not any(
-        type(call).__name__ == "EditMessageText" and "Статус" in call.text for call in api.calls
-    )
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb("m:s::0:0:")
+    assert app.dashboard_calls == []
+    assert not any("Статус" in c.text for c in h.calls("EditMessageText"))
 
 
 @pytest.mark.asyncio
 async def test_guest_status_reuses_captcha_and_retry_cooldown_is_visible() -> None:
     app = FakeApplication(allowed=False)
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    status = GuestAccessCallback(action=GuestAccessAction.STATUS).pack()
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, status))
-    assert any(
-        type(call).__name__ == "EditMessageText" and "короткая проверка" in call.text
-        for call in api.calls
-    )
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb(GuestAccessCallback(action=GuestAccessAction.STATUS).pack())
+    assert any("короткая проверка" in c.text for c in h.calls("EditMessageText"))
 
     app.access_request_value = AccessRequestDTO(
         request_id=3,
@@ -983,354 +528,186 @@ async def test_guest_status_reuses_captcha_and_retry_cooldown_is_visible() -> No
         status=AccessRequestStatus.REJECTED,
         decided_at=datetime.now(UTC),
     )
-    retry = GuestAccessCallback(action=GuestAccessAction.RETRY).pack()
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, retry))
-    assert any(
-        type(call).__name__ == "EditMessageText" and "через минуту" in call.text
-        for call in api.calls
-    )
+    await h.cb(GuestAccessCallback(action=GuestAccessAction.RETRY).pack())
+    assert any("через минуту" in c.text for c in h.calls("EditMessageText"))
 
 
 @pytest.mark.asyncio
 async def test_admin_rejection_notifies_user_and_delivery_failure_is_safe() -> None:
-    app = AdminApplication()
-    app.access_request_value = AccessRequestDTO(
-        request_id=8,
-        user_id=8,
-        chat_id=800,
-        status=AccessRequestStatus.PENDING,
-        requested_at=datetime.now(UTC),
+    h_rej = TgHarness(
+        AdminApplication(access_request_value=_pending_req(8, 8, 800)),
+        settings_obj=_settings(admin_ids="[7]"),
     )
-    bot, dispatcher, api = await make_runtime(
-        application=app,
-        settings_obj=settings(admin_ids="[7]"),
+    await h_rej.cb(
+        AccessDecisionCallback(action=AccessDecisionAction.REJECT, request_id=8).pack(), mid=500
     )
-    reject = AccessDecisionCallback(
-        action=AccessDecisionAction.REJECT,
-        request_id=8,
-    ).pack()
-    await dispatcher.feed_raw_update(bot, callback_update(1, 500, reject))
-    assert any(
-        type(call).__name__ == "SendMessage"
-        and call.chat_id == 800
-        and "не подтверждён" in call.text
-        for call in api.calls
-    )
+    assert any(c.chat_id == 800 and "не подтверждён" in c.text for c in h_rej.calls("SendMessage"))
 
-    approval = AdminApplication()
-    approval.access_request_value = AccessRequestDTO(
-        request_id=9,
-        user_id=9,
-        chat_id=900,
-        status=AccessRequestStatus.PENDING,
-        requested_at=datetime.now(UTC),
+    app_ok = AdminApplication(access_request_value=_pending_req(9, 9, 900))
+    h_fail = TgHarness(
+        app_ok,
+        settings_obj=_settings(admin_ids="[7]"),
+        api=StubSession(send_failure_chat_ids={900}),
     )
-    failing_api = StubSession(send_failure_chat_ids={900})
-    failing_bot, failing_dispatcher, failing_api = await make_runtime(
-        application=approval,
-        settings_obj=settings(admin_ids="[7]"),
-        api=failing_api,
+    await h_fail.cb(
+        AccessDecisionCallback(action=AccessDecisionAction.APPROVE, request_id=9).pack(), mid=501
     )
-    approve = AccessDecisionCallback(
-        action=AccessDecisionAction.APPROVE,
-        request_id=9,
-    ).pack()
-    await failing_dispatcher.feed_raw_update(failing_bot, callback_update(1, 501, approve))
-    assert approval.access_request_value.status is AccessRequestStatus.APPROVED
-    assert any(
-        type(call).__name__ == "EditMessageText" and "командой /start" in call.text
-        for call in failing_api.calls
+    assert (
+        app_ok.access_request_value
+        and app_ok.access_request_value.status is AccessRequestStatus.APPROVED
     )
+    assert any("командой /start" in c.text for c in h_fail.calls("EditMessageText"))
 
 
 @pytest.mark.asyncio
 async def test_admin_approval_sends_first_dashboard_and_retires_card() -> None:
-    app = AdminApplication()
-    app.access_request_value = AccessRequestDTO(
-        request_id=7,
-        user_id=8,
-        chat_id=800,
-        status=AccessRequestStatus.PENDING,
-        username="second_account",
-        display_name="Second Account",
-        requested_at=datetime.now(UTC),
+    app = AdminApplication(
+        access_request_value=_pending_req(
+            7, 8, 800, username="second_account", display_name="Second Account"
+        )
     )
-    bot, dispatcher, api = await make_runtime(
-        application=app,
-        settings_obj=settings(admin_ids="[7]"),
+    h = TgHarness(app, settings_obj=_settings(admin_ids="[7]"))
+    await h.cb(
+        AccessDecisionCallback(action=AccessDecisionAction.APPROVE, request_id=7).pack(), mid=500
     )
-    data = AccessDecisionCallback(
-        action=AccessDecisionAction.APPROVE,
-        request_id=7,
-    ).pack()
-
-    await dispatcher.feed_raw_update(bot, callback_update(1, 500, data))
-
-    assert app.access_request_value.status is AccessRequestStatus.APPROVED
+    assert (
+        app.access_request_value and app.access_request_value.status is AccessRequestStatus.APPROVED
+    )
+    assert any(c.chat_id == 800 and c.text.startswith("Aster Copy") for c in h.calls("SendMessage"))
     assert any(
-        type(call).__name__ == "SendMessage"
-        and call.chat_id == 800
-        and call.text.startswith("Aster Copy")
-        for call in api.calls
-    )
-    assert any(
-        type(call).__name__ == "EditMessageText"
-        and call.text.startswith("✅ Доступ открыт")
-        and call.reply_markup is None
-        for call in api.calls
+        c.text.startswith("✅ Доступ открыт") and c.reply_markup is None
+        for c in h.calls("EditMessageText")
     )
 
 
 @pytest.mark.asyncio
 async def test_inaccessible_callback_is_denied_before_application_facts() -> None:
     app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(
-        bot,
+    h = TgHarness(app)
+    await h.dp.feed_raw_update(
+        h.bot,
         {
             "update_id": 1,
             "callback_query": {
                 "id": "query-inaccessible",
-                "from": bot_update_user(),
-                "message": {
-                    "message_id": 101,
-                    "date": 0,
-                    "chat": private_chat(),
-                },
+                "from": _user(),
+                "message": {"message_id": 101, "date": 0, "chat": _chat()},
                 "chat_instance": "test-chat-instance",
                 "data": "m:h::0:0:",
             },
         },
     )
-
-    assert app.authorized == []
-    assert len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) == 1
+    assert app.authorized == [] and len(h.calls("AnswerCallbackQuery")) == 1
 
 
 @pytest.mark.asyncio
 async def test_root_error_handler_is_neutral_and_does_not_echo_exception() -> None:
-    bot, dispatcher, api = await make_runtime(application=BrokenApplication())
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:s::0:0:"))
+    class BrokenStatus(FakeApplication):
+        async def status(self, _u: int, refresh: bool = False) -> StatusDTO:
+            raise RuntimeError("opaque internal failure")
 
-    answers = [call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]
-    assert answers
-    assert all("opaque internal failure" not in str(call) for call in api.calls)
+    h = TgHarness(BrokenStatus())
+    await h.msg("/start")
+    await h.cb("m:s::0:0:")
+    assert h.calls("AnswerCallbackQuery")
+    assert all("opaque internal failure" not in str(c) for c in h.api.calls)
 
 
 @pytest.mark.asyncio
 async def test_onboarding_private_key_is_deleted_and_never_in_fsm_data() -> None:
     app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:c::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:co::0:1:"))
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xuser"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 11, "0xsigner"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 12, "private-key-value"))
-
+    h = TgHarness(app)
+    await h.start_connect()
+    await h.submit_creds()
     assert app.connected and app.connected[0].signer_private_key == "private-key-value"
-    assert any(type(call).__name__ == "DeleteMessage" for call in api.calls)
-    state = await dispatcher.storage.get_data(
-        key=StorageKey(
-            bot_id=bot.id,
-            chat_id=42,
-            user_id=7,
-        )
-    )
-    assert "signer_private_key" not in state
-    assert (
-        await dispatcher.storage.get_state(
-            key=StorageKey(
-                bot_id=bot.id,
-                chat_id=42,
-                user_id=7,
-            )
-        )
-        is None
-    )
+    assert h.calls("DeleteMessage")
+    assert "signer_private_key" not in await h.data() and await h.state() is None
 
 
 @pytest.mark.asyncio
 async def test_onboarding_deletes_all_inputs_and_uses_fresh_step_cards() -> None:
-    app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
+    h = TgHarness(FakeApplication())
+    await h.start_connect()
+    await h.submit_creds("0xordinary-wallet", "0xapi-wallet", "private-key-value")
 
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.CONNECT)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xordinary-wallet"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 11, "0xapi-wallet"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 12, "private-key-value"))
-
-    deleted_ids = {call.message_id for call in api.calls if type(call).__name__ == "DeleteMessage"}
-    assert {10, 11, 12, 101, 102, 103} <= deleted_ids
-
-    step_messages = [
-        call
-        for call in api.calls
-        if type(call).__name__ == "SendMessage"
-        and call.chat_id == 42
-        and call.text.startswith("Шаг ")
-    ]
-    assert [call.text.splitlines()[0] for call in step_messages] == [
-        "Шаг 1 из 3",
-        "Шаг 2 из 3",
-        "Шаг 3 из 3",
-    ]
-    step3 = next(call.text for call in step_messages if call.text.startswith("Шаг 3 из 3"))
+    assert {10, 11, 12, 101, 102, 103} <= {c.message_id for c in h.calls("DeleteMessage")}
+    steps = [c for c in h.calls("SendMessage") if c.chat_id == 42 and c.text.startswith("Шаг ")]
+    assert [c.text.splitlines()[0] for c in steps] == ["Шаг 1 из 3", "Шаг 2 из 3", "Шаг 3 из 3"]
+    step3 = next(c.text for c in steps if c.text.startswith("Шаг 3 из 3"))
     assert "Бот удалит его сразу после получения, до обращения к Aster." in step3
     assert "После проверки" not in step3
-    assert any(
-        type(call).__name__ == "EditMessageText" and "Проверяем подключение…" in call.text
-        for call in api.calls
+    assert any("Проверяем подключение…" in c.text for c in h.calls("EditMessageText"))
+    joined = "\n".join(
+        getattr(c, "text", "") or "" for c in h.calls("SendMessage") + h.calls("EditMessageText")
     )
-    outgoing = [
-        getattr(call, "text", "") or ""
-        for call in api.calls
-        if type(call).__name__ in {"SendMessage", "EditMessageText"}
-    ]
-    assert all(value not in "\n".join(outgoing) for value in ("0xordinary-wallet", "0xapi-wallet"))
-    assert "private-key-value" not in "\n".join(outgoing)
-    key = StorageKey(bot_id=bot.id, chat_id=42, user_id=7)
-    assert await dispatcher.storage.get_state(key=key) is None
-    assert await dispatcher.storage.get_data(key=key) == {}
+    for secret in ("0xordinary-wallet", "0xapi-wallet", "private-key-value"):
+        assert secret not in joined
+    assert await h.state() is None and await h.data() == {}
 
 
 @pytest.mark.asyncio
 async def test_onboarding_prompt_delete_failure_edits_without_duplicate_cards() -> None:
-    app = FakeApplication()
-    api = StubSession(delete_fails=True)
-    bot, dispatcher, api = await make_runtime(application=app, api=api)
-
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.CONNECT)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xordinary-wallet"))
-
-    sends = [call for call in api.calls if type(call).__name__ == "SendMessage"]
-    assert len(sends) == 1
-    assert any(
-        type(call).__name__ == "EditMessageText"
-        and call.message_id == 101
-        and "Шаг 1 из 3" in call.text
-        for call in api.calls
-    )
-    assert any(
-        type(call).__name__ == "EditMessageText"
-        and call.message_id == 101
-        and "Шаг 2 из 3" in call.text
-        for call in api.calls
-    )
-    key = StorageKey(bot_id=bot.id, chat_id=42, user_id=7)
-    assert (await dispatcher.storage.get_data(key=key))["anchor_message_id"] == 101
+    h = TgHarness(FakeApplication(), api=StubSession(delete_fails=True))
+    await h.start_connect()
+    await h.msg("0xordinary-wallet", mid=10)
+    assert len(h.calls("SendMessage")) == 1
+    edits = [c for c in h.calls("EditMessageText") if c.message_id == 101]
+    assert any("Шаг 1 из 3" in c.text for c in edits)
+    assert any("Шаг 2 из 3" in c.text for c in edits)
+    assert (await h.data())["anchor_message_id"] == 101
 
 
 @pytest.mark.asyncio
 async def test_onboarding_prompt_delete_clears_retired_anchor_before_send_failure() -> None:
-    api = StubSession()
-    bot, dispatcher, _ = await make_runtime(application=FakeApplication(), api=api)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.CONNECT)),
-    )
-
-    api.send_failure_chat_ids.add(42)
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-
-    key = StorageKey(bot_id=bot.id, chat_id=42, user_id=7)
-    data = await dispatcher.storage.get_data(key=key)
-    assert "anchor_message_id" not in data
-    assert "anchor_chat_id" not in data
-    menu = dispatcher.workflow_data["menu"]
-    assert await menu.sessions.get(7, 42, 101) is None
+    h = TgHarness(FakeApplication())
+    await h.msg("/start", mid=1)
+    await h.cb(MenuAction.CONNECT)
+    h.api.send_failure_chat_ids.add(42)
+    await h.cb(MenuAction.CONSENT, revision=1)
+    data = await h.data()
+    assert "anchor_message_id" not in data and "anchor_chat_id" not in data
+    assert await h.dp.workflow_data["menu"].sessions.get(7, 42, 101) is None
 
 
 @pytest.mark.asyncio
 async def test_onboarding_non_text_and_expired_inputs_are_deleted(caplog) -> None:
-    app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.CONNECT)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-
+    h = TgHarness(FakeApplication())
+    await h.start_connect()
     non_text = message_update(4, 20, "")
     non_text["message"].pop("text")
-    await dispatcher.feed_raw_update(bot, non_text)
-    assert any(
-        type(call).__name__ == "DeleteMessage" and call.message_id == 20 for call in api.calls
-    )
+    await h.dp.feed_raw_update(h.bot, non_text)
+    assert any(c.message_id == 20 for c in h.calls("DeleteMessage"))
 
-    key = StorageKey(bot_id=bot.id, chat_id=42, user_id=7)
-    current = await dispatcher.storage.get_data(key=key)
-    await dispatcher.storage.update_data(
-        key=key,
-        data={**current, "started_at": time.time() - 60 * 60},
-    )
-    calls_before_expired = len(api.calls)
-    await dispatcher.feed_raw_update(bot, message_update(5, 21, "expired-input"))
+    cur = await h.data()
+    await h.dp.storage.update_data(h.key, {**cur, "started_at": time.time() - 3600})
+    n_before = len(h.api.calls)
+    await h.msg("expired-input", mid=21)
+    assert any(c.message_id == 21 for c in h.calls("DeleteMessage"))
+    tail = h.api.calls[n_before:]
+    assert not any(type(c).__name__ == "SendMessage" for c in tail)
     assert any(
-        type(call).__name__ == "DeleteMessage" and call.message_id == 21 for call in api.calls
+        type(c).__name__ == "EditMessageText" and "Сессия подключения истекла" in c.text
+        for c in tail
     )
-    expired_calls = api.calls[calls_before_expired:]
-    assert not any(type(call).__name__ == "SendMessage" for call in expired_calls)
-    assert any(
-        type(call).__name__ == "EditMessageText" and "Сессия подключения истекла" in call.text
-        for call in expired_calls
-    )
-    assert await dispatcher.storage.get_state(key=key) is None
-    assert await dispatcher.storage.get_data(key=key) == {}
-    assert all("expired-input" not in record.getMessage() for record in caplog.records)
+    assert await h.state() is None and await h.data() == {}
+    assert all("expired-input" not in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_onboarding_failure_clears_state_and_requires_new_start(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    app = FailingConnectApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:c::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:co::0:1:"))
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xuser"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 11, "0xsigner"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 12, "private-key-value"))
+async def test_onboarding_failure_clears_state_and_requires_new_start(caplog) -> None:
+    class FailingConnect(FakeApplication):
+        async def connect_direct(self, _u: int, _c: DirectCredentialsInput) -> OnboardingResult:
+            raise ApplicationError("private-key-value must never be exposed")
 
-    key = StorageKey(
-        bot_id=bot.id,
-        chat_id=42,
-        user_id=7,
-    )
-    assert await dispatcher.storage.get_state(key=key) is None
-    assert all("private-key-value" not in str(call) for call in api.calls)
-    assert all("private-key-value" not in record.getMessage() for record in caplog.records)
+    h = TgHarness(FailingConnect())
+    await h.start_connect()
+    await h.submit_creds()
+    assert await h.state() is None
+    assert all("private-key-value" not in str(c) for c in h.api.calls)
+    assert all("private-key-value" not in r.getMessage() for r in caplog.records)
     assert any(
-        type(call).__name__ == "EditMessageText"
-        and "🔄 Попробовать снова" in str(call.reply_markup)
-        and "⌂ На главную" in str(call.reply_markup)
-        for call in api.calls
+        "🔄 Попробовать снова" in str(c.reply_markup) and "⌂ На главную" in str(c.reply_markup)
+        for c in h.calls("EditMessageText")
     )
 
 
@@ -1348,312 +725,182 @@ async def test_onboarding_failure_clears_state_and_requires_new_start(
 async def test_typed_onboarding_failure_renders_safe_recovery_without_secret(
     code: OnboardingErrorCode,
 ) -> None:
-    app = TypedFailingConnectApplication(code)
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:c::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:co::0:1:"))
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xuser"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 11, "0xsigner"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 12, "private-key-value"))
+    class TypedFailConnect(FakeApplication):
+        async def connect_direct(self, _u: int, _c: DirectCredentialsInput) -> OnboardingResult:
+            raise OnboardingApplicationError(code)
 
-    error_view = next(
-        call
-        for call in reversed(api.calls)
-        if type(call).__name__ == "EditMessageText"
-        and "🔄 Попробовать снова" in str(call.reply_markup)
+    h = TgHarness(TypedFailConnect())
+    await h.start_connect()
+    await h.submit_creds()
+    err = next(
+        c
+        for c in reversed(h.calls("EditMessageText"))
+        if "🔄 Попробовать снова" in str(c.reply_markup)
     )
-    assert "⌂ На главную" in str(error_view.reply_markup)
-    assert code.value not in error_view.text
-    assert "private-key-value" not in error_view.text
-    assert "0xuser" not in error_view.text
-    assert "0xsigner" not in error_view.text
-    assert any(type(call).__name__ == "DeleteMessage" for call in api.calls)
-    assert (
-        await dispatcher.storage.get_state(StorageKey(bot_id=bot.id, chat_id=42, user_id=7)) is None
-    )
+    assert "⌂ На главную" in str(err.reply_markup)
+    for forbidden in (code.value, "private-key-value", "0xuser", "0xsigner"):
+        assert forbidden not in err.text
+    assert h.calls("DeleteMessage") and await h.state() is None
 
 
 @pytest.mark.asyncio
 async def test_typed_replacement_failure_keeps_replacement_retry_mode() -> None:
-    app = TypedFailingReplaceApplication(OnboardingErrorCode.AGENT_READ_PERMISSION)
-    app.copy_state = CopyState.PAUSED
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:ac::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:cp::0:1:"))
-    await dispatcher.feed_raw_update(bot, callback_update(4, 101, "m:co::0:2:"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 10, "0xreplacement-user"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 11, "0xreplacement-signer"))
-    await dispatcher.feed_raw_update(bot, message_update(7, 12, "replacement-private-key"))
+    class TypedFailReplace(FakeApplication):
+        async def replace_direct(self, _u: int, _c: DirectCredentialsInput) -> OnboardingResult:
+            raise OnboardingApplicationError(OnboardingErrorCode.AGENT_READ_PERMISSION)
 
-    error_view = next(
-        call
-        for call in reversed(api.calls)
-        if type(call).__name__ == "EditMessageText"
-        and "🔄 Попробовать снова" in str(call.reply_markup)
+    h = TgHarness(TypedFailReplace(copy_state=CopyState.PAUSED))
+    await h.start_connect(replace=True)
+    await h.submit_creds("0xreplacement-user", "0xreplacement-signer", "replacement-private-key")
+    err = next(
+        c
+        for c in reversed(h.calls("EditMessageText"))
+        if "🔄 Попробовать снова" in str(c.reply_markup)
     )
     retry = next(
-        MenuCallback.unpack(button.callback_data)
-        for row in error_view.reply_markup.inline_keyboard
-        for button in row
-        if button.callback_data
-        and MenuCallback.unpack(button.callback_data).action is MenuAction.ONBOARDING_RETRY
+        MenuCallback.unpack(b.callback_data)
+        for row in err.reply_markup.inline_keyboard
+        for b in row
+        if b.callback_data
+        and MenuCallback.unpack(b.callback_data).action is MenuAction.ONBOARDING_RETRY
     )
-    assert retry.key == "replace"
-    assert "Замена подключения не выполнена" in error_view.text
-
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(8, error_view.message_id, retry.pack()),
-    )
-    assert any(
-        type(call).__name__ == "SendMessage" and "Замена подключения к Aster" in call.text
-        for call in api.calls
-    )
-    assert (
-        await dispatcher.storage.get_state(StorageKey(bot_id=bot.id, chat_id=42, user_id=7))
-        == "OnboardingFlow:consent"
-    )
+    assert retry.key == "replace" and "Замена подключения не выполнена" in err.text
+    await h.cb(retry.pack(), mid=err.message_id)
+    assert any("Замена подключения к Aster" in c.text for c in h.calls("SendMessage"))
+    assert await h.state() == "OnboardingFlow:consent"
 
 
 @pytest.mark.asyncio
-async def test_secret_delete_failure_is_logged_without_secret_or_fsm_data(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    api = StubSession(delete_fails=True)
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication())
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:c::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:co::0:1:"))
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "0xuser"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 11, "0xsigner"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 12, "private-key-value"))
-
-    assert any("deletion failed" in record.getMessage() for record in caplog.records)
-    assert all("private-key-value" not in record.getMessage() for record in caplog.records)
+async def test_secret_delete_failure_is_logged_without_secret_or_fsm_data(caplog) -> None:
+    h = TgHarness(FakeApplication(), api=StubSession(delete_fails=True))
+    await h.start_connect()
+    await h.submit_creds()
+    assert any("deletion failed" in r.getMessage() for r in caplog.records)
+    assert all("private-key-value" not in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
 async def test_account_replace_uses_same_secret_safe_fsm_path() -> None:
-    app = FakeApplication()
-    app.copy_state = CopyState.PAUSED
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:ac::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:cp::0:1:"))
-    await dispatcher.feed_raw_update(bot, callback_update(4, 101, "m:co::0:2:"))
-    await dispatcher.feed_raw_update(bot, message_update(5, 10, "0xreplacement-user"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 11, "0xreplacement-signer"))
-    await dispatcher.feed_raw_update(bot, message_update(7, 12, "replacement-private-key"))
-
+    app = FakeApplication(copy_state=CopyState.PAUSED)
+    h = TgHarness(app)
+    await h.start_connect(replace=True)
+    await h.submit_creds("0xreplacement-user", "0xreplacement-signer", "replacement-private-key")
     assert app.replaced and app.replaced[0].signer_private_key == "replacement-private-key"
-    assert any(type(call).__name__ == "DeleteMessage" for call in api.calls)
+    assert h.calls("DeleteMessage")
 
 
 @pytest.mark.asyncio
 async def test_risk_inline_preset_calls_application_with_decimal_fraction() -> None:
-    app = FakeApplication()
-    app.copy_state = CopyState.PAUSED
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:r::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:rx:risk:1:1:"))
-
-    assert app.updated_risk
-    assert app.updated_risk[-1].risk_percent == Decimal("0.01")
-    assert any(type(call).__name__ == "AnswerCallbackQuery" for call in api.calls)
+    app = FakeApplication(copy_state=CopyState.PAUSED)
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb("m:r::0:0:")
+    await h.cb("m:rx:risk:1:1:")
+    assert app.updated_risk and app.updated_risk[-1].risk_percent == Decimal("0.01")
+    assert h.calls("AnswerCallbackQuery")
 
 
 @pytest.mark.asyncio
 async def test_admin_actions_have_env_id_gate_and_confirmation_protocol_calls() -> None:
     app = AdminApplication()
-    admin_settings = settings(admin_ids="[7]")
-    bot, dispatcher, api = await make_runtime(application=app, settings_obj=admin_settings)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "m:ad::0:0:"))
-    await dispatcher.feed_raw_update(bot, callback_update(3, 101, "m:ap::0:1:"))
-    confirm_data = MenuCallback(
-        action=MenuAction.CONFIRM,
+    h = TgHarness(app, settings_obj=_settings(admin_ids="[7]"))
+    await h.msg("/start")
+    await h.cb("m:ad::0:0:")
+    await h.cb("m:ap::0:1:")
+    await h.cb(
+        MenuAction.CONFIRM,
         key=ConfirmationAction.GLOBAL_PAUSE.value,
         revision=2,
         token="token-global_pause",
-    ).pack()
-    await dispatcher.feed_raw_update(bot, callback_update(4, 101, confirm_data))
-    await dispatcher.feed_raw_update(bot, callback_update(5, 101, "m:ar::0:3:"))
-
+    )
+    await h.cb("m:ar::0:3:")
     assert app.admin_calls == ["pause", "reconcile:all"]
-    assert len([call for call in api.calls if type(call).__name__ == "AnswerCallbackQuery"]) >= 4
+    assert len(h.calls("AnswerCallbackQuery")) >= 4
 
-    denied_app = FakeApplication()
-    denied_bot, denied_dispatcher, denied_api = await make_runtime(application=denied_app)
-    await denied_dispatcher.feed_raw_update(denied_bot, message_update(10, 1, "/start"))
-    await denied_dispatcher.feed_raw_update(denied_bot, callback_update(11, 101, "m:ad::0:0:"))
-    assert denied_app.admin_calls == []
-    assert any(type(call).__name__ == "AnswerCallbackQuery" for call in denied_api.calls)
+    denied = FakeApplication()
+    hd = TgHarness(denied)
+    await hd.msg("/start")
+    await hd.cb("m:ad::0:0:")
+    assert denied.admin_calls == [] and hd.calls("AnswerCallbackQuery")
 
 
 @pytest.mark.asyncio
 async def test_admin_inline_allowlist_and_targeted_follower_reconcile() -> None:
     app = AdminApplication()
-    admin_settings = settings(admin_ids="[7]")
-    bot, dispatcher, api = await make_runtime(application=app, settings_obj=admin_settings)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.ADMIN)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.ADMIN_USERS, revision=1)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(4, 101, packed_callback(MenuAction.ADMIN_USER_ADD, revision=2)),
-    )
-    await dispatcher.feed_raw_update(bot, message_update(5, 10, "not-an-id"))
+    h = TgHarness(app, settings_obj=_settings(admin_ids="[7]"))
+    await h.msg("/start")
+    await h.cb(MenuAction.ADMIN)
+    await h.cb(MenuAction.ADMIN_USERS, revision=1)
+    await h.cb(MenuAction.ADMIN_USER_ADD, revision=2)
+    await h.msg("not-an-id", mid=10)
     assert app.allowed_users == []
-    await dispatcher.feed_raw_update(bot, message_update(6, 11, "123456789"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            7,
-            103,
-            packed_callback(
-                MenuAction.ADMIN_USER_ALLOW,
-                key="123456789",
-            ),
-        ),
-    )
+    await h.msg("123456789", mid=11)
+    await h.cb(MenuAction.ADMIN_USER_ALLOW, mid=103, key="123456789")
     assert app.allowed_users == [123456789]
-
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            8,
-            103,
-            packed_callback(
-                MenuAction.ADMIN_USER_TOGGLE,
-                revision=1,
-                key="123456789",
-            ),
-        ),
-    )
+    await h.cb(MenuAction.ADMIN_USER_TOGGLE, mid=103, revision=1, key="123456789")
     assert app.disabled_users == {123456789}
-
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(9, 103, packed_callback(MenuAction.ADMIN, revision=2)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(10, 103, packed_callback(MenuAction.ADMIN_FOLLOWERS, revision=3)),
-    )
-    # The list changes after render.  The opaque stable key must still select
-    # tg-11, not the new row that shifted into the old index.
+    await h.cb(MenuAction.ADMIN, mid=103, revision=2)
+    await h.cb(MenuAction.ADMIN_FOLLOWERS, mid=103, revision=3)
     app.admin_follower_items.insert(
-        0,
-        AdminFollowerItem(
-            account_id="tg-10",
-            owner_user_id=10,
-            account_masked="0xabcd…1234",
-            copy_state=CopyState.PAUSED,
-        ),
+        0, AdminFollowerItem("tg-10", 10, "0xabcd…1234", CopyState.PAUSED)
     )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            11,
-            103,
-            packed_callback(
-                MenuAction.ADMIN_FOLLOWER_RECONCILE,
-                revision=4,
-                key=follower_selection_key("tg-11"),
-            ),
-        ),
+    await h.cb(
+        MenuAction.ADMIN_FOLLOWER_RECONCILE,
+        mid=103,
+        revision=4,
+        key=follower_selection_key("tg-11"),
     )
     assert app.admin_calls == ["reconcile:tg-11"]
-
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            12,
-            103,
-            packed_callback(
-                MenuAction.ADMIN_FOLLOWER_RECONCILE,
-                revision=5,
-                key="99",
-            ),
-        ),
-    )
+    await h.cb(MenuAction.ADMIN_FOLLOWER_RECONCILE, mid=103, revision=5, key="99")
     assert app.admin_calls == ["reconcile:tg-11"]
-    assert any(
-        "Нужен только положительный" in (getattr(call, "text", "") or "") for call in api.calls
-    )
+    assert any("Нужен только положительный" in (getattr(c, "text", "") or "") for c in h.api.calls)
 
 
 @pytest.mark.asyncio
 async def test_malformed_callback_is_answered_and_buttons_retired() -> None:
-    bot, dispatcher, api = await make_runtime()
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(bot, callback_update(2, 101, "not-a-valid-callback"))
-
-    assert any(type(call).__name__ == "AnswerCallbackQuery" for call in api.calls)
-    assert any(type(call).__name__ == "EditMessageText" for call in api.calls)
+    h = TgHarness()
+    await h.msg("/start")
+    await h.cb("not-a-valid-callback")
+    assert h.calls("AnswerCallbackQuery") and h.calls("EditMessageText")
 
 
 def test_callback_data_budget_and_no_scene_registration() -> None:
-    callback = MenuCallback(action=MenuAction.CONFIRM, token="x" * 40, revision=1)
-    assert callback_bytes(callback) <= 64
+    assert callback_bytes(MenuCallback(action=MenuAction.CONFIRM, token="x" * 40, revision=1)) <= 64
     with pytest.raises(ValueError):
         MenuCallback(action=MenuAction.CONFIRM, token="x" * 200).pack()
 
-    source_root = Path(__file__).parents[3] / "src" / "copytradeaster" / "telegram"
-    source = "\n".join(path.read_text(encoding="utf-8") for path in source_root.rglob("*.py"))
-    assert "SceneRegistry" not in source
-    assert "aiogram.fsm.scene" not in source
-    assert "Scene(" not in source
+    src_root = Path(__file__).parents[3] / "src" / "copytradeaster" / "telegram"
+    source = "\n".join(p.read_text(encoding="utf-8") for p in src_root.rglob("*.py"))
+    for forbidden in ("SceneRegistry", "aiogram.fsm.scene", "Scene("):
+        assert forbidden not in source
 
-    empty = MenuCallback(action=MenuAction.CONFIRM, revision=1, token="")
-    prefix_bytes = len(empty.pack().encode("utf-8"))
-    remaining = 64 - prefix_bytes
-    exact_token = "é" * (remaining // 2) + ("x" if remaining % 2 else "")
-    exact = MenuCallback(action=MenuAction.CONFIRM, revision=1, token=exact_token)
-    assert len(exact.pack().encode("utf-8")) == 64
+    rem = 64 - len(MenuCallback(action=MenuAction.CONFIRM, revision=1, token="").pack().encode())
+    tok = "é" * (rem // 2) + ("x" if rem % 2 else "")
+    assert len(MenuCallback(action=MenuAction.CONFIRM, revision=1, token=tok).pack().encode()) == 64
     with pytest.raises(ValueError):
-        MenuCallback(action=MenuAction.CONFIRM, revision=1, token=f"{exact_token}é").pack()
+        MenuCallback(action=MenuAction.CONFIRM, revision=1, token=f"{tok}é").pack()
 
 
 def test_risk_input_is_percent_decimal_and_presets_are_not_float() -> None:
     assert _parse_risk_value("risk", "1").risk_percent == Decimal("0.01")
     assert _parse_risk_value("risk", "0.5").risk_percent == Decimal("0.005")
     assert _parse_risk_value("risk", "1%").risk_percent == Decimal("0.01")
-    with pytest.raises(ValueError):
-        _parse_risk_value("deviation", "2,5")
-    with pytest.raises(ValueError):
-        _parse_risk_value("leverage", "3")
-    with pytest.raises(ValueError):
-        _parse_risk_value("risk", "100")
-    with pytest.raises(ValueError):
-        _parse_risk_value("risk", "NaN")
+    for field, raw in (("deviation", "2,5"), ("leverage", "3"), ("risk", "100"), ("risk", "NaN")):
+        with pytest.raises(ValueError):
+            _parse_risk_value(field, raw)
 
 
 @pytest.mark.asyncio
 async def test_confirmation_store_is_ttl_and_single_use() -> None:
     store = SingleUseConfirmationStore(ttl_seconds=0.01)
-    confirmation = Confirmation("once", ConfirmationAction.EMERGENCY, "tg-7")
-    await store.put(confirmation)
-    assert await store.consume("once") == confirmation
-    assert await store.consume("once") is None
+    conf = Confirmation("once", ConfirmationAction.EMERGENCY, "tg-7")
+    await store.put(conf)
+    assert await store.consume("once") == conf and await store.consume("once") is None
 
-    expired = Confirmation(
-        "expired",
-        ConfirmationAction.DISCONNECT,
-        "tg-7",
-        expires_at=datetime.now(UTC) - timedelta(seconds=1),
+    exp = Confirmation(
+        "expired", ConfirmationAction.DISCONNECT, "tg-7", datetime.now(UTC) - timedelta(seconds=1)
     )
-    await store.put(expired)
+    await store.put(exp)
     assert await store.consume("expired") is None
 
     bound = Confirmation("bound", ConfirmationAction.EMERGENCY, "tg-7")
@@ -1667,110 +914,76 @@ async def test_confirmation_store_is_ttl_and_single_use() -> None:
 async def test_webhook_cleanup_rechecks_and_commands_set_menu_button() -> None:
     api = StubSession(webhook_url="https://example.invalid/hook")
     bot = Bot("123456:dummy", session=api)
-
     before, after = await ensure_webhook_clean(bot)
     await register_commands(bot)
-
-    assert before.endswith("hook")
-    assert after == ""
-    assert type(api.calls[0]).__name__ == "GetWebhookInfo"
-    assert any(type(call).__name__ == "DeleteWebhook" for call in api.calls)
-    assert any(type(call).__name__ == "SetMyCommands" for call in api.calls)
-    assert any(type(call).__name__ == "SetChatMenuButton" for call in api.calls)
+    assert before.endswith("hook") and after == ""
+    names = [type(c).__name__ for c in api.calls]
+    assert names[0] == "GetWebhookInfo"
+    assert {"DeleteWebhook", "SetMyCommands", "SetChatMenuButton"} <= set(names)
 
 
 @pytest.mark.asyncio
 async def test_register_commands_installs_webapp_menu_button_when_configured() -> None:
     api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-
-    await register_commands(bot, web_app_url="https://mini.example.org/miniapp/")
-
-    menu_calls = [call for call in api.calls if type(call).__name__ == "SetChatMenuButton"]
+    await register_commands(
+        Bot("123456:dummy", session=api), web_app_url="https://mini.example.org/miniapp/"
+    )
+    menu_calls = [c for c in api.calls if type(c).__name__ == "SetChatMenuButton"]
     assert len(menu_calls) == 1
-    button = menu_calls[0].menu_button
-    assert type(button).__name__ == "MenuButtonWebApp"
-    assert button.text == "ASTER COPY"
-    assert button.web_app.url == "https://mini.example.org/miniapp/"
-    commands = [call for call in api.calls if type(call).__name__ == "SetMyCommands"]
-    assert len(commands) == 1
+    btn = menu_calls[0].menu_button
+    assert type(btn).__name__ == "MenuButtonWebApp"
+    assert btn.text == "ASTER COPY" and btn.web_app.url == "https://mini.example.org/miniapp/"
+    assert len([c for c in api.calls if type(c).__name__ == "SetMyCommands"]) == 1
 
 
 def test_production_runtime_and_dispatcher_fail_closed_without_application() -> None:
     with pytest.raises(ValueError, match="application protocol"):
-        create_dispatcher(settings())
+        create_dispatcher(_settings())
+    none_app: Any = None
     with pytest.raises(ValueError, match="application protocol"):
-        TelegramRuntime.build(settings(), None)  # type: ignore[arg-type]
+        TelegramRuntime.build(_settings(), none_app)
 
 
 @pytest.mark.asyncio
-async def test_runtime_stop_event_awaits_async_stop_and_closes_session_once() -> None:
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication(), allow_test_only_application=False)
-    runtime = lifecycle_runtime(api, dispatcher, bot)
-    started = asyncio.Event()
-    release = asyncio.Event()
+async def test_runtime_stop_event_awaits_async_stop_and_closes_session_once(monkeypatch) -> None:
+    api, _, dp, rt = _lifecycle()
+    started, release, stop_ev = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def polling(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
+    async def polling(*_a: Any, **_kw: Any) -> None:
         started.set()
         await release.wait()
 
-    async def stop_polling() -> None:
-        release.set()
-
-    dispatcher.start_polling = polling  # type: ignore[method-assign]
-    dispatcher.stop_polling = AsyncMock(side_effect=stop_polling)  # type: ignore[method-assign]
-    stop_event = asyncio.Event()
-
-    async def request_stop() -> None:
-        await started.wait()
-        stop_event.set()
-
-    task = asyncio.create_task(runtime.run(stop_event))
-    await request_stop()
+    stop_mock = AsyncMock(side_effect=lambda: release.set())
+    monkeypatch.setattr(dp, "start_polling", polling)
+    monkeypatch.setattr(dp, "stop_polling", stop_mock)
+    task = asyncio.create_task(rt.run(stop_ev))
+    await started.wait()
+    stop_ev.set()
     await task
-
-    assert dispatcher.stop_polling.await_count == 1
-    assert api.close_count == 1
-    assert runtime._transport_closed
-    assert runtime._session_closed
+    assert stop_mock.await_count == 1 and api.close_count == 1
+    assert rt._transport_closed and rt._session_closed
 
 
 @pytest.mark.asyncio
-async def test_runtime_polling_failure_sets_engine_stop_event_and_closes_once() -> None:
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication())
-    runtime = lifecycle_runtime(api, dispatcher, bot)
-    stop_event = asyncio.Event()
+async def test_runtime_polling_failure_sets_engine_stop_event_and_closes_once(monkeypatch) -> None:
+    api, _, dp, rt = _lifecycle()
+    stop_ev = asyncio.Event()
 
-    async def polling(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
+    async def polling(*_a: Any, **_kw: Any) -> None:
         raise RuntimeError("polling conflict")
 
-    dispatcher.start_polling = polling  # type: ignore[method-assign]
+    monkeypatch.setattr(dp, "start_polling", polling)
     with pytest.raises(RuntimeError, match="polling conflict"):
-        await runtime.run(stop_event)
-
-    assert stop_event.is_set()
-    assert api.close_count == 1
-    assert runtime._transport_closed
-    assert runtime._session_closed
+        await rt.run(stop_ev)
+    assert stop_ev.is_set() and api.close_count == 1 and rt._transport_closed and rt._session_closed
 
 
 @pytest.mark.asyncio
-async def test_runtime_cancellation_cancels_and_awaits_polling_before_close() -> None:
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication())
-    runtime = lifecycle_runtime(api, dispatcher, bot)
-    started = asyncio.Event()
-    cancelled = asyncio.Event()
+async def test_runtime_cancellation_cancels_and_awaits_polling_before_close(monkeypatch) -> None:
+    api, _, dp, rt = _lifecycle()
+    started, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def polling(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
+    async def polling(*_a: Any, **_kw: Any) -> None:
         started.set()
         try:
             await asyncio.Event().wait()
@@ -1778,332 +991,170 @@ async def test_runtime_cancellation_cancels_and_awaits_polling_before_close() ->
             cancelled.set()
             raise
 
-    dispatcher.start_polling = polling  # type: ignore[method-assign]
-    task = asyncio.create_task(runtime.run())
+    monkeypatch.setattr(dp, "start_polling", polling)
+    task = asyncio.create_task(rt.run())
     await started.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-
-    assert cancelled.is_set()
-    assert api.close_count == 1
-    assert runtime._transport_closed
-    assert runtime._session_closed
+    assert (
+        cancelled.is_set() and api.close_count == 1 and rt._transport_closed and rt._session_closed
+    )
 
 
 @pytest.mark.asyncio
-async def test_runtime_shared_session_stays_open_until_worker_drain_then_closes_once() -> None:
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication())
-    runtime = lifecycle_runtime(api, dispatcher, bot)
-    started = asyncio.Event()
-    release = asyncio.Event()
+async def test_runtime_shared_session_stays_open_until_worker_drain_then_closes_once(
+    monkeypatch,
+) -> None:
+    api, _, dp, rt = _lifecycle()
+    started, release, stop_ev = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def polling(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
+    async def polling(*_a: Any, **_kw: Any) -> None:
         started.set()
         await release.wait()
 
-    async def stop_polling() -> None:
-        release.set()
-
-    dispatcher.start_polling = polling  # type: ignore[method-assign]
-    dispatcher.stop_polling = AsyncMock(side_effect=stop_polling)  # type: ignore[method-assign]
-    stop_event = asyncio.Event()
-
-    task = asyncio.create_task(runtime.run(stop_event, close_session=False))
+    monkeypatch.setattr(dp, "start_polling", polling)
+    monkeypatch.setattr(dp, "stop_polling", AsyncMock(side_effect=lambda: release.set()))
+    task = asyncio.create_task(rt.run(stop_ev, close_session=False))
     await started.wait()
-    stop_event.set()
+    stop_ev.set()
     await task
-
-    # The outbox worker still owns the shared session during its drain window.
-    assert runtime._transport_closed
-    assert not runtime._session_closed
-    assert api.close_count == 0
+    assert rt._transport_closed and not rt._session_closed and api.close_count == 0
     await asyncio.sleep(0)
     assert api.close_count == 0
-
-    await runtime.close_session()
-    await runtime.close_session()
-    assert runtime._session_closed
-    assert api.close_count == 1
+    await rt.close_session()
+    await rt.close_session()
+    assert rt._session_closed and api.close_count == 1
 
 
 @pytest.mark.asyncio
 async def test_runtime_shutdown_is_concurrent_and_idempotent() -> None:
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication())
-    runtime = lifecycle_runtime(api, dispatcher, bot)
-
-    await asyncio.gather(*(runtime.shutdown() for _ in range(8)))
-    await asyncio.gather(
-        runtime.shutdown(close_session=False),
-        runtime.close_session(),
-        runtime.close_session(),
+    api, _, _, rt = _lifecycle()
+    await asyncio.gather(*(rt.shutdown() for _ in range(8)))
+    await asyncio.gather(rt.shutdown(close_session=False), rt.close_session(), rt.close_session())
+    assert (
+        not rt.tracker.accepting
+        and rt._transport_closed
+        and rt._session_closed
+        and api.close_count == 1
     )
-
-    assert not runtime.tracker.accepting
-    assert runtime._transport_closed
-    assert runtime._session_closed
-    assert api.close_count == 1
 
 
 @pytest.mark.asyncio
 async def test_settings_status_refresh_risk_text_and_notification_toggle() -> None:
-    app = FakeApplication()
-    app.copy_state = CopyState.PAUSED
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.STATUS_REFRESH)),
-    )
+    app = FakeApplication(copy_state=CopyState.PAUSED)
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb(MenuAction.STATUS_REFRESH)
     assert app.status_refreshes == [True]
-
-    # Risk text input is a real FSM transition, not a direct parser call.
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.RISK, revision=1)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            4,
-            101,
-            packed_callback(MenuAction.RISK_EDIT, revision=2, key="risk"),
-        ),
-    )
-    await dispatcher.feed_raw_update(bot, message_update(5, 10, "1,5"))
+    await h.cb(MenuAction.RISK, revision=1)
+    await h.cb(MenuAction.RISK_EDIT, revision=2, key="risk")
+    await h.msg("1,5", mid=10)
     assert app.updated_risk[-1].risk_percent == Decimal("0.015")
-
-    # The dashboard is a fresh anchor after a state message; use its new
-    # message ID/revision for the notification screen and toggle.
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(6, 102, packed_callback(MenuAction.NOTIFICATIONS)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            7,
-            102,
-            packed_callback(MenuAction.NOTIFICATIONS_TOGGLE, revision=1),
-        ),
-    )
-    assert app.notifications is False
-    assert any(type(call).__name__ == "AnswerCallbackQuery" for call in api.calls)
+    await h.cb(MenuAction.NOTIFICATIONS, mid=102)
+    await h.cb(MenuAction.NOTIFICATIONS_TOGGLE, mid=102, revision=1)
+    assert app.notifications is False and h.calls("AnswerCallbackQuery")
 
 
 @pytest.mark.asyncio
 async def test_settings_invalid_risk_text_preset_and_status_application_errors() -> None:
-    class BrokenSettingsApplication(FakeApplication):
-        async def update_risk(self, user_id: int, values: RiskUpdateInput) -> RiskDTO:
+    class BrokenSettings(FakeApplication):
+        async def update_risk(self, _u: int, _v: RiskUpdateInput) -> RiskDTO:
             raise ApplicationError("risk unavailable")
 
-        async def set_notifications(self, user_id: int, enabled: bool) -> NotificationSettingsDTO:
+        async def set_notifications(self, _u: int, _e: bool) -> NotificationSettingsDTO:
             raise ApplicationError("notifications unavailable")
 
-        async def pause(self, user_id: int) -> DashboardDTO:
+        async def pause(self, _u: int) -> DashboardDTO:
             raise ApplicationError("pause unavailable")
 
-    app = BrokenSettingsApplication()
-    app.copy_state = CopyState.ACTIVE
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.RISK)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            3,
-            101,
-            packed_callback(MenuAction.RISK_EDIT, revision=1, key="leverage"),
-        ),
-    )
+    app = BrokenSettings(copy_state=CopyState.ACTIVE)
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb(MenuAction.RISK)
+    await h.cb(MenuAction.RISK_EDIT, revision=1, key="leverage")
     assert app.updated_risk == []
-    assert any("Доступно только изменение риска" in (call.text or "") for call in api.calls)
+    assert any("Доступно только изменение риска" in (c.text or "") for c in h.api.calls)
 
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(5, 101, packed_callback(MenuAction.RISK, revision=2)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            6,
-            101,
-            packed_callback(MenuAction.RISK_PRESET, revision=3, key="wrong", page=1),
-        ),
-    )
+    await h.cb(MenuAction.RISK, revision=2)
+    await h.cb(MenuAction.RISK_PRESET, revision=3, key="wrong", page=1)
     assert any(
-        "Это значение риска недоступно." in (getattr(call, "text", "") or "") for call in api.calls
+        "Это значение риска недоступно." in (getattr(c, "text", "") or "") for c in h.api.calls
     )
 
-    # Error branches of notifications and pause remain neutral to Telegram.
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(7, 101, packed_callback(MenuAction.NOTIFICATIONS, revision=4)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            8,
-            101,
-            packed_callback(MenuAction.NOTIFICATIONS_TOGGLE, revision=5),
-        ),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(9, 101, packed_callback(MenuAction.HOME, revision=6)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(10, 101, packed_callback(MenuAction.PAUSE, revision=7)),
-    )
+    await h.cb(MenuAction.NOTIFICATIONS, revision=4)
+    await h.cb(MenuAction.NOTIFICATIONS_TOGGLE, revision=5)
+    await h.cb(MenuAction.HOME, revision=6)
+    await h.cb(MenuAction.PAUSE, revision=7)
     assert any(
-        "Уведомления временно недоступны." in (getattr(call, "text", "") or "")
-        for call in api.calls
+        "Уведомления временно недоступны." in (getattr(c, "text", "") or "") for c in h.api.calls
     )
-    assert any(
-        "Не удалось поставить копирование на паузу." in (call.text or "") for call in api.calls
-    )
+    assert any("Не удалось поставить копирование на паузу." in (c.text or "") for c in h.api.calls)
 
 
 @pytest.mark.asyncio
 async def test_user_confirmation_success_and_admin_authorization_failures() -> None:
-    app = FakeApplication()
-    app.copy_state = CopyState.PAUSED
-    bot, dispatcher, api = await make_runtime(application=app, settings_obj=settings())
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.RESUME)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(
-            3,
-            101,
-            packed_callback(
-                MenuAction.CONFIRM,
-                revision=1,
-                key=ConfirmationAction.RESUME.value,
-                token="token-resume",
-            ),
-        ),
+    app = FakeApplication(copy_state=CopyState.PAUSED)
+    h = TgHarness(app)
+    await h.msg("/start")
+    await h.cb(MenuAction.RESUME)
+    await h.cb(
+        MenuAction.CONFIRM, revision=1, key=ConfirmationAction.RESUME.value, token="token-resume"
     )
     assert app.confirmed and app.confirmed[-1].action is ConfirmationAction.RESUME
 
     denied = FakeApplication()
-    denied_bot, denied_dispatcher, denied_api = await make_runtime(
-        application=denied,
-        settings_obj=settings(admin_ids="[7]"),
-    )
-    await denied_dispatcher.feed_raw_update(denied_bot, message_update(10, 1, "/start"))
-    await denied_dispatcher.feed_raw_update(
-        denied_bot,
-        callback_update(11, 101, packed_callback(MenuAction.ADMIN_PAUSE)),
-    )
-    confirmation_store = denied_dispatcher.workflow_data["confirmations"]
-    await confirmation_store.put(
+    hd = TgHarness(denied, settings_obj=_settings(admin_ids="[7]"))
+    await hd.msg("/start")
+    await hd.cb(MenuAction.ADMIN_PAUSE)
+    await hd.dp.workflow_data["confirmations"].put(
         Confirmation("admin-denied", ConfirmationAction.GLOBAL_PAUSE, None),
         user_id=7,
         chat_id=42,
         message_id=101,
     )
-    await denied_dispatcher.feed_raw_update(
-        denied_bot,
-        callback_update(
-            12,
-            101,
-            packed_callback(
-                MenuAction.CONFIRM,
-                revision=1,
-                key=ConfirmationAction.GLOBAL_PAUSE.value,
-                token="admin-denied",
-            ),
-        ),
+    await hd.cb(
+        MenuAction.CONFIRM,
+        revision=1,
+        key=ConfirmationAction.GLOBAL_PAUSE.value,
+        token="admin-denied",
     )
     assert denied.admin_calls == []
-    assert any(
-        "Операция не выполнена" in (getattr(call, "text", "") or "") for call in denied_api.calls
-    )
-    assert any(type(call).__name__ == "AnswerCallbackQuery" for call in api.calls)
+    assert any("Операция не выполнена" in (getattr(c, "text", "") or "") for c in hd.api.calls)
+    assert h.calls("AnswerCallbackQuery")
 
 
 @pytest.mark.asyncio
 async def test_onboarding_expiry_invalid_inputs_and_missing_application() -> None:
-    app = FakeApplication()
-    bot, dispatcher, api = await make_runtime(application=app)
-    await dispatcher.feed_raw_update(bot, message_update(1, 1, "/start"))
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(2, 101, packed_callback(MenuAction.CONNECT)),
-    )
-    await dispatcher.feed_raw_update(
-        bot,
-        callback_update(3, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-    await dispatcher.feed_raw_update(bot, message_update(4, 10, "   "))
+    h = TgHarness(FakeApplication())
+    await h.start_connect()
+    await h.msg("   ", mid=10)
     assert any(
-        "Адрес обычного тестового кошелька не распознан" in (getattr(call, "text", "") or "")
-        for call in api.calls
+        "Адрес обычного тестового кошелька не распознан" in (getattr(c, "text", "") or "")
+        for c in h.api.calls
     )
-    await dispatcher.feed_raw_update(bot, message_update(5, 11, "0xuser"))
-    await dispatcher.feed_raw_update(bot, message_update(6, 12, "   "))
+    await h.msg("0xuser", mid=11)
+    await h.msg("   ", mid=12)
     assert any(
-        "API wallet address не распознан" in (getattr(call, "text", "") or "") for call in api.calls
+        "API wallet address не распознан" in (getattr(c, "text", "") or "") for c in h.api.calls
     )
-    await dispatcher.feed_raw_update(bot, message_update(7, 13, "0xsigner"))
-    await dispatcher.feed_raw_update(bot, message_update(8, 14, "   "))
-    assert any(
-        "private key не распознан" in (getattr(call, "text", "") or "") for call in api.calls
-    )
+    await h.msg("0xsigner", mid=13)
+    await h.msg("   ", mid=14)
+    assert any("private key не распознан" in (getattr(c, "text", "") or "") for c in h.api.calls)
 
-    # Expiry is checked at consent and input boundaries.
-    expired_bot, expired_dispatcher, expired_api = await make_runtime(application=FakeApplication())
-    await expired_dispatcher.feed_raw_update(expired_bot, message_update(20, 1, "/start"))
-    await expired_dispatcher.feed_raw_update(
-        expired_bot,
-        callback_update(21, 101, packed_callback(MenuAction.CONNECT)),
+    he = TgHarness(FakeApplication())
+    await he.msg("/start")
+    await he.cb(MenuAction.CONNECT)
+    await he.dp.storage.update_data(
+        he.key, {"started_at": time.time() - 3600, "onboarding_mode": "connect"}
     )
-    expired_key = StorageKey(bot_id=expired_bot.id, chat_id=42, user_id=7)
-    await expired_dispatcher.storage.update_data(
-        key=expired_key,
-        data={"started_at": time.time() - 60 * 60, "onboarding_mode": "connect"},
-    )
-    await expired_dispatcher.feed_raw_update(
-        expired_bot,
-        callback_update(22, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-    assert await expired_dispatcher.storage.get_state(expired_key) is None
-    assert any(type(call).__name__ == "EditMessageText" for call in expired_api.calls)
+    await he.cb(MenuAction.CONSENT, revision=1)
+    assert await he.state() is None and he.calls("EditMessageText")
 
-    # A process without the application composition fails closed after the
-    # private key message and clears all FSM data.
-    missing_bot, missing_dispatcher, missing_api = await make_runtime()
-    await missing_dispatcher.feed_raw_update(missing_bot, message_update(30, 1, "/start"))
-    await missing_dispatcher.feed_raw_update(
-        missing_bot,
-        callback_update(31, 101, packed_callback(MenuAction.CONNECT)),
-    )
-    await missing_dispatcher.feed_raw_update(
-        missing_bot,
-        callback_update(32, 101, packed_callback(MenuAction.CONSENT, revision=1)),
-    )
-    await missing_dispatcher.feed_raw_update(missing_bot, message_update(33, 10, "0xuser"))
-    await missing_dispatcher.feed_raw_update(missing_bot, message_update(34, 11, "0xsigner"))
-    await missing_dispatcher.feed_raw_update(
-        missing_bot,
-        message_update(35, 12, "private-key-value"),
-    )
-    assert all("private-key-value" not in str(call) for call in missing_api.calls)
+    hm = TgHarness()
+    await hm.start_connect()
+    await hm.submit_creds()
+    assert all("private-key-value" not in str(c) for c in hm.api.calls)
 
 
 @pytest.mark.asyncio
@@ -2112,30 +1163,25 @@ async def test_runtime_startup_metadata_error_and_private_message_error_boundary
 ) -> None:
     from copytradeaster.telegram import runtime as runtime_module
 
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    dispatcher = create_dispatcher(settings(), FakeApplication())
-    runtime = lifecycle_runtime(api, dispatcher, bot)
+    api, _, _, rt = _lifecycle()
     monkeypatch.setattr(
         runtime_module,
         "register_commands",
         AsyncMock(side_effect=AiogramError("metadata rejected")),
     )
-    await runtime.startup()
+    await rt.startup()
     assert api.close_count == 0
-    await runtime.close_session()
+    await rt.close_session()
 
-    class BrokenDashboardApplication(FakeApplication):
-        async def dashboard(self, user_id: int) -> DashboardDTO:
+    class BrokenDash(FakeApplication):
+        async def dashboard(self, _u: int) -> DashboardDTO:
             raise ApplicationError("dashboard failed")
 
-    error_bot, error_dispatcher, error_api = await make_runtime(
-        application=BrokenDashboardApplication()
-    )
-    await error_dispatcher.feed_raw_update(error_bot, message_update(1, 1, "/start"))
+    he = TgHarness(BrokenDash())
+    await he.msg("/start")
     assert any(
-        "Временная ошибка. Попробуйте /menu ещё раз." in (getattr(call, "text", "") or "")
-        for call in error_api.calls
+        "Временная ошибка. Попробуйте /menu ещё раз." in (getattr(c, "text", "") or "")
+        for c in he.api.calls
     )
 
 
@@ -2143,66 +1189,50 @@ async def test_runtime_startup_metadata_error_and_private_message_error_boundary
 async def test_runtime_webhook_recheck_and_stop_polling_startup_race(monkeypatch) -> None:
     from copytradeaster.telegram import runtime as runtime_module
 
-    api = StubSession(webhook_url="https://example.invalid/hook")
-    bot = Bot("123456:dummy", session=api)
+    bot = Bot("123456:dummy", session=StubSession(webhook_url="https://example.invalid/hook"))
 
-    async def sticky_webhook_info():
+    async def sticky() -> WebhookInfo:
         return WebhookInfo(
             url="https://example.invalid/still-present",
             has_custom_certificate=False,
             pending_update_count=0,
         )
 
-    bot.get_webhook_info = sticky_webhook_info  # type: ignore[method-assign]
-    bot.delete_webhook = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr(bot, "get_webhook_info", sticky)
+    monkeypatch.setattr(bot, "delete_webhook", AsyncMock())
     with pytest.raises(RuntimeError, match="webhook remains"):
         await runtime_module.ensure_webhook_clean(bot)
     await bot.session.close()
 
-    race_api = StubSession()
-    race_bot = Bot("123456:dummy", session=race_api)
-    race_dispatcher = create_dispatcher(settings(), FakeApplication())
-    runtime = lifecycle_runtime(race_api, race_dispatcher, race_bot)
-    started = asyncio.Event()
+    api, _, dp, rt = _lifecycle()
+    started, stop_ev = asyncio.Event(), asyncio.Event()
 
-    async def polling(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
+    async def polling(*_a: Any, **_kw: Any) -> None:
         started.set()
         await asyncio.Event().wait()
 
-    race_dispatcher.start_polling = polling  # type: ignore[method-assign]
-    race_dispatcher.stop_polling = AsyncMock(side_effect=RuntimeError("startup race"))  # type: ignore[method-assign]
-    stop_event = asyncio.Event()
-    task = asyncio.create_task(runtime.run(stop_event, close_session=False))
+    monkeypatch.setattr(dp, "start_polling", polling)
+    monkeypatch.setattr(dp, "stop_polling", AsyncMock(side_effect=RuntimeError("startup race")))
+    task = asyncio.create_task(rt.run(stop_ev, close_session=False))
     await started.wait()
-    stop_event.set()
+    stop_ev.set()
     await task
-    assert race_api.close_count == 0
-    await runtime.close_session()
-    assert race_api.close_count == 1
+    assert api.close_count == 0
+    await rt.close_session()
+    assert api.close_count == 1
 
 
 @pytest.mark.asyncio
 async def test_runtime_build_override_and_startup_failure_cleanup(monkeypatch) -> None:
-    override_settings = Settings(
-        _env_file=None,
-        encryption_key="ab" * 32,
-        telegram_bot_token="123456:dummy",
-        testnet_ip_whitelist_override=True,
-    )
-    dispatcher = create_dispatcher(override_settings, FakeApplication())
-    built = TelegramRuntime.build(override_settings, FakeApplication())
-    assert dispatcher is not None
+    cfg = _settings(testnet_ip_whitelist_override=True)
+    assert create_dispatcher(cfg, FakeApplication()) is not None
+    built = TelegramRuntime.build(cfg, FakeApplication())
     await built.close_session()
 
-    api = StubSession()
-    bot = Bot("123456:dummy", session=api)
-    runtime = lifecycle_runtime(api, create_dispatcher(settings(), FakeApplication()), bot)
+    api, _, _, rt = _lifecycle()
     monkeypatch.setattr(
-        TelegramRuntime,
-        "startup",
-        AsyncMock(side_effect=RuntimeError("startup failed")),
+        TelegramRuntime, "startup", AsyncMock(side_effect=RuntimeError("startup failed"))
     )
     with pytest.raises(RuntimeError, match="startup failed"):
-        await runtime.run()
+        await rt.run()
     assert api.close_count == 1

@@ -51,11 +51,9 @@ async def test_tracker_busy_admission_handler_release_and_bounded_drain() -> Non
     assert not tracker.accepting
     assert await tracker.run(handler, object(), {"value": 2}) is None
 
-    draining = BoundedTaskTracker(1)
-    started = asyncio.Event()
+    draining, started = BoundedTaskTracker(1), asyncio.Event()
 
-    async def blocked(event, data):
-        del event, data
+    async def blocked(_event, _data):
         started.set()
         await asyncio.Event().wait()
 
@@ -69,28 +67,26 @@ async def test_tracker_busy_admission_handler_release_and_bounded_drain() -> Non
 
 
 @pytest.mark.asyncio
-async def test_authorization_exception_denies_private_message_without_handler(
-    monkeypatch,
-) -> None:
-    message = make_message(text="/start")
-    answer = AsyncMock()
+async def test_authorization_exception_denies_private_message_without_handler(monkeypatch) -> None:
+    message, answer = make_message(text="/start"), AsyncMock()
     monkeypatch.setattr(Message, "answer", answer)
 
     class BrokenAuthorization:
-        async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
-            del user_id, chat_id, chat_type
+        async def authorize(self, _uid: int, _cid: int, _ctype: str) -> UserContext:
             raise RuntimeError("authorization backend unavailable")
 
     handler = AsyncMock()
-    middleware = PrivateChatAuthorizationMiddleware(BrokenAuthorization())
-    assert await middleware(handler, message, {}) is None
+    assert (
+        await PrivateChatAuthorizationMiddleware(BrokenAuthorization())(handler, message, {})
+        is None
+    )
     handler.assert_not_awaited()
     answer.assert_awaited_once_with("Доступ пока не открыт. Начните с /start.")
 
 
 @pytest.mark.asyncio
 async def test_busy_callback_and_unknown_event_are_noop_boundaries() -> None:
-    callback = CallbackQuery.model_validate(
+    cb = CallbackQuery.model_validate(
         {
             "id": "q-1",
             "from": {"id": 7, "is_bot": False, "first_name": "Tester"},
@@ -98,5 +94,5 @@ async def test_busy_callback_and_unknown_event_are_noop_boundaries() -> None:
             "data": "m:h::0:0:",
         }
     )
-    await _busy_response(callback)
+    await _busy_response(cb)
     assert _event_identity(object()) == (None, 0, "unknown")

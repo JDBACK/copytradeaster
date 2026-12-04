@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from copytradeaster.aster.trading_api import AsterError
-from tests.unit.aster.test_trading_api import make_client
+from tests.unit.aster.conftest import make_client
 
 FILL = {
     "id": 9007199254740993,
@@ -35,8 +35,7 @@ async def test_history_preserves_exact_facts_and_uses_weighted_signed_reads():
     client = make_client()
     client._signed = AsyncMock(return_value=[FILL])
     rows = await client.user_trades("a", "BTCUSDT", from_id=9007199254740993)
-    assert rows[0].trade_id == 9007199254740993
-    assert rows[0].commission == Decimal("-0.07819010")
+    assert rows[0].trade_id == 9007199254740993 and rows[0].commission == Decimal("-0.07819010")
     client._signed.assert_awaited_once_with(
         "a",
         "GET",
@@ -47,8 +46,7 @@ async def test_history_preserves_exact_facts_and_uses_weighted_signed_reads():
     client._signed.reset_mock(return_value=True)
     client._signed.return_value = [FLOW]
     rows = await client.income_history("a", start_time=0, end_time=100)
-    assert rows[0].income == Decimal("-0.375")
-    assert rows[0].trade_id == ""
+    assert rows[0].income == Decimal("-0.375") and rows[0].trade_id == ""
     client._signed.assert_awaited_once_with(
         "a",
         "GET",

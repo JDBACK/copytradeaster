@@ -12,448 +12,271 @@ from types import SimpleNamespace
 
 import pytest
 
-from copytradeaster.aster.models import AgentDTO, BalanceDTO, BuilderDTO
-from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
 from copytradeaster.domain.models import RiskPolicy
 from copytradeaster.storage.database import Database
-from copytradeaster.storage.repositories import (
-    AccountRepo,
-    AgentValidation,
-    AgentValidationRepo,
-    SettingsRepo,
+from copytradeaster.storage.repositories import AccountRepo, AgentValidationRepo, SettingsRepo
+from copytradeaster.trading.builder_attribution import AttributionKind, BuilderAttributionProvider
+from tests.conftest import make_settings
+from tests.support.factories import (
+    make_agent_dto,
+    make_agent_validation,
+    make_balance_dto,
+    make_builder_dto,
 )
-from copytradeaster.trading.builder_attribution import (
-    AttributionKind,
-    BuilderAttributionProvider,
-)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS_DIR = REPO_ROOT / "scripts"
+SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
+BUILDER_ADDR = "0x" + "bb" * 20
 
 
-def _load_script(name: str):
+def _load(name: str):
     if str(SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIR))
     spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / f"{name}.py")
     assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+async def _ret(val=None):
+    return val
+
+
+async def _seed_builder(
+    db: Database,
+    creds: SqliteCredentials,
+    aid: str,
+    user: str,
+    skey: str,
+    *,
+    main_key=None,
+    fee_pol=False,
+) -> None:
+    await creds.import_identity(aid, user, skey, "follower", aid, main_private_key_hex=main_key)
+    exp = int(time.time() * 1000) + 86_400_000
+    extra = ", builder_fee_policy='included_in_commission'" if fee_pol else ""
+    await db.execute_write(
+        "UPDATE accounts SET identity_source='builder', builder_address=?, "
+        "builder_name='copytradeaster', builder_max_fee_rate='0.0001', "
+        "builder_agent_expires_at_ms=?, builder_verified_at='2026-09-01T00:00:00+00:00'"
+        f"{extra} WHERE id=?",
+        (BUILDER_ADDR, exp, aid),
+    )
+    val = make_agent_validation(
+        signer=creds.identity(aid).signer,
+        expired_ms=exp,
+        ip_whitelist="",
+        checked_at="2026-09-01T00:00:00+00:00",
+    )
+    await AgentValidationRepo(db).upsert(aid, val)
+
+
+async def _assert_builder_valid(db: Database, creds: SqliteCredentials, aid: str) -> None:
+    prov = BuilderAttributionProvider(
+        accounts=AccountRepo(db),
+        validations=AgentValidationRepo(db),
+        credentials=creds,
+        builder_address=BUILDER_ADDR,
+        builder_name="copytradeaster",
+        max_fee_rate="0.0001",
+    )
+    assert (await prov.resolve(aid)).kind == AttributionKind.BUILDER_VALID
 
 
 async def test_clone_account_into_target_preserves_policy_risk_base_and_agent_validation(
     tmp_path: Path,
 ):
-    provisioner = _load_script("provision_scale_testnet")
-    key = bytes.fromhex("22" * 32)
-    src_path = tmp_path / "src.sqlite3"
-    dst_path = tmp_path / "dst.sqlite3"
-
-    src_db = Database(src_path)
-    await src_db.connect()
-    await src_db.migrate()
-    try:
-        creds = SqliteCredentials(src_db, key)
+    prov, key = _load("provision_scale_testnet"), bytes.fromhex("22" * 32)
+    src_p, dst_p = tmp_path / "src.sqlite3", tmp_path / "dst.sqlite3"
+    async with Database(src_p) as src:
+        await src.migrate()
+        creds = SqliteCredentials(src, key)
         await creds.load()
-        await creds.import_identity(
-            account_id="copyc2",
-            user="0x" + "11" * 20,
-            signer_private_key_hex="0x" + "33" * 32,
-            role="follower",
-            label="copyc2",
-            main_private_key_hex="0x" + "44" * 32,
+        await _seed_builder(
+            src,
+            creds,
+            "copyc2",
+            "0x" + "11" * 20,
+            "0x" + "33" * 32,
+            main_key="0x" + "44" * 32,
+            fee_pol=True,
         )
-        expiry_ms = int(time.time() * 1000) + 86_400_000
-        await src_db.execute_write(
-            "UPDATE accounts SET identity_source='builder', builder_address=?, "
-            "builder_name='copytradeaster', builder_max_fee_rate='0.0001', "
-            "builder_agent_expires_at_ms=?, builder_verified_at='2026-09-01T00:00:00+00:00', "
-            "builder_fee_policy='included_in_commission' WHERE id='copyc2'",
-            ("0x" + "bb" * 20, expiry_ms),
-        )
-        await SettingsRepo(src_db).upsert_policy(
-            RiskPolicy(
-                risk_percent=Decimal("0.02"),
-                max_leverage=15,
-                max_entry_deviation_pct=Decimal("0.05"),
-                enabled=True,
-                allow_new_entries=True,
-            ),
+        await SettingsRepo(src).upsert_policy(
+            RiskPolicy(Decimal("0.02"), 15, Decimal("0.05"), enabled=True, allow_new_entries=True),
             "copyc2",
             risk_base="wallet_balance",
         )
-        signer_addr = creds.identity("copyc2").signer
-        await AgentValidationRepo(src_db).upsert(
-            "copyc2",
-            AgentValidation(
-                signer_address=signer_addr,
-                can_read=True,
-                can_perp_trade=True,
-                can_withdraw=False,
-                expired_ms=expiry_ms,
-                ip_whitelist="",
-                status="VALID",
-                checked_at="2026-09-01T00:00:00+00:00",
-                last_error_code=None,
-            ),
+    async with Database(dst_p) as dst:
+        await dst.migrate()
+        assert (await prov._clone_account_into_target(dst, src_p, "copyc2")).status == "cloned"
+        pol = await SettingsRepo(dst).get_policy("copyc2")
+        assert pol is not None and (
+            pol.risk_percent,
+            pol.max_leverage,
+            pol.max_entry_deviation_pct,
+        ) == (
+            Decimal("0.02"),
+            15,
+            Decimal("0.05"),
         )
-    finally:
-        await src_db.close()
-
-    dst_db = Database(dst_path)
-    await dst_db.connect()
-    await dst_db.migrate()
-    try:
-        outcome = await provisioner._clone_account_into_target(dst_db, src_path, "copyc2")
-        assert outcome.status == "cloned"
-
-        policy = await SettingsRepo(dst_db).get_policy("copyc2")
-        assert policy is not None
-        assert policy.risk_percent == Decimal("0.02")
-        assert policy.max_leverage == 15
-        assert policy.max_entry_deviation_pct == Decimal("0.05")
-        raw_settings = await dst_db.fetchone(
-            "SELECT risk_base FROM copy_settings WHERE account_id='copyc2'"
-        )
-        assert raw_settings is not None and raw_settings["risk_base"] == "wallet_balance"
-
-        validation = await AgentValidationRepo(dst_db).get("copyc2")
-        assert validation is not None
-        assert validation["status"] == "VALID"
-        assert bool(validation["can_perp_trade"]) is True
-
-        dst_creds = SqliteCredentials(dst_db, key)
+        raw = await dst.fetchone("SELECT risk_base FROM copy_settings WHERE account_id='copyc2'")
+        assert raw is not None and raw["risk_base"] == "wallet_balance"
+        val = await AgentValidationRepo(dst).get("copyc2")
+        assert val is not None and val["status"] == "VALID" and bool(val["can_perp_trade"])
+        dst_creds = SqliteCredentials(dst, key)
         await dst_creds.load()
-        provider = BuilderAttributionProvider(
-            accounts=AccountRepo(dst_db),
-            validations=AgentValidationRepo(dst_db),
-            credentials=dst_creds,
-            builder_address="0x" + "bb" * 20,
-            builder_name="copytradeaster",
-            max_fee_rate="0.0001",
-        )
-        decision = await provider.resolve("copyc2")
-        assert decision.kind == AttributionKind.BUILDER_VALID
-    finally:
-        await dst_db.close()
+        await _assert_builder_valid(dst, dst_creds, "copyc2")
 
 
 async def test_provision_one_follower_persists_agent_validation_and_deviation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    db: Database, monkeypatch: pytest.MonkeyPatch
 ):
-    provisioner = _load_script("provision_scale_testnet")
-    key_hex = "ab" * 32
-    builder_addr = "0x" + "bb" * 20
-    cfg = Settings(
-        _env_file=None,
+    prov, key_hex = _load("provision_scale_testnet"), "ab" * 32
+    cfg = make_settings(
         encryption_key=key_hex,
-        builder_address=builder_addr,
+        builder_address=BUILDER_ADDR,
         builder_name="copytradeaster",
         max_fee_rate="0.0001",
-        rest_base_url="https://fapi.asterdex-testnet.com",
     )
-    db = Database(tmp_path / "prov.sqlite3")
-    await db.connect()
-    await db.migrate()
-    try:
-        creds = SqliteCredentials(db, bytes.fromhex(key_hex))
-        await creds.load()
-        expiry_ms = int(time.time() * 1000) + 180 * 86_400_000
-
-        async def _fake_approve(*_args, **_kwargs):
-            return None
-
-        async def _fake_faucet(*_args, **_kwargs):
-            return {"claimed": True}
-
-        monkeypatch.setattr(provisioner, "_approve_agent_with_retry", _fake_approve)
-        monkeypatch.setattr(provisioner, "_claim_faucet_with_retry", _fake_faucet)
-
-        class _FakeClient:
-            async def balance(self, _aid: str):
-                return [
-                    BalanceDTO(
-                        asset="USDT",
-                        balance=Decimal("1000"),
-                        crossWalletBalance=Decimal("1000"),
-                        crossUnPnl=Decimal("0"),
-                        availableBalance=Decimal("1000"),
-                        maxWithdrawAmount=Decimal("1000"),
-                    )
-                ]
-
-            async def agent(self, aid: str) -> AgentDTO:
-                return AgentDTO(
-                    agentAddress=creds.identity(aid).signer,
-                    agentName=f"ct-{aid}",
-                    expired=expiry_ms,
-                    ipWhitelist="",
-                    canRead=True,
-                    canSpotTrade=False,
-                    canPerpTrade=True,
-                    canWithdraw=False,
-                )
-
-            async def builder(self, aid: str) -> list[BuilderDTO]:
-                return [
-                    BuilderDTO(
-                        userAddress=creds.identity(aid).user,
-                        builderAddress=builder_addr,
-                        builderName="copytradeaster",
-                        maxFeeRate="0.0001",
-                    )
-                ]
-
-            async def get_position_mode(self, _aid: str) -> bool:
-                return True
-
-            async def set_position_mode(self, _aid: str, _dual: bool) -> None:
-                return None
-
-            async def get_multi_assets_mode(self, _aid: str) -> bool:
-                return False
-
-        outcome = await provisioner._provision_one_follower(
-            account_id="scale-001",
-            cfg=cfg,
-            db=db,
-            creds=creds,
-            client=_FakeClient(),
-            http=None,  # type: ignore[arg-type]
-            limiter=None,  # type: ignore[arg-type]
-            want_dual=True,
-            start_paused=False,
-            semaphore=asyncio.Semaphore(1),
-            max_entry_deviation_pct=Decimal("0.05"),
-        )
-        assert outcome.status == "provisioned"
-        assert outcome.builder_verified is True
-
-        validation = await AgentValidationRepo(db).get("scale-001")
-        assert validation is not None
-        assert validation["status"] == "VALID"
-        assert bool(validation["can_read"]) is True
-        assert bool(validation["can_perp_trade"]) is True
-        assert bool(validation["can_withdraw"]) is False
-
-        policy = await SettingsRepo(db).get_policy("scale-001")
-        assert policy is not None
-        assert policy.max_entry_deviation_pct == Decimal("0.05")
-
-        # Boot-time BuilderAttributionProvider resolves BUILDER_VALID directly from the DB.
-        provider = BuilderAttributionProvider(
-            accounts=AccountRepo(db),
-            validations=AgentValidationRepo(db),
-            credentials=creds,
-            builder_address=builder_addr,
-            builder_name="copytradeaster",
-            max_fee_rate="0.0001",
-        )
-        decision = await provider.resolve("scale-001")
-        assert decision.kind == AttributionKind.BUILDER_VALID
-    finally:
-        await db.close()
+    creds = SqliteCredentials(db, bytes.fromhex(key_hex))
+    await creds.load()
+    exp = int(time.time() * 1000) + 180 * 86_400_000
+    monkeypatch.setattr(prov, "_approve_agent_with_retry", lambda *_a, **_kw: _ret())
+    monkeypatch.setattr(
+        prov, "_claim_faucet_with_retry", lambda *_a, **_kw: _ret({"claimed": True})
+    )
+    client = SimpleNamespace(
+        balance=lambda _a: _ret([make_balance_dto()]),
+        agent=lambda a: _ret(
+            make_agent_dto(
+                agentAddress=creds.identity(a).signer,
+                agentName=f"ct-{a}",
+                expired=exp,
+                ipWhitelist="",
+            )
+        ),
+        builder=lambda a: _ret(
+            [make_builder_dto(userAddress=creds.identity(a).user, builderAddress=BUILDER_ADDR)]
+        ),
+        get_position_mode=lambda _a: _ret(True),
+        set_position_mode=lambda _a, _d: _ret(),
+        get_multi_assets_mode=lambda _a: _ret(False),
+    )
+    out = await prov._provision_one_follower(
+        account_id="scale-001",
+        cfg=cfg,
+        db=db,
+        creds=creds,
+        client=client,
+        http=SimpleNamespace(),
+        limiter=SimpleNamespace(),
+        want_dual=True,
+        start_paused=False,
+        semaphore=asyncio.Semaphore(1),
+        max_entry_deviation_pct=Decimal("0.05"),
+    )
+    assert out.status == "provisioned" and out.builder_verified
+    val = await AgentValidationRepo(db).get("scale-001")
+    assert val is not None and val["status"] == "VALID"
+    assert (bool(val["can_read"]), bool(val["can_perp_trade"]), bool(val["can_withdraw"])) == (
+        True,
+        True,
+        False,
+    )
+    pol = await SettingsRepo(db).get_policy("scale-001")
+    assert pol is not None and pol.max_entry_deviation_pct == Decimal("0.05")
+    await _assert_builder_valid(db, creds, "scale-001")
 
 
 def test_provisioner_cli_defaults_and_hybrid_observer_poll_scaling():
-    provisioner = _load_script("provision_scale_testnet")
-    hybrid = _load_script("hybrid_load_test")
-
-    args = provisioner._parser().parse_args([])
-    assert args.max_entry_deviation_pct == Decimal("0.05")
-    custom = provisioner._parser().parse_args(["--max-entry-deviation-pct", "0.03"])
-    assert custom.max_entry_deviation_pct == Decimal("0.03")
-
-    assert hybrid._observer_poll_interval(1) == 0.5
-    assert hybrid._observer_poll_interval(5) == 0.5
-    assert hybrid._observer_poll_interval(10) == 2.5
-    assert hybrid._observer_poll_interval(30) == 7.5
+    prov, hybrid = _load("provision_scale_testnet"), _load("hybrid_load_test")
+    assert prov._parser().parse_args([]).max_entry_deviation_pct == Decimal("0.05")
+    assert prov._parser().parse_args(
+        ["--max-entry-deviation-pct", "0.03"]
+    ).max_entry_deviation_pct == Decimal("0.03")
+    assert [hybrid._observer_poll_interval(n) for n in (1, 5, 10, 30)] == [0.5, 0.5, 2.5, 7.5]
 
 
 async def test_hybrid_clone_real_accounts_preserves_builder_and_validations(tmp_path: Path):
-    hybrid = _load_script("hybrid_load_test")
-    key_hex = "cd" * 32
-    cfg = Settings(
-        _env_file=None,
-        encryption_key=key_hex,
-        builder_address="0x" + "bb" * 20,
-        rest_base_url="https://fapi.asterdex-testnet.com",
-    )
-    src_path = tmp_path / "source.sqlite3"
-    run_path = tmp_path / "run.sqlite3"
-
-    src_db = Database(src_path)
-    await src_db.connect()
-    await src_db.migrate()
-    try:
-        creds = SqliteCredentials(src_db, bytes.fromhex(key_hex))
+    hybrid, key_hex = _load("hybrid_load_test"), "cd" * 32
+    cfg = make_settings(encryption_key=key_hex, builder_address=BUILDER_ADDR)
+    src_p, run_p = tmp_path / "source.sqlite3", tmp_path / "run.sqlite3"
+    async with Database(src_p) as src:
+        await src.migrate()
+        creds = SqliteCredentials(src, bytes.fromhex(key_hex))
         await creds.load()
-        await creds.import_identity(
-            account_id="main",
-            user="0x" + "aa" * 20,
-            signer_private_key_hex="0x" + "11" * 32,
-            role="master",
-            label="main",
-        )
-        await creds.import_identity(
-            account_id="scale-001",
-            user="0x" + "22" * 20,
-            signer_private_key_hex="0x" + "33" * 32,
-            role="follower",
-            label="scale-001",
-        )
-        expiry_ms = int(time.time() * 1000) + 86_400_000
-        await src_db.execute_write(
-            "UPDATE accounts SET identity_source='builder', builder_address=?, "
-            "builder_name='copytradeaster', builder_max_fee_rate='0.0001', "
-            "builder_agent_expires_at_ms=?, builder_verified_at='2026-09-01T00:00:00+00:00' "
-            "WHERE id='scale-001'",
-            ("0x" + "bb" * 20, expiry_ms),
-        )
-        await AgentValidationRepo(src_db).upsert(
-            "scale-001",
-            AgentValidation(
-                signer_address=creds.identity("scale-001").signer,
-                can_read=True,
-                can_perp_trade=True,
-                can_withdraw=False,
-                expired_ms=expiry_ms,
-                ip_whitelist="",
-                status="VALID",
-                checked_at="2026-09-01T00:00:00+00:00",
-                last_error_code=None,
-            ),
-        )
-    finally:
-        await src_db.close()
-
-    await hybrid._clone_real_accounts(cfg, src_path, run_path)
-
-    run_db = Database(run_path)
-    await run_db.connect()
-    try:
+        await creds.import_identity("main", "0x" + "aa" * 20, "0x" + "11" * 32, "master", "main")
+        await _seed_builder(src, creds, "scale-001", "0x" + "22" * 20, "0x" + "33" * 32)
+    await hybrid._clone_real_accounts(cfg, src_p, run_p)
+    async with Database(run_p) as run_db:
         run_creds = SqliteCredentials(run_db, bytes.fromhex(key_hex))
         await run_creds.load()
-        provider = BuilderAttributionProvider(
-            accounts=AccountRepo(run_db),
-            validations=AgentValidationRepo(run_db),
-            credentials=run_creds,
-            builder_address="0x" + "bb" * 20,
-            builder_name="copytradeaster",
-            max_fee_rate="0.0001",
-        )
-        decision = await provider.resolve("scale-001")
-        assert decision.kind == AttributionKind.BUILDER_VALID
-    finally:
-        await run_db.close()
+        await _assert_builder_valid(run_db, run_creds, "scale-001")
 
 
 async def test_hybrid_follower_state_short_circuits_on_first_mismatch():
-    hybrid = _load_script("hybrid_load_test")
-    queried: list[str] = []
-
-    class _Client:
-        async def position_risk(self, aid: str, _symbol: str):
-            queried.append(aid)
-            return []
-
-        async def open_orders(self, _aid: str, _symbol: str):
-            return []
-
-    class _Executor:
-        async def wait_until_idle(self, _aid: str):
-            return None
-
-    client = _Client()
+    hybrid, queried = _load("hybrid_load_test"), []
+    client = SimpleNamespace(
+        position_risk=lambda aid, _s: _ret(queried.append(aid) or []),
+        open_orders=lambda _a, _s: _ret([]),
+    )
     app = SimpleNamespace(
         followers=[
             SimpleNamespace(account_id=f"f{i}", lock=asyncio.Lock(), client=client)
             for i in range(1, 31)
         ],
-        executor=_Executor(),
+        executor=SimpleNamespace(wait_until_idle=lambda _a: _ret()),
         _ingest_queue=asyncio.Queue(),
     )
-    matched = await hybrid._follower_state(app, want_open=True, want_protection=True)
-    assert matched is False
-    # Short-circuited on f1 instead of burning 30 follower queries.
+    assert await hybrid._follower_state(app, want_open=True, want_protection=True) is False
     assert queried == ["f1"]
 
 
 async def test_wait_follower_state_tracks_unmatched_and_uses_scoped_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    hybrid = _load_script("hybrid_load_test")
+    hybrid = _load("hybrid_load_test")
     monkeypatch.setattr(hybrid, "_observer_poll_interval", lambda _n: 0.01)
+    pos_calls, scopes, f2_ready, t = [], [], False, [0.0]
 
-    position_calls: list[str] = []
-    reconcile_scopes: list[object] = []
+    async def pos_risk(aid: str, _s: str):
+        pos_calls.append(aid)
+        return [SimpleNamespace(position_amt=Decimal("1"))] if (aid == "f1" or f2_ready) else []
 
-    class _Pos:
-        def __init__(self, amt: Decimal) -> None:
-            self.position_amt = amt
+    async def reconcile(_s, *, reason: str, snapshot_scope=None):
+        nonlocal f2_ready
+        scopes.append(snapshot_scope)
+        f2_ready = True
 
-    class _Order:
-        type = "STOP_MARKET"
-
-    f2_ready = False
-
-    class _Client:
-        async def position_risk(self, aid: str, _symbol: str):
-            position_calls.append(aid)
-            if aid == "f1" or f2_ready:
-                return [_Pos(Decimal("1"))]
-            return []
-
-        async def open_orders(self, aid: str, _symbol: str):
-            if aid == "f1" or f2_ready:
-                return [_Order()]
-            return []
-
-    class _Executor:
-        async def wait_until_idle(self, _aid: str):
-            return None
-
-    class _Projector:
-        state = SimpleNamespace()
-
-        async def rebuild_full(self, _main, _aid: str):
-            return None
-
-    class _Reconciler:
-        async def reconcile(self, _state, *, reason: str, snapshot_scope=None):
-            nonlocal f2_ready
-            del reason
-            reconcile_scopes.append(snapshot_scope)
-            f2_ready = True
-
-    class _MainClient:
-        async def position_risk(self, _aid: str, _symbol: str):
-            return [_Pos(Decimal("1"))]
-
-    client = _Client()
-    app = SimpleNamespace(
-        followers=[
-            SimpleNamespace(account_id="f1", lock=asyncio.Lock(), client=client),
-            SimpleNamespace(account_id="f2", lock=asyncio.Lock(), client=client),
-        ],
-        executor=_Executor(),
-        projector=_Projector(),
-        reconciler=_Reconciler(),
-        _ingest_queue=asyncio.Queue(),
-    )
-    t = [0.0]
-
-    async def _fast_sleep(_sec: float) -> None:
+    async def fast_sleep(_sec: float) -> None:
         t[0] += 9.0
 
+    client = SimpleNamespace(
+        position_risk=pos_risk,
+        open_orders=lambda aid, _s: _ret(
+            [SimpleNamespace(type="STOP_MARKET")] if (aid == "f1" or f2_ready) else []
+        ),
+    )
+    app = SimpleNamespace(
+        followers=[
+            SimpleNamespace(account_id=a, lock=asyncio.Lock(), client=client) for a in ("f1", "f2")
+        ],
+        executor=SimpleNamespace(wait_until_idle=lambda _a: _ret()),
+        projector=SimpleNamespace(state=SimpleNamespace(), rebuild_full=lambda _m, _a: _ret()),
+        reconciler=SimpleNamespace(reconcile=reconcile),
+        _ingest_queue=asyncio.Queue(),
+    )
     monkeypatch.setattr(hybrid, "time", SimpleNamespace(monotonic=lambda: t[0]))
-    monkeypatch.setattr(hybrid.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(hybrid.asyncio, "sleep", fast_sleep)
     stats = {"authoritative_recoveries": 0}
+    main_c = SimpleNamespace(
+        position_risk=lambda _a, _s: _ret([SimpleNamespace(position_amt=Decimal("1"))])
+    )
     await hybrid._wait_follower_state_with_recovery(
         app,
-        _MainClient(),
+        main_c,
         want_open=True,
         want_protection=True,
         timeout=60.0,
@@ -461,25 +284,15 @@ async def test_wait_follower_state_tracks_unmatched_and_uses_scoped_recovery(
         retry_stats=stats,
         symbol="SOLUSDT",
     )
-    assert stats["authoritative_recoveries"] == 1
-    assert reconcile_scopes == [{"SOLUSDT"}]
-    # f1 matched on poll 1; poll 2 only re-checked f2 (still pending -> triggers recovery);
-    # poll 3 re-checked only f2 (now matched) -> final full confirmation of f1 & f2.
-    assert position_calls == ["f1", "f2", "f2", "f2", "f1", "f2"]
+    assert stats["authoritative_recoveries"] == 1 and scopes == [{"SOLUSDT"}]
+    assert pos_calls == ["f1", "f2", "f2", "f2", "f1", "f2"]
 
 
 async def test_flatten_account_skips_second_open_orders_when_already_flat():
-    hybrid = _load_script("hybrid_load_test")
-    calls: list[str] = []
-
-    class _FlatClient:
-        async def open_orders(self, _aid: str):
-            calls.append("open_orders")
-            return []
-
-        async def position_risk(self, _aid: str):
-            calls.append("position_risk")
-            return []
-
-    await hybrid._flatten_account(_FlatClient(), "f1", "clean")
+    hybrid, calls = _load("hybrid_load_test"), []
+    client = SimpleNamespace(
+        open_orders=lambda _a: _ret(calls.append("open_orders") or []),
+        position_risk=lambda _a: _ret(calls.append("position_risk") or []),
+    )
+    await hybrid._flatten_account(client, "f1", "clean")
     assert calls == ["open_orders", "position_risk"]

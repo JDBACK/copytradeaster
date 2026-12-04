@@ -255,7 +255,6 @@ async def best_effort_flatten(
 ) -> None:
     """Best-effort cancel orders and close non-zero positions for test cleanliness."""
     try:
-        # Cancel all open orders on symbol
         await limiter.acquire_request(1)
         nonce = await nonce_store.next_nonce(identity.signer)
         _, full = prepare_signed_request({"symbol": symbol}, identity, private_key, nonce)
@@ -264,7 +263,6 @@ async def best_effort_flatten(
         pass
 
     try:
-        # Check positions and close if non-zero
         await limiter.acquire_request(5)
         nonce = await nonce_store.next_nonce(identity.signer)
         _, full = prepare_signed_request({"symbol": symbol}, identity, private_key, nonce)
