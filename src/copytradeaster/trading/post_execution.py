@@ -354,8 +354,18 @@ async def post_execution_converge(
         for action, result in zip(executed_plan.actions, executed_results, strict=True)
         if action.kind == ActionKind.MARKET_OPEN and result.status == "CONFIRMED"
     }
+
+    def _has_full_working_stop(pos: PositionState | None) -> bool:
+        if pos is None or pos.qty == 0 or pos.stop is None:
+            return False
+        if pos.stop.close_position:
+            return True
+        return pos.stop.orig_qty >= abs(pos.qty)
+
     safety_reasons: dict[PositionKey, ZeroReason] = {
-        key: ZeroReason.SAFETY_UNPROTECTED_ENTRY for key in (opened_keys & unresolved_stop_keys)
+        key: ZeroReason.SAFETY_UNPROTECTED_ENTRY
+        for key in (opened_keys & unresolved_stop_keys)
+        if not _has_full_working_stop(verified.positions.get(key))
     }
     target_by_key = {target.key: target for target in targets}
     filters_by_symbol = filters_provider()
@@ -392,9 +402,13 @@ async def post_execution_converge(
                 safety_reasons.setdefault(key, ZeroReason.SAFETY_NAKED)
             continue
         effective = (
-            master_stop
-            if stop_usable_fn(mpos, master_stop)
-            else (pos.stop.stop_price if pos.stop is not None else None)
+            pos.stop.stop_price
+            if key in unresolved_stop_keys and pos.stop is not None
+            else (
+                master_stop
+                if stop_usable_fn(mpos, master_stop)
+                else (pos.stop.stop_price if pos.stop is not None else None)
+            )
         )
         if sizing_mode != "deposit_share":
             if effective is not None and liquidation_violated_fn(pos, effective):

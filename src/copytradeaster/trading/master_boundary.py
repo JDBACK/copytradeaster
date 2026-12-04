@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from copytradeaster.domain.models import PositionKey, PosSide
 from copytradeaster.logging_utils import error_category, get_logger, safe_fragment
 from copytradeaster.master.projector import MasterDelta, MasterState, symbols_for_raw
 from copytradeaster.notifications.models import NotificationSeverity
@@ -51,12 +52,38 @@ class DeltaDispatcher:
         if generation < self._min_generation:
             return
         if self._pending is not None:
-            pending_gen, pending_symbols, _ = self._pending
+            pending_gen, pending_symbols, pending_state = self._pending
             if generation < pending_gen:
                 return
             if generation == pending_gen:
                 pending_symbols.update(delta.changed_symbols)
-                self._pending = (generation, pending_symbols, delta.state)
+                merged_state = delta.state
+                if delta.state.is_scrolled and delta.state.visible_keys is not None:
+                    extra_closed: set[PositionKey] = set()
+                    if pending_state.is_scrolled and pending_state.visible_keys is not None:
+                        extra_closed.update(
+                            k
+                            for k in pending_state.visible_keys
+                            if k not in delta.state.positions and k not in delta.state.visible_keys
+                        )
+                    elif not pending_state.is_scrolled:
+                        for sym in pending_symbols:
+                            if not sym or sym == "*":
+                                continue
+                            for side in (PosSide.LONG, PosSide.SHORT, PosSide.BOTH):
+                                candidate = PositionKey(symbol=sym, pos_side=side)
+                                if (
+                                    candidate not in pending_state.positions
+                                    and candidate not in delta.state.positions
+                                    and candidate not in delta.state.visible_keys
+                                ):
+                                    extra_closed.add(candidate)
+                    if extra_closed:
+                        merged_state = delta.state.snapshot_copy()
+                        merged_state.visible_keys = delta.state.visible_keys | frozenset(
+                            extra_closed
+                        )
+                self._pending = (generation, pending_symbols, merged_state)
             else:
                 self._pending = (generation, set(delta.changed_symbols), delta.state)
         else:

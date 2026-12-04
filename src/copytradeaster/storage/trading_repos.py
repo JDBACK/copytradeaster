@@ -410,6 +410,41 @@ class CommandRepo:
             cache.put_if_fresh(cache_key, matched, token)
         return matched
 
+    async def confirmed_market_closes_since_for_leg(
+        self,
+        account_id: str,
+        trade_id: int,
+        symbol: str,
+        pos_side: str,
+        *,
+        after_command_key: str | None = None,
+    ) -> list[Row]:
+        """Confirmed engine MARKET_CLOSE rows for one leg after ``after_command_key``."""
+        rows = await self.db.fetchall(
+            "SELECT rowid AS cmd_rowid, command_key, client_order_id, payload, executed_qty"
+            " FROM execution_commands"
+            " WHERE account_id=? AND trade_id=? AND kind='MARKET_CLOSE'"
+            " AND status='CONFIRMED' ORDER BY rowid ASC",
+            (account_id, trade_id),
+        )
+        matched: list[Row] = []
+        seen_anchor = after_command_key is None
+        for row in rows:
+            try:
+                payload = json.loads(str(row["payload"]))
+            except (TypeError, ValueError):
+                continue
+            if payload.get("symbol") != symbol:
+                continue
+            if str(payload.get("positionSide", "BOTH")) != pos_side:
+                continue
+            if not seen_anchor:
+                if str(row["command_key"]) == after_command_key:
+                    seen_anchor = True
+                continue
+            matched.append(row)
+        return matched
+
     async def latest_confirmed_market_open_for_leg(
         self,
         account_id: str,

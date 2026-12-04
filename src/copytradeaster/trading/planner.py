@@ -502,6 +502,15 @@ def build_plan(
     known_by_symbol = dict(actual.symbol_leverages)
     known_margin_by_symbol = dict(actual.symbol_margin_types)
     occupied_symbols = {p.key.symbol for p in actual.positions.values() if p.qty != 0}
+    for symbol in occupied_symbols:
+        if symbol not in known_margin_by_symbol:
+            modes = {
+                p.margin_type
+                for p in actual.positions.values()
+                if p.key.symbol == symbol and p.qty != 0 and p.margin_type is not None
+            }
+            if len(modes) == 1:
+                known_margin_by_symbol[symbol] = modes.pop()
     desired_modes: dict[str, set[str]] = {}
     for tp in target.targets:
         if tp.qty != 0 and tp.margin_type is not None:

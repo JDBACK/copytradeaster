@@ -18,7 +18,7 @@ import inspect
 import json
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -717,7 +717,7 @@ class Coordinator:
                 fr,
                 delta.state,
                 policy,
-                master_fresh=master_fresh,
+                master_fresh=effective_master_fresh,
                 active_trade_cache=trade_cache,
                 actual=post_converge_actual,
             )
@@ -901,6 +901,7 @@ class Coordinator:
             client=fr.client,
             master_fresh=master_fresh,
             active_trade_cache=active_trade_cache,
+            margin_sync_only=True,
         )
         post_plan = build_plan(
             actual,
@@ -1043,6 +1044,20 @@ class Coordinator:
                     trade_id,
                 )
                 continue
+            if self._reentry_prompts is not None:
+                latest_prompt = await self._reentry_prompts.latest_for_leg(
+                    account_id, key.symbol, key.pos_side.value, trade_id
+                )
+                if latest_prompt is not None and latest_prompt.status == "SKIPPED":
+                    log.info(
+                        "auto-reentry suppressed (operator skipped episode)"
+                        " account_id=%s symbol=%s side=%s trade_id=%s",
+                        safe_fragment(account_id),
+                        safe_fragment(key.symbol),
+                        key.pos_side.value,
+                        trade_id,
+                    )
+                    continue
             if self._auto_reentry_cooldown_s > 0:
                 raw_updated = obs["updated_at"]
                 if raw_updated:
@@ -1220,6 +1235,16 @@ class Coordinator:
 
             cause = str(obs["own_protective_cause"] or ExternalCloseCause.SL.value).upper()
             generation = int(obs["reentry_generation"] or 0)
+            if (
+                self._auto_reentry_on_stop_out
+                and self._auto_reentry_max_attempts_per_episode > 0
+                and cause in {ExternalCloseCause.SL.value, ExternalCloseCause.LIQUIDATION.value}
+                and generation < self._auto_reentry_max_attempts_per_episode
+            ):
+                # Auto-reentry still has remaining attempts (e.g. waiting on cooldown);
+                # suppress manual Re-Entry Prompt so we do not falsely report auto-reentry
+                # disabled or race against the automatic re-entry path.
+                continue
             leader_entry = (
                 format_money(master_pos.entry_price) if master_pos.entry_price > 0 else None
             )
@@ -1237,7 +1262,7 @@ class Coordinator:
             latest = await self._reentry_prompts.latest_for_leg(
                 account_id, key.symbol, key.pos_side.value, trade_id
             )
-            if latest is None or (latest.status == "CONFIRMED" and generation > latest.generation):
+            if latest is None or (latest.status != "SKIPPED" and generation > latest.generation):
                 prompt, created = await self._reentry_prompts.create_if_absent(
                     account_id=account_id,
                     symbol=key.symbol,
@@ -1367,16 +1392,28 @@ class Coordinator:
 
     # --- delegated submodule facades (preserve test & internal seams) -----------
 
-    async def _snapshot(self, fr: FollowerRuntime) -> AccountState:
+    async def _snapshot(
+        self,
+        fr: FollowerRuntime,
+        *,
+        snapshot_scope: Collection[str] | None = None,
+        scoped_only: bool = False,
+    ) -> AccountState:
         filters = self._filters_provider()
         known_symbols = set(filters.keys()) if filters else None
+        effective_scope = (
+            snapshot_scope
+            if (snapshot_scope is not None or scoped_only)
+            else self._snapshot_scope.get()
+        )
         return await read_follower_snapshot(
             fr.account_id,
             fr.client,
-            snapshot_scope=self._snapshot_scope.get(),
+            snapshot_scope=effective_scope,
             leverage=self._leverage,
             snapshot_observer=self._snapshot_observer,
             known_symbols=known_symbols,
+            scoped_only=scoped_only,
         )
 
     async def _targets_for(
@@ -1389,6 +1426,7 @@ class Coordinator:
         client: AsterClient | None = None,
         master_fresh: bool | None = None,
         active_trade_cache: dict[PositionKey, int | None] | None = None,
+        margin_sync_only: bool = False,
     ) -> tuple[list[TargetPosition], list[SkipRecord]]:
         if master_fresh is None:
             master_fresh = self._state_fresh(master)
@@ -1428,6 +1466,7 @@ class Coordinator:
             unsafe_entry_skip_reason=lambda aid, key, stop: self._unsafe_entry_skip_reason(
                 aid, key, stop, active_trade_cache=active_trade_cache
             ),
+            margin_sync_only=margin_sync_only,
         )
         return await build_targets(ctx)
 
@@ -1801,9 +1840,15 @@ class Coordinator:
             self._snapshot_scope.reset(token)
             await self._leave_generation()
 
-    async def snapshot_follower(self, fr: FollowerRuntime) -> AccountState:
+    async def snapshot_follower(
+        self,
+        fr: FollowerRuntime,
+        *,
+        snapshot_scope: Collection[str] | None = None,
+        scoped_only: bool = False,
+    ) -> AccountState:
         async with fr.lock:
-            return await self._snapshot(fr)
+            return await self._snapshot(fr, snapshot_scope=snapshot_scope, scoped_only=scoped_only)
 
     async def snapshot_follower_locked(self, fr: FollowerRuntime) -> AccountState:
         return await self._snapshot(fr)

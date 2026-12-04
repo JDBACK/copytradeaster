@@ -242,7 +242,15 @@ async def _load_app_followers(app: Any) -> None:
 async def _reconcile(account: str | None) -> int:
     from copytradeaster.app import App
 
-    app = App(_load_settings())
+    cfg = _load_settings()
+    if cfg.master_source == "signal_bridge":
+        print(
+            "refusing: CLI reconcile is unavailable when CT_MASTER_SOURCE=signal_bridge "
+            "(no Aster 'main' master wallet; live reconciliation runs inside run-bot).",
+            file=sys.stderr,
+        )
+        return 2
+    app = App(cfg)
     try:
         await app.db.connect()
         await app.db.migrate()

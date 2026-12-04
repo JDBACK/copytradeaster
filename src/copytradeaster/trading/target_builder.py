@@ -355,6 +355,64 @@ class TargetBuildContext:
     unsafe_entry_skip_reason: (
         Callable[[str, PositionKey, Decimal | None], Awaitable[SkipReason | None]] | None
     ) = None
+    symbol_master_min_leverage: dict[str, int] | None = None
+    margin_sync_only: bool = False
+
+
+def _occupied_symbol_leverage(
+    actual: AccountState, symbol: str
+) -> tuple[int | None, str | None, bool]:
+    """Return ``(live_leverage, margin_type, has_open_leg)`` for an occupied symbol."""
+    open_legs = [p for p in actual.positions.values() if p.qty != 0 and p.key.symbol == symbol]
+    if not open_legs:
+        return None, None, False
+    live_lev = actual.symbol_leverages.get(symbol)
+    if live_lev is None or live_lev <= 0:
+        levs = [p.leverage for p in open_legs if p.leverage > 0]
+        live_lev = min(levs) if levs else None
+    margin_type = actual.symbol_margin_types.get(symbol)
+    if margin_type is None:
+        modes = {p.margin_type for p in open_legs if p.margin_type is not None}
+        if len(modes) == 1:
+            margin_type = next(iter(modes))
+    return live_lev, margin_type, True
+
+
+def _effective_deposit_share_symbol_leverage(
+    ctx: TargetBuildContext,
+    key: PositionKey,
+    resolved_lev: int,
+    *,
+    master_margin_type: str | None,
+) -> int:
+    """Align Deposit Share leverage with live exchange per-symbol constraints.
+
+    Exchange leverage is shared across both HEDGE legs of a symbol, and AsterDex
+    rejects leverage downshifts on occupied ISOLATED symbols (error ``-4161``).
+    Sizing ``qty`` against the effective live leverage here prevents ``planner.py``
+    from clamping leverage after sizing and avoids illegal ``SET_LEVERAGE``
+    downshift prerequisites.
+    """
+    occupied_lev, occupied_mode, has_open = _occupied_symbol_leverage(ctx.actual, key.symbol)
+    if has_open and occupied_lev is not None and occupied_lev > 0:
+        has_opposite_open = any(
+            p.qty != 0 and p.key.symbol == key.symbol and p.key != key
+            for p in ctx.actual.positions.values()
+        )
+        is_isolated_occupied = occupied_mode == "ISOLATED" or (
+            occupied_mode is None and master_margin_type == "ISOLATED"
+        )
+        effective = resolved_lev
+        if has_opposite_open:
+            effective = min(effective, occupied_lev)
+        if is_isolated_occupied:
+            effective = max(effective, occupied_lev)
+        return effective
+    if ctx.symbol_master_min_leverage is not None:
+        shared_min = ctx.symbol_master_min_leverage.get(key.symbol)
+        if shared_min is not None and shared_min > 0:
+            return min(resolved_lev, shared_min)
+    return resolved_lev
 
 
 async def _resolve_deposit_share_leverage(
@@ -603,6 +661,9 @@ async def _compute_fresh_entry_target(
         )
         if actual_leverage is None:
             return None, await ctx.skip_record(key, SkipReason.LEVERAGE_NOT_READY)
+        actual_leverage = _effective_deposit_share_symbol_leverage(
+            ctx, key, actual_leverage, master_margin_type=master_margin_type
+        )
 
         budget = (
             ctx.remaining_margin_budget
@@ -635,14 +696,16 @@ async def _compute_fresh_entry_target(
                 and ctx.master.equity_usdt > 0
             ):
                 # Exact 1:1 exposure scaling from leader qty * (follower_equity / master_equity)
-                # * (actual_leverage / desired_leverage), budgeting full liquidation-parity
-                # collateral per unit so tight balances or Hedge Mode legs never starve parity.
+                # * (min(actual_leverage, desired_leverage) / desired_leverage), budgeting full
+                # liquidation-parity collateral per unit so tight balances or Hedge Mode legs
+                # never starve parity or amplify exposure above 1:1 when ISOLATED holds higher lev.
                 follower_eq = follower_equity_usdt(ctx.actual)
                 if follower_eq <= 0 or budget <= 0:
                     return QtyDecision(None, SkipReason.INSUFFICIENT_MARGIN), req_margin_per_unit
                 if expected <= 0:
                     return QtyDecision(None, SkipReason.BELOW_MIN_QTY), req_margin_per_unit
-                raw_qty = (abs(master_pos.qty) * follower_eq * Decimal(lev)) / (
+                sizing_lev = min(lev, desired_leverage)
+                raw_qty = (abs(master_pos.qty) * follower_eq * Decimal(sizing_lev)) / (
                     ctx.master.equity_usdt * Decimal(desired_leverage)
                 )
                 target_qty = floor_to_step(raw_qty, filters.step_size)
@@ -678,6 +741,7 @@ async def _compute_fresh_entry_target(
                         req_margin_per_unit,
                     )
                 return QtyDecision(qty_final, None), req_margin_per_unit
+            effective_vmax = min(vmax, lev) if vmax is not None else lev
             return (
                 deposit_share_quantity(
                     follower_equity_usdt(ctx.actual),
@@ -686,7 +750,7 @@ async def _compute_fresh_entry_target(
                     expected,
                     desired_leverage,
                     filters,
-                    venue_max_leverage=vmax,
+                    venue_max_leverage=effective_vmax,
                     operator_max_leverage=ctx.operator_max_leverage,
                     margin_cap=Decimal(1),
                     existing_margin_usdt=Decimal(0),
@@ -700,6 +764,10 @@ async def _compute_fresh_entry_target(
             notional_lev, notional_vmax = await _resolve_deposit_share_leverage(
                 ctx, key.symbol, master_pos, notional=est_notional
             )
+            if notional_lev is not None:
+                notional_lev = _effective_deposit_share_symbol_leverage(
+                    ctx, key, notional_lev, master_margin_type=master_margin_type
+                )
             if notional_lev is not None and notional_lev < actual_leverage:
                 actual_leverage = notional_lev
                 venue_max = notional_vmax
@@ -770,6 +838,10 @@ async def _compute_fresh_entry_target(
         )
     else:
         leverage = await _resolve_legacy_leverage(ctx, key.symbol, master_pos)
+
+    occupied_lev, _, has_open = _occupied_symbol_leverage(ctx.actual, key.symbol)
+    if has_open and occupied_lev is not None and occupied_lev > 0 and leverage is not None:
+        leverage = min(leverage, occupied_lev)
 
     if master_margin_type == "ISOLATED" and expected < (
         Decimal(2) * abs(expected - master_stop) * (1 + ctx.fee_buffer)
@@ -1113,7 +1185,7 @@ async def _compute_existing_leg_deposit_share(
 
     actual_collateral = isolated_collateral(follower_pos)
 
-    if grow_requested:
+    if grow_requested and not ctx.margin_sync_only:
         if not ctx.master_fresh or not ctx.master.stream_is_live or not ctx.entries_allowed:
             grow_suppressed = True
         elif master_margin_type is None or follower_margin_type != master_margin_type:
@@ -1134,7 +1206,12 @@ async def _compute_existing_leg_deposit_share(
             if actual_lev is None:
                 skips.append(await ctx.skip_record(key, SkipReason.LEVERAGE_NOT_READY))
                 grow_suppressed = True
-            elif share is not None:
+            elif share is None:
+                grow_suppressed = True
+            else:
+                actual_lev = _effective_deposit_share_symbol_leverage(
+                    ctx, key, actual_lev, master_margin_type=master_margin_type
+                )
                 clamped_share = min(share, Decimal("1"))
                 ref_price = (
                     master_pos.mark_price
@@ -1182,8 +1259,9 @@ async def _compute_existing_leg_deposit_share(
                         and desired_leverage > 0
                         and master_abs > 0
                     ):
+                        sizing_lev = min(lev, desired_leverage)
                         desired_total = floor_to_step(
-                            (master_abs * follower_equity_usdt(ctx.actual) * Decimal(lev))
+                            (master_abs * follower_equity_usdt(ctx.actual) * Decimal(sizing_lev))
                             / (ctx.master.equity_usdt * Decimal(desired_leverage)),
                             filters.step_size,
                         )
@@ -1225,6 +1303,7 @@ async def _compute_existing_leg_deposit_share(
                                 req_per_unit,
                             )
                         return QtyDecision(delta_qty, None), req_per_unit
+                    effective_vmax = min(vmax, lev) if vmax is not None else lev
                     return (
                         deposit_share_scale_in_delta(
                             follower_equity_usdt(ctx.actual),
@@ -1235,7 +1314,7 @@ async def _compute_existing_leg_deposit_share(
                             filters,
                             current_qty_abs=current_abs,
                             existing_collateral_usdt=existing_collateral,
-                            venue_max_leverage=vmax,
+                            venue_max_leverage=effective_vmax,
                             operator_max_leverage=ctx.operator_max_leverage,
                             margin_cap=Decimal(1),
                         ),
@@ -1248,6 +1327,10 @@ async def _compute_existing_leg_deposit_share(
                     notional_lev, notional_vmax = await _resolve_deposit_share_leverage(
                         ctx, key.symbol, master_pos, notional=total_notional
                     )
+                    if notional_lev is not None:
+                        notional_lev = _effective_deposit_share_symbol_leverage(
+                            ctx, key, notional_lev, master_margin_type=master_margin_type
+                        )
                     if notional_lev is not None and notional_lev < actual_lev:
                         actual_lev = notional_lev
                         venue_max = notional_vmax
@@ -1260,10 +1343,14 @@ async def _compute_existing_leg_deposit_share(
                         ctx.remaining_margin_budget = max(
                             Decimal(0), ctx.remaining_margin_budget - added_margin
                         )
-                elif decision.reason == SkipReason.INSUFFICIENT_MARGIN:
+                else:
+                    # Any swallowed scale-in (BELOW_MIN_QTY, BELOW_MIN_NOTIONAL,
+                    # INSUFFICIENT_MARGIN, etc.) MUST preserve master_ref_abs so a
+                    # subsequent trim back does not falsely shrink or zero the follower.
                     grow_suppressed = True
-                    skips.append(await ctx.skip_record(key, SkipReason.INSUFFICIENT_MARGIN))
-    elif prev_abs is not None and master_abs < prev_abs:
+                    if decision.reason == SkipReason.INSUFFICIENT_MARGIN:
+                        skips.append(await ctx.skip_record(key, SkipReason.INSUFFICIENT_MARGIN))
+    elif not ctx.margin_sync_only and prev_abs is not None and master_abs < prev_abs:
         target_abs = scaled_reduce(current_abs, prev_abs, master_abs, filters)
         if target_abs == 0 and current_abs > 0:
             zero_reason = ZeroReason.PROPORTIONAL_REDUCTION_DUST
@@ -1425,11 +1512,12 @@ async def _compute_existing_leg_deposit_share(
 
 async def build_targets(ctx: TargetBuildContext) -> tuple[list[TargetPosition], list[SkipRecord]]:
     """Build per-symbol desired targets and skip records for one follower."""
+    initial_budget = ctx.remaining_margin_budget
     if ctx.sizing_mode == "deposit_share" and ctx.remaining_margin_budget is None:
         ctx.remaining_margin_budget = max(
             Decimal(0), ctx.actual.available_usdt * ctx.deposit_share_margin_cap
         )
-    targets = _build_master_closed_targets(ctx)
+    targets = [] if ctx.margin_sync_only else _build_master_closed_targets(ctx)
     skips: list[SkipRecord] = []
     modes = authoritative_master_modes(
         ctx.master,
@@ -1442,6 +1530,7 @@ async def build_targets(ctx: TargetBuildContext) -> tuple[list[TargetPosition], 
         ctx.master.positions.items(),
         key=lambda item: (item[0].symbol, item[0].pos_side.value),
     )
+    active_master_entries: list[tuple[PositionKey, PositionState, PositionState | None]] = []
     for key, master_pos in ordered_master:
         if not symbol_allowed(
             key.symbol,
@@ -1461,10 +1550,25 @@ async def build_targets(ctx: TargetBuildContext) -> tuple[list[TargetPosition], 
             targets.append(target)
             skips.append(skip)
             continue
+        active_master_entries.append((key, master_pos, follower_pos))
 
+    repass_allowed = ctx.symbol_master_min_leverage is None
+    if ctx.sizing_mode == "deposit_share" and ctx.symbol_master_min_leverage is None:
+        levs_by_symbol: dict[str, list[int]] = {}
+        for key, master_pos, _ in active_master_entries:
+            desired = master_pos.leverage if master_pos.leverage > 0 else ctx.policy.max_leverage
+            if desired > 0:
+                levs_by_symbol.setdefault(key.symbol, []).append(desired)
+        ctx.symbol_master_min_leverage = {
+            sym: min(levs) for sym, levs in levs_by_symbol.items() if len(levs) > 1
+        }
+
+    for key, master_pos, follower_pos in active_master_entries:
         master_margin_type = modes.get(key.symbol)
         follower_margin_type = ctx.actual.symbol_margin_types.get(key.symbol)
         if follower_pos is None or follower_pos.qty == 0:
+            if ctx.margin_sync_only:
+                continue
             entry_target, entry_skip = await _compute_fresh_entry_target(
                 ctx, key, master_pos, follower_pos, master_margin_type, follower_margin_type
             )
@@ -1479,6 +1583,20 @@ async def build_targets(ctx: TargetBuildContext) -> tuple[list[TargetPosition], 
         )
         targets.append(leg_target)
         skips.extend(leg_skips)
+
+    if ctx.sizing_mode == "deposit_share" and repass_allowed and not ctx.margin_sync_only:
+        emitted_levs: dict[str, set[int]] = {}
+        for t in targets:
+            if t.qty != 0 and t.leverage > 0:
+                emitted_levs.setdefault(t.key.symbol, set()).add(t.leverage)
+        mismatched = {sym: min(levs) for sym, levs in emitted_levs.items() if len(levs) > 1}
+        if mismatched:
+            merged_ceilings = dict(ctx.symbol_master_min_leverage or {})
+            for sym, min_lev in mismatched.items():
+                merged_ceilings[sym] = min(merged_ceilings.get(sym, min_lev), min_lev)
+            ctx.symbol_master_min_leverage = merged_ceilings
+            ctx.remaining_margin_budget = initial_budget
+            return await build_targets(ctx)
 
     if ctx.max_total_risk_pct is not None and ctx.sizing_mode != "deposit_share":
         from copytradeaster.risk.account_budget import reserve_account_budget

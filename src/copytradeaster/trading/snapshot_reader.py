@@ -9,8 +9,9 @@ stop visibility for account-budget checks while avoiding weight-40 unscoped
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from decimal import Decimal
+from typing import Any
 
 from copytradeaster.aster.trading_api import AsterClient, AsterError
 from copytradeaster.domain.models import (
@@ -61,6 +62,21 @@ def pick_with_extras(orders: list, order_types: tuple[str, ...]):
     return as_protective(candidates[-1]), tuple(as_protective(o) for o in candidates[:-1])
 
 
+async def _gather_cancel_on_error(*coros: Awaitable[Any]) -> list[Any]:
+    """Run coroutines concurrently, cancelling and draining siblings before raising."""
+    if not coros:
+        return []
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 async def read_follower_snapshot(
     account_id: str,
     client: AsterClient,
@@ -69,14 +85,16 @@ async def read_follower_snapshot(
     leverage: LeverageManager | None,
     snapshot_observer: Callable[[AccountState], None] | None,
     known_symbols: Collection[str] | None = None,
+    scoped_only: bool = False,
 ) -> AccountState:
     """Fetch authoritative follower balances, positions, and open protective orders."""
     # Fetch balance() and position_risk() concurrently (both are independent
     # signed USER_DATA reads; NonceStore serializes strictly monotonic nonce
     # allocation under Database.write_lock), keeping position_risk() strictly
     # BEFORE scoped open_orders() so every currently open follower position
-    # retains 100% protective stop visibility.
-    balances, risk_rows = await asyncio.gather(
+    # retains 100% protective stop visibility. Sibling tasks are cancelled and
+    # drained on error so no signed request outlives fr.lock / mutation_context.
+    balances, risk_rows = await _gather_cancel_on_error(
         client.balance(account_id),
         client.position_risk(account_id),
     )
@@ -103,7 +121,7 @@ async def read_follower_snapshot(
         if snapshot_scope
         else set()
     )
-    if normalized_scope:
+    if normalized_scope or scoped_only:
         open_pos_symbols = {str(p.symbol).strip().upper() for p in risk_rows if p.position_amt != 0}
         normalized_known = (
             {str(symbol).strip().upper() for symbol in known_symbols if str(symbol or "").strip()}
@@ -135,7 +153,7 @@ async def read_follower_snapshot(
                         return []
                     raise
 
-            batches = await asyncio.gather(
+            batches = await _gather_cancel_on_error(
                 *(_fetch_symbol_orders(symbol) for symbol in sorted_scope)
             )
             orders = [

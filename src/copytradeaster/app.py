@@ -398,9 +398,14 @@ class App:
         last_ref = getattr(self, "_bridge_snapshot_refresh_at", {}).get(aid, 0.0)
         if cached is None or (refresh and (now_mono - last_ref) >= 2.0):
             try:
-                await self.coordinator._snapshot(target_fr)
+                scope = await self._sweep_snapshot_scope()
+                await self.coordinator.snapshot_follower(
+                    target_fr,
+                    snapshot_scope=scope or (),
+                    scoped_only=True,
+                )
                 if hasattr(self, "_bridge_snapshot_refresh_at"):
-                    self._bridge_snapshot_refresh_at[aid] = now_mono
+                    self._bridge_snapshot_refresh_at[aid] = time.monotonic()
                 cached = self.follower_snapshots.get(aid)
             except Exception as exc:  # noqa: BLE001 - fall back to cached snapshot
                 log.warning(
@@ -497,7 +502,7 @@ class App:
         except Exception:  # noqa: BLE001 - purely decorative note
             last_fill_note = ""
 
-        is_mainnet = bool(self.cfg.allow_mainnet)
+        is_mainnet = bool(self.cfg.network_profile.is_mainnet)
         return {
             "account_id": aid,
             "venue": "AsterDex Mainnet" if is_mainnet else "AsterDex Testnet",

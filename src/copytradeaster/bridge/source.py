@@ -237,6 +237,7 @@ class SignalBridgeSource:
         on_delta: Callable[[MasterDelta], Awaitable[None]],
         *,
         stale_seconds: float = 45.0,
+        heartbeat_lag_grace_seconds: float = 2.0,
         on_state_change: Callable[[MasterState], None] | None = None,
         on_contact: Callable[[bool, bool], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -248,6 +249,8 @@ class SignalBridgeSource:
     ) -> None:
         if stale_seconds <= 0:
             raise ValueError("stale_seconds must be positive")
+        if heartbeat_lag_grace_seconds < 0:
+            raise ValueError("heartbeat_lag_grace_seconds must be non-negative")
         self._trades = trades
         if settings is None:
             trades_db = getattr(trades, "db", None)
@@ -258,6 +261,7 @@ class SignalBridgeSource:
             self._settings = settings
         self._on_delta = on_delta
         self._stale_seconds = float(stale_seconds)
+        self._heartbeat_lag_grace_seconds = float(heartbeat_lag_grace_seconds)
         self._on_state_change = on_state_change
         self._on_contact = on_contact
         self._clock = clock
@@ -279,6 +283,9 @@ class SignalBridgeSource:
         self._last_contact_monotonic: float | None = None
         self._stream_is_live: bool = False
         self._resync_required: bool = False
+        self._resync_expected_epoch: str | None = None
+        self._pending_hb_ahead: tuple[str, int, float] | None = None
+        self._scrolled_closed_keys: set[PositionKey] = set()
 
     def _resolve_alias(self, symbol: str) -> tuple[str, Decimal]:
         sym = symbol.strip().upper()
@@ -486,11 +493,19 @@ class SignalBridgeSource:
     def active_position_count(self) -> int:
         return sum(1 for pos in self.state.positions.values() if pos.qty != 0)
 
+    def _hb_ahead_expired(self, now_mono: float) -> bool:
+        if self._pending_hb_ahead is None:
+            return False
+        _, _, first_seen = self._pending_hb_ahead
+        return (now_mono - first_seen) > self._heartbeat_lag_grace_seconds
+
     def is_contact_stale(self, now_mono: float | None = None) -> bool:
         """True when no valid bridge message arrived within ``stale_seconds`` or resync needed."""
         if self._resync_required or self._last_contact_monotonic is None:
             return True
         now = self._clock() if now_mono is None else now_mono
+        if self._hb_ahead_expired(now):
+            return True
         return (now - self._last_contact_monotonic) > self._stale_seconds
 
     def is_fresh(self, now_mono: float | None = None) -> bool:
@@ -502,6 +517,8 @@ class SignalBridgeSource:
         ):
             return False
         now = self._clock() if now_mono is None else now_mono
+        if self._hb_ahead_expired(now):
+            return False
         return (now - self._last_contact_monotonic) <= self._stale_seconds
 
     def health(self, now_mono: float | None = None) -> BridgeHealthStatus:
@@ -527,17 +544,26 @@ class SignalBridgeSource:
             was_fresh = self.is_fresh(now_mono)
             was_initial = self._has_initial_state
 
-            # Same-epoch duplicate/out-of-order: idempotent no-op, still refreshes contact
-            # unless a heartbeat mismatch explicitly flagged resync required.
-            if (
-                not self._resync_required
+            # Same-epoch duplicate/out-of-order: idempotent no-op. Never roll
+            # state backward or clear a pending resync on seq <= self._last_seq,
+            # and never accept a stale old-epoch frame once a heartbeat announced
+            # a newer publisher epoch.
+            stale_old_epoch = (
+                self._resync_required
+                and self._resync_expected_epoch is not None
                 and self._epoch is not None
+                and payload.epoch == self._epoch
+                and payload.epoch != self._resync_expected_epoch
+            )
+            if stale_old_epoch or (
+                self._epoch is not None
                 and payload.epoch == self._epoch
                 and payload.seq <= self._last_seq
             ):
-                self._last_contact_monotonic = now_mono
-                if self._has_initial_state:
-                    self.state.event_time = now_ms
+                if not self._resync_required and self._pending_hb_ahead is None:
+                    self._last_contact_monotonic = now_mono
+                    if self._has_initial_state:
+                        self.state.event_time = now_ms
                 recovered = (not was_fresh) and self.is_fresh(now_mono)
                 if recovered:
                     notify_contact = (False, True)
@@ -570,15 +596,17 @@ class SignalBridgeSource:
 
                 close_missing_episodes = False
                 explicit_close_keys: set[PositionKey] = set()
+                next_scrolled_closed: set[PositionKey] = set()
                 staged_ratios = dict(self._episode_alias_ratios)
 
                 if not payload.stream_is_live and was_initial:
-                    # Overnight offline: preserve active positions and latched alias ratios
-                    # unchanged (never mutate ratios from stale offline events).
+                    # Overnight offline: preserve active positions, scrolled-close keys,
+                    # and latched alias ratios unchanged.
                     aliased_events: list[BridgeEventPayload] = []
                     next_positions = {k: v for k, v in prev_positions.items() if v.qty != 0}
                     next_is_scrolled = prev_state.is_scrolled
                     next_visible_keys = prev_state.visible_keys
+                    next_scrolled_closed = set(self._scrolled_closed_keys)
                     reset_keys: set[PositionKey] = set()
                 else:
                     aliased_events = self._alias_events(payload.events)
@@ -608,26 +636,33 @@ class SignalBridgeSource:
                         next_positions = dict(incoming)
                         next_is_scrolled = True
                         next_visible_keys = frozenset(incoming.keys())
+                        next_scrolled_closed = set()
                         reset_keys = set()
                     elif payload.is_scrolled:
                         # Scrolled viewport: freeze previously active unseen positions, upsert
-                        # incoming visible positions, and honor explicit closed/reversed events.
+                        # incoming visible positions, and retain explicit closed/reversed keys
+                        # across subsequent scrolled frames until unscrolled or reopened.
+                        base_scrolled_closed = set() if new_epoch else self._scrolled_closed_keys
                         explicit_close_keys = closed_event_keys - set(incoming)
+                        next_scrolled_closed = (
+                            base_scrolled_closed - set(incoming)
+                        ) | explicit_close_keys
                         next_positions = {
                             k: v
                             for k, v in prev_positions.items()
-                            if v.qty != 0 and k not in explicit_close_keys
+                            if v.qty != 0 and k not in next_scrolled_closed
                         }
                         next_positions.update(incoming)
                         next_is_scrolled = True
                         next_visible_keys = frozenset(incoming.keys()) | frozenset(
-                            explicit_close_keys
+                            next_scrolled_closed
                         )
                     else:
                         # Unscrolled live frame: incoming positions is complete authoritative truth.
                         next_positions = dict(incoming)
                         next_is_scrolled = False
                         next_visible_keys = None
+                        next_scrolled_closed = set()
                         close_missing_episodes = True
 
                 used_margin = sum(
@@ -661,11 +696,18 @@ class SignalBridgeSource:
                     close_keys=explicit_close_keys,
                 )
 
-                next_ratios = {
-                    k: v
-                    for k, v in staged_ratios.items()
-                    if k in next_positions and next_positions[k].qty != 0
-                }
+                if close_missing_episodes:
+                    next_ratios = {
+                        k: v
+                        for k, v in staged_ratios.items()
+                        if k in next_positions and next_positions[k].qty != 0
+                    }
+                else:
+                    # Offline or scrolled frames freeze unseen open episodes: keep their
+                    # latched alias ratios intact unless explicitly closed on this frame.
+                    next_ratios = {
+                        k: v for k, v in staged_ratios.items() if k not in explicit_close_keys
+                    }
                 if next_ratios != self._episode_alias_ratios:
                     await self._persist_alias_ratios(next_ratios)
 
@@ -677,6 +719,9 @@ class SignalBridgeSource:
                 self._last_contact_monotonic = now_mono
                 self._stream_is_live = payload.stream_is_live
                 self._resync_required = False
+                self._resync_expected_epoch = None
+                self._pending_hb_ahead = None
+                self._scrolled_closed_keys = next_scrolled_closed
                 self._episode_alias_ratios = next_ratios
                 self.state = next_state
                 self._has_initial_state = True
@@ -740,8 +785,41 @@ class SignalBridgeSource:
                 and payload.epoch == self._epoch
                 and payload.seq > self._last_seq
             )
+            # Tolerate a single-tick in-flight race (hb.seq == _last_seq + 1 on the same
+            # epoch) within a short grace window so routine 1-2ms heartbeat-ahead-of-state
+            # ordering does not flap READY/degraded or spam Telegram.
+            single_tick_in_flight = (
+                not epoch_mismatch
+                and not self._resync_required
+                and self._has_initial_state
+                and self._epoch is not None
+                and payload.epoch == self._epoch
+                and payload.seq == self._last_seq + 1
+            )
+            if single_tick_in_flight:
+                if (
+                    self._pending_hb_ahead is None
+                    or self._pending_hb_ahead[0] != payload.epoch
+                    or self._pending_hb_ahead[1] != payload.seq
+                ):
+                    self._pending_hb_ahead = (payload.epoch, payload.seq, now_mono)
+                if not self._hb_ahead_expired(now_mono):
+                    self._stream_is_live = payload.stream_is_live
+                    self.state.stream_is_live = payload.stream_is_live
+                    return BridgeHeartbeatResult(
+                        epoch=payload.epoch,
+                        seq=payload.seq,
+                        bridge_stale=self.is_contact_stale(now_mono),
+                        last_seq=self._last_seq,
+                        active_positions=self.active_position_count(),
+                        stream_is_live=self._stream_is_live,
+                        recovered_from_stale=False,
+                    )
+
             if epoch_mismatch or count_mismatch or seq_ahead:
                 self._resync_required = True
+                self._resync_expected_epoch = payload.epoch if epoch_mismatch else None
+                self._pending_hb_ahead = None
                 self._stream_is_live = payload.stream_is_live
                 if self._has_initial_state:
                     self.state.stream_is_live = payload.stream_is_live
@@ -765,10 +843,12 @@ class SignalBridgeSource:
                     recovered_from_stale=False,
                 )
 
-            self._last_contact_monotonic = now_mono
+            if self._pending_hb_ahead is None:
+                self._last_contact_monotonic = now_mono
+                if self._has_initial_state:
+                    self.state.event_time = now_ms
             self._stream_is_live = payload.stream_is_live
             if self._has_initial_state:
-                self.state.event_time = now_ms
                 self.state.stream_is_live = payload.stream_is_live
 
             recovered = (not was_fresh) and self.is_fresh(now_mono)

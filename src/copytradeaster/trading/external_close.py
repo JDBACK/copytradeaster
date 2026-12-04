@@ -354,6 +354,7 @@ async def _find_liquidation_or_adl_order(
     link_floor_id: int,
     ack_evidence: set[str],
     previous_qty: Decimal | None,
+    engine_close_qty: Decimal = Decimal(0),
 ) -> Any | None:
     """Query recent exchange order/trade history for liquidation or ADL provenance.
 
@@ -504,8 +505,9 @@ async def _find_liquidation_or_adl_order(
         return None
 
     if previous_qty is not None and abs(previous_qty) > 0:
+        required_qty = max(Decimal(0), abs(previous_qty) - max(Decimal(0), engine_close_qty))
         covered_qty = sum((qty for _order, qty in contributing_liqs), Decimal(0))
-        if covered_qty < abs(previous_qty):
+        if covered_qty < required_qty:
             return None
 
     return latest_liq
@@ -521,6 +523,7 @@ async def classify_external_close_cause(
     client_lookup: Callable[[str], Any],
     active_trade_cache: dict[PositionKey, int | None] | None = None,
     previous_qty: Decimal | None = None,
+    engine_close_qty: Decimal = Decimal(0),
 ) -> ExternalCloseClassification:
     """Classify an external follower close as OWN_PROTECTIVE_OR_LIQ_CLOSE or MANUAL.
 
@@ -623,6 +626,7 @@ async def classify_external_close_cause(
         link_floor_id=link_floor_id,
         ack_evidence=ack_evidence,
         previous_qty=previous_qty,
+        engine_close_qty=engine_close_qty,
     )
     if liq_order is not None:
         evidence = _order_evidence_id(liq_order)
@@ -765,14 +769,38 @@ async def observe_external_follower_closes(
         )
         already_blocked = previous is not None and bool(previous["external_close_blocked"])
         already_own_prot = previous is not None and bool(previous["own_protective_filled"])
+        recent_engine_close_qty = Decimal(0)
         if previous is not None:
             previous_qty = Decimal(str(previous["last_observed_qty"]))
             transitioned_flat = previous_qty != 0 and qty == 0
             close_cursor_advanced = (
                 close_key is not None and close_key != previous["last_engine_close_key"]
             )
-            engine_close_proves_flat = close_cursor_advanced and close_covers_qty(
-                close_row, previous_qty
+            if close_cursor_advanced:
+                since_fn = getattr(commands, "confirmed_market_closes_since_for_leg", None)
+                if callable(since_fn):
+                    recent_closes = await since_fn(
+                        account_id,
+                        trade_id,
+                        key.symbol,
+                        key.pos_side.value,
+                        after_command_key=(
+                            str(previous["last_engine_close_key"])
+                            if previous["last_engine_close_key"] is not None
+                            else None
+                        ),
+                    )
+                    for row in recent_closes:
+                        q = _safe_decimal(_row_field(row, "executed_qty"))
+                        if q is not None and q > 0:
+                            recent_engine_close_qty += q
+                else:
+                    q = _safe_decimal(_row_field(close_row, "executed_qty"))
+                    if q is not None and q > 0:
+                        recent_engine_close_qty = q
+            engine_close_proves_flat = close_cursor_advanced and (
+                close_covers_qty(close_row, previous_qty)
+                or (recent_engine_close_qty >= abs(previous_qty) > 0)
             )
         else:
             previous_qty = Decimal(0)
@@ -847,6 +875,7 @@ async def observe_external_follower_closes(
                 client_lookup=client_lookup,
                 active_trade_cache=active_trade_cache,
                 previous_qty=previous_qty,
+                engine_close_qty=recent_engine_close_qty if transitioned_flat else Decimal(0),
             )
             if classification.category is ExternalCloseCategory.MANUAL_EXTERNAL_CLOSE:
                 await basis.mark_external_close(
