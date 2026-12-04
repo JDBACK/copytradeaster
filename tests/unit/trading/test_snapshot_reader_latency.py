@@ -107,7 +107,7 @@ class TestParallelSnapshotReader:
 
         state = await read_follower_snapshot(
             "f1",
-            _ConcurrentClient(),  # type: ignore[arg-type]
+            _ConcurrentClient(),
             snapshot_scope={"ETHUSDT"},
             leverage=None,
             snapshot_observer=None,
@@ -138,7 +138,7 @@ class TestParallelSnapshotReader:
         with pytest.raises(RuntimeError, match="positionRisk transport error"):
             await read_follower_snapshot(
                 "f1",
-                _FailingClient(),  # type: ignore[arg-type]
+                _FailingClient(),
                 snapshot_scope={"BTCUSDT"},
                 leverage=None,
                 snapshot_observer=None,
@@ -184,14 +184,14 @@ class TestDepositSharePostOpenSnapshotReuse:
         }
         locks = {"f1": asyncio.Lock()}
         executor = Executor(
-            clients=lambda _aid: exchange,  # type: ignore[arg-type]
+            clients=lambda _aid: exchange,
             commands=CommandRepo(db),
             links=OrderLinkRepo(db),
             locks=locks,
             settings=SettingsRepo(db),
         )
         coord = Coordinator(
-            followers=[FollowerRuntime(account_id="f1", client=exchange, identity=object())],  # type: ignore[arg-type]
+            followers=[FollowerRuntime(account_id="f1", client=exchange, identity=object())],
             settings=SettingsRepo(db),
             executor=executor,
             trades=trades,
@@ -214,7 +214,7 @@ class TestDepositSharePostOpenSnapshotReuse:
             snapshot_calls += 1
             return await orig_snapshot(fr)
 
-        coord._snapshot = _counted_snapshot  # type: ignore[method-assign]
+        coord._snapshot = _counted_snapshot
 
         key = PositionKey("BTCUSDT", PosSide.LONG)
         # Leader holds exact initial margin at 20X so follower opens 0.016 BTC at 20X (~$48 margin)
@@ -287,14 +287,14 @@ class TestDepositSharePostOpenSnapshotReuse:
         }
         locks = {"f1": asyncio.Lock()}
         executor = Executor(
-            clients=lambda _aid: exchange,  # type: ignore[arg-type]
+            clients=lambda _aid: exchange,
             commands=CommandRepo(db),
             links=OrderLinkRepo(db),
             locks=locks,
             settings=SettingsRepo(db),
         )
         coord = Coordinator(
-            followers=[FollowerRuntime(account_id="f1", client=exchange, identity=object())],  # type: ignore[arg-type]
+            followers=[FollowerRuntime(account_id="f1", client=exchange, identity=object())],
             settings=SettingsRepo(db),
             executor=executor,
             trades=trades,
@@ -319,9 +319,9 @@ class TestDepositSharePostOpenSnapshotReuse:
                 fr, master, opened_keys, active_trade_cache=active_trade_cache, verified=verified
             )
 
-        coord._report_post_open_deposit_share_liquidation = _spy_report  # type: ignore[method-assign]
+        coord._report_post_open_deposit_share_liquidation = _spy_report
         # Force _sync_post_open_isolated_margin to return a non-empty margin_results list
-        coord._sync_post_open_isolated_margin = AsyncMock(return_value=[object()])  # type: ignore[method-assign]
+        coord._sync_post_open_isolated_margin = AsyncMock(return_value=[object()])
 
         key = PositionKey("BTCUSDT", PosSide.LONG)
         master_pos = PositionState(

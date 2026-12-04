@@ -50,6 +50,18 @@ from copytradeaster.trading.leverage import LeverageManager
 from copytradeaster.trading.master_boundary import DeltaDispatcher, on_delta, periodic_sweep
 from copytradeaster.trading.planner import build_plan
 from copytradeaster.trading.target_builder import SkipRecord, TargetBuildContext, build_targets
+from tests.unit.trading._pentagon_helpers import (
+    coid_factory as _coid,
+)
+from tests.unit.trading._pentagon_helpers import (
+    make_skip_rec as _skip_rec,
+)
+from tests.unit.trading._pentagon_helpers import (
+    noop_async_false as _false_fn,
+)
+from tests.unit.trading._pentagon_helpers import (
+    noop_async_none as _none_fn,
+)
 
 BTC_FILTER = {
     "BTCUSDT": SymbolFilters(
@@ -80,22 +92,6 @@ BTC_FILTER = {
         min_notional=Decimal("5"),
     ),
 }
-
-
-def _coid(kind: ActionKind, sym: str, seq: int) -> str:
-    return f"ct-{kind.value.lower()}-{seq}"
-
-
-async def _skip_rec(key: PositionKey, reason: SkipReason) -> SkipRecord:
-    return SkipRecord(key.symbol, reason, key.pos_side)
-
-
-async def _none_fn(*_args, **_kwargs):
-    return None
-
-
-async def _false_fn(*_args, **_kwargs) -> bool:
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -252,7 +248,7 @@ async def test_ew2_1_confirm_open_orders_failure_keeps_tp_links_and_recovers(
         assert link_kinds == ["PLACE_STOP", "PLACE_TP"]
 
         # Next in-flight resolution pass confirms the SUBMITTED stop without re-sending.
-        resolved = await executor.resolve_in_flight("f1", client=client)  # type: ignore[arg-type]
+        resolved = await executor.resolve_in_flight("f1", client=client)
         assert resolved.confirmed == 1
         assert await commands.in_flight("f1") == []
     finally:
@@ -753,7 +749,7 @@ async def test_ew2_4_stop_risk_isolated_no_downshift_and_deposit_share_bracket_c
         whitelist={"BTCUSDT"},
         filters_by_symbol=BTC_FILTER,
         fee_buffer=Decimal("0.001"),
-        leverage=_TieredLevStub(confirmed_lev=60),  # type: ignore[arg-type]
+        leverage=_TieredLevStub(confirmed_lev=60),
         operator_max_leverage=None,
         liquidation_buffer_pct=Decimal("0.005"),
         max_total_risk_pct=None,
@@ -816,7 +812,7 @@ async def test_ew2_4_stop_risk_isolated_no_downshift_and_deposit_share_bracket_c
         whitelist={"BTCUSDT"},
         filters_by_symbol=BTC_FILTER,
         fee_buffer=Decimal("0.001"),
-        leverage=_TieredLevStub(confirmed_lev=10),  # type: ignore[arg-type]
+        leverage=_TieredLevStub(confirmed_lev=10),
         operator_max_leverage=None,
         liquidation_buffer_pct=Decimal("0.005"),
         max_total_risk_pct=None,
@@ -891,7 +887,7 @@ async def test_ew2_4_stop_risk_isolated_no_downshift_and_deposit_share_bracket_c
         whitelist={"BTCUSDT"},
         filters_by_symbol=BTC_FILTER,
         fee_buffer=Decimal("0.001"),
-        leverage=_TieredLevStub(),  # type: ignore[arg-type]
+        leverage=_TieredLevStub(),
         operator_max_leverage=None,
         liquidation_buffer_pct=Decimal("0.005"),
         max_total_risk_pct=None,
@@ -1164,8 +1160,8 @@ async def test_ew2_5_skipped_prompt_scoped_to_generation_and_concurrent_liq_engi
             notified.append(text)
 
         ex = _ConcurrentLiqOrdersClient("ct-close-partial")
-        fr = FollowerRuntime(account_id="f1", client=ex, identity=None)  # type: ignore[arg-type]
-        executor = Executor(lambda _: ex, commands, links, BTC_FILTER, settings=settings)  # type: ignore[arg-type]
+        fr = FollowerRuntime(account_id="f1", client=ex, identity=None)
+        executor = Executor(lambda _: ex, commands, links, BTC_FILTER, settings=settings)
         coord = Coordinator(
             followers=[fr],
             settings=settings,
@@ -1364,7 +1360,7 @@ async def test_ew2_6_dynamic_filters_refresh_on_sweep_and_on_delta(tmp_path: Pat
     try:
         await app.db.migrate()
         dyn = _DynamicInfoClient()
-        app.master_client = dyn  # type: ignore[assignment]
+        app.master_client = dyn
         app._filters_cache = (await dyn.exchange_info(force=True)).tradable_filters()
         assert "NEWCOINUSDT" not in app._filters()
 

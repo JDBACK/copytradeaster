@@ -704,7 +704,7 @@ async def test_fix4_fix5_fix6_capped_scalein_parity_budget_notional_bracket_and_
         liquidation_buffer_pct=D("0.005"),
         max_total_risk_pct=None,
         basis=None,
-        skip_record=lambda _k, _r: asyncio.sleep(0, result=None),  # type: ignore[arg-type]
+        skip_record=lambda _k, _r: asyncio.sleep(0, result=None),
         external_close_block_reason=lambda _a, _k: asyncio.sleep(0, result=None),
         own_protective_filled=lambda _a, _k: asyncio.sleep(0, result=False),
         ended_by_own_protective=lambda _a, _k: asyncio.sleep(0, result=False),
@@ -742,7 +742,7 @@ async def test_fix4_fix5_fix6_capped_scalein_parity_budget_notional_bracket_and_
                 r.liquidation_price = D("79.59")
         return rows
 
-    fake_bz.position_risk = bz_pr  # type: ignore[method-assign]
+    fake_bz.position_risk = bz_pr
     db_bz, coord_bz, fr_bz, trades_bz, _bbz, _cbz, _pbz = await _make_coord(
         fake_bz, extra_filters={"BZUSDT": bz_filter}, allow_naked_positions=False
     )
@@ -899,9 +899,9 @@ async def test_fix8_immediate_post_open_manual_close_and_mainnet_multi_assets_pr
                 return await orig_pr(account_id, symbol=symbol)
             return rows
 
-        fake.position_risk = racing_pr  # type: ignore[method-assign]
+        fake.position_risk = racing_pr
         await coord.recompute_follower(fr, MasterDelta(frozenset({"BTCUSDT"}), master))
-        fake.position_risk = orig_pr  # type: ignore[method-assign]
+        fake.position_risk = orig_pr
         row = await basis.get("f1", "BTCUSDT", "LONG")
         assert row is not None and int(row["external_close_blocked"]) == 1
 

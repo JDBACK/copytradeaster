@@ -795,7 +795,7 @@ class TestSignalBridgeHttpServer:
                 raise RuntimeError("transient sqlite busy")
             return await orig_sync(*args, **kwargs)
 
-        source._sync_episodes = flaky_sync  # type: ignore[method-assign]
+        source._sync_episodes = flaky_sync
         server = SignalBridgeServer(source, token=SECRET_TOKEN, host="127.0.0.1", port=0)
         await server.start()
         try:
@@ -1169,7 +1169,7 @@ class TestSignalBridgeHttpServer:
                     await release.wait()
                 return await orig_sync(*args, **kwargs)
 
-            source_restarted._sync_episodes = _paused_sync  # type: ignore[method-assign]
+            source_restarted._sync_episodes = _paused_sync
             t_close = asyncio.create_task(
                 source_restarted.apply_master_state(
                     BridgeMasterStatePayload.model_validate(_wire_master_state(seq=8, positions=[]))

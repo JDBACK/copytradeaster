@@ -218,7 +218,7 @@ async def _build_stack(
     runtime = _ReentryRuntimeStub(db, reconciler, master_box)
     now_box = clock_box if clock_box is not None else [datetime.now(UTC)]
     service = UserApplicationService(
-        runtime,  # type: ignore[arg-type]
+        runtime,
         clock=lambda: now_box[0],
     )
     return SimpleNamespace(
@@ -1049,7 +1049,7 @@ async def test_auto_reentry_on_stop_out_reenters_defers_breached_sl_and_respects
                 s: stack.fake.symbol_prices[s] for s in symbols if s in stack.fake.symbol_prices
             }
 
-        stack.fake.mark_prices = _fake_mark_prices  # type: ignore[attr-defined]
+        stack.fake.mark_prices = _fake_mark_prices
         await stack.reconciler.reconcile(master, reason="stop-out-breached")
         assert ("copyc1", "BTCUSDT:BOTH") not in stack.fake.positions
         assert not [e for e in stack.events if e.kind == "risk.auto_reentry"]

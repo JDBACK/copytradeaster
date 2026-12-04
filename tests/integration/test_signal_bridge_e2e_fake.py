@@ -210,9 +210,9 @@ async def test_signal_bridge_full_lifecycle_e2e_fake(tmp_path: Path):
     async def _forbid_rebuild(*_args, **_kwargs):
         raise AssertionError("projector.rebuild_full must not run in signal_bridge mode")
 
-    app.projector.rebuild_full = _forbid_rebuild  # type: ignore[method-assign]
-    app.master_client = fake  # type: ignore[assignment]
-    app._make_client = lambda: fake  # type: ignore[method-assign]
+    app.projector.rebuild_full = _forbid_rebuild
+    app.master_client = fake
+    app._make_client = lambda: fake
 
     await _seed_follower_without_master(app, "copyc1")
     assert await app.db.fetchone("SELECT * FROM accounts WHERE id='main'") is None
@@ -492,8 +492,8 @@ async def test_signal_bridge_stale_still_allows_closes_without_new_opens(tmp_pat
             "CLUSDT": _sym_filters("CLUSDT", step="0.1", tick="0.01"),
         }
     )
-    app.master_client = fake  # type: ignore[assignment]
-    app._make_client = lambda: fake  # type: ignore[method-assign]
+    app.master_client = fake
+    app._make_client = lambda: fake
 
     await _seed_follower_without_master(app, "copyc1")
     await app.start()
@@ -584,9 +584,9 @@ async def test_signal_bridge_restart_does_not_panic_close_before_initial_state(t
     async def _forbid_rebuild(*_args, **_kwargs):
         raise AssertionError("projector.rebuild_full must not run in signal_bridge mode")
 
-    app.projector.rebuild_full = _forbid_rebuild  # type: ignore[method-assign]
-    app.master_client = fake  # type: ignore[assignment]
-    app._make_client = lambda: fake  # type: ignore[method-assign]
+    app.projector.rebuild_full = _forbid_rebuild
+    app.master_client = fake
+    app._make_client = lambda: fake
 
     await _seed_follower_without_master(app, "copyc1")
     await app.start()
@@ -627,8 +627,8 @@ async def test_stage2_process_exposes_and_stops_signal_bridge_server(tmp_path: P
 
     def _app_factory(settings: Settings, db, notifier) -> App:
         app = App(settings, db=db, notifier=notifier, bridge_port=0)
-        app.master_client = fake  # type: ignore[assignment]
-        app._make_client = lambda: fake  # type: ignore[method-assign]
+        app.master_client = fake
+        app._make_client = lambda: fake
         return app
 
     class _DummyTelegram:
@@ -721,8 +721,8 @@ async def test_signal_bridge_stage2_reentry_prompt_and_reconcile_guard_e2e_fake(
 
     def _app_factory(settings: Settings, db, notifier) -> App:
         app = App(settings, db=db, notifier=notifier, bridge_port=0, bridge_clock=clock)
-        app.master_client = fake  # type: ignore[assignment]
-        app._make_client = lambda: fake  # type: ignore[method-assign]
+        app.master_client = fake
+        app._make_client = lambda: fake
         return app
 
     holder: dict[str, Any] = {}

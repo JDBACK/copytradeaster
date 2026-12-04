@@ -136,7 +136,7 @@ async def _setup_callback_env(tmp_path, *, clock_box: list[datetime] | None = No
 
     runtime = _RuntimeForCallbacks(db)
     app_service = UserApplicationService(
-        runtime,  # type: ignore[arg-type]
+        runtime,
         clock=lambda: now_box[0],
     )
     api = StubSession()

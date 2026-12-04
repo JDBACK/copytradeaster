@@ -297,7 +297,7 @@ class TestConfigAndModelExtensions:
                 leverage=20,
                 mark_price="70",
                 liquidation_price="66",
-                deposit_share=0.25,  # type: ignore[arg-type]
+                deposit_share=0.25,
             )
         with pytest.raises(TypeError, match="float is forbidden"):
             TargetPosition(
@@ -306,7 +306,7 @@ class TestConfigAndModelExtensions:
                 stop_price=None,
                 tp_price=None,
                 leverage=20,
-                target_isolated_margin=100.5,  # type: ignore[arg-type]
+                target_isolated_margin=100.5,
             )
 
         pos = PositionState(
@@ -374,7 +374,7 @@ class TestMarginAdjustAdaptersAndEquitySnapshot:
         assert exc.value.code == -4050
 
         with pytest.raises(TypeError):
-            await client.modify_position_margin("copyc1", "BTCUSDT", 10.5, add=True)  # type: ignore[arg-type]
+            await client.modify_position_margin("copyc1", "BTCUSDT", 10.5, add=True)
         with pytest.raises(ValueError):
             await client.modify_position_margin("copyc1", "BTCUSDT", D("0"), add=True)
 
@@ -479,7 +479,7 @@ class TestMarginAdjustAdaptersAndEquitySnapshot:
 
         state = await read_follower_snapshot(
             "copyc1",
-            IsolatedPnlClient(),  # type: ignore[arg-type]
+            IsolatedPnlClient(),
             snapshot_scope=None,
             leverage=None,
             snapshot_observer=None,

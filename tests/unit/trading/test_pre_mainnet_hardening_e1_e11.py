@@ -14,7 +14,6 @@ import pytest
 from copytradeaster.app import App
 from copytradeaster.aster.models import BalanceDTO, OrderDTO, PositionDTO
 from copytradeaster.aster.trading_api import AsterError, PlaceOrderRequest
-from copytradeaster.bridge.protocol import BridgeHeartbeatPayload, BridgeMasterStatePayload
 from copytradeaster.bridge.source import (
     _ALIAS_RATIOS_FLAG_KEY,
     SignalBridgeSource,
@@ -60,6 +59,21 @@ from copytradeaster.trading.target_builder import (
     _build_master_closed_targets,
     build_targets,
 )
+from tests.unit.trading._pentagon_helpers import (
+    StubLeverage as _StubLeverage,
+)
+from tests.unit.trading._pentagon_helpers import (
+    bridge_frame as _bridge_frame,
+)
+from tests.unit.trading._pentagon_helpers import (
+    bridge_hb as _bridge_hb,
+)
+from tests.unit.trading._pentagon_helpers import (
+    bridge_pos as _bridge_pos,
+)
+from tests.unit.trading._pentagon_helpers import (
+    coid_factory as _coid,
+)
 
 BTC_FILTER = SymbolFilters(
     symbol="BTCUSDT",
@@ -79,103 +93,6 @@ ETH_FILTER = SymbolFilters(
     market_max_qty=Decimal("2000"),
     min_notional=Decimal("5"),
 )
-
-
-class _StubLeverage:
-    def __init__(self, vmax: int = 100) -> None:
-        self._vmax = vmax
-
-    async def ensure_symbol_max_leverage(self, symbol: str, *, notional=None) -> int:
-        del symbol, notional
-        return self._vmax
-
-    def is_ready(self, account_id: str, symbol: str) -> bool:
-        del account_id, symbol
-        return True
-
-    def confirmed(self, account_id: str, symbol: str) -> int:
-        del account_id, symbol
-        return self._vmax
-
-    def request_prepare(self, account_id: str, symbol: str) -> None:
-        del account_id, symbol
-
-
-def _coid(kind: ActionKind, sym: str, seq: int) -> str:
-    return f"ct-{sym}-{kind.value[:6]}-{seq}"
-
-
-def _bridge_pos(
-    symbol: str = "BTCUSDT",
-    *,
-    pos_side: str = "LONG",
-    qty: str = "0.100",
-    entry: str = "60000",
-    mark: str = "60100",
-    margin: str = "120",
-    share: str = "0.12",
-    sl: str | None = "59000",
-    tp: str | None = "63000",
-) -> dict:
-    return {
-        "symbol": symbol,
-        "pos_side": pos_side,
-        "margin_type": "ISOLATED",
-        "leverage": 50,
-        "qty": qty,
-        "entry_price": entry,
-        "mark_price": mark,
-        "margin_usdt": margin,
-        "deposit_share": share,
-        "sl_price": sl,
-        "tp_price": tp,
-    }
-
-
-def _bridge_frame(
-    seq: int,
-    positions: list[dict],
-    *,
-    epoch: str = "ep-1",
-    live: bool = True,
-    is_scrolled: bool = False,
-    events: list[dict] | None = None,
-) -> BridgeMasterStatePayload:
-    return BridgeMasterStatePayload.model_validate(
-        {
-            "schema_version": 1,
-            "source": "pentagonstream",
-            "epoch": epoch,
-            "seq": seq,
-            "sent_at_ms": 1_796_300_000_000 + seq * 1000,
-            "captured_at_ms": 1_796_300_000_000 + seq * 1000,
-            "stream_is_live": live,
-            "is_scrolled": is_scrolled,
-            "assets_value_usdt": "1000",
-            "positions": positions,
-            "events": events or [],
-        }
-    )
-
-
-def _bridge_hb(
-    seq: int,
-    *,
-    epoch: str = "ep-1",
-    live: bool = True,
-    active_positions: int = 1,
-) -> BridgeHeartbeatPayload:
-    return BridgeHeartbeatPayload.model_validate(
-        {
-            "schema_version": 1,
-            "source": "pentagonstream",
-            "epoch": epoch,
-            "seq": seq,
-            "sent_at_ms": 1_796_300_000_000 + seq * 1000,
-            "stream_is_live": live,
-            "active_positions": active_positions,
-        }
-    )
 
 
 async def _make_tb_ctx(
@@ -780,8 +697,8 @@ async def _run_scalein_2021_scenario(
             await basis.observe_episode_qty("f1", "BTCUSDT", "LONG", tid, initial_qty, None)
 
         ex = _ScaleIn2021Exchange(initial_qty=initial_qty, existing_stop=existing_stop)
-        fr = FollowerRuntime(account_id="f1", client=ex, identity=None)  # type: ignore[arg-type]
-        executor = Executor(lambda _: ex, commands, links, {}, settings=settings)  # type: ignore[arg-type]
+        fr = FollowerRuntime(account_id="f1", client=ex, identity=None)
+        executor = Executor(lambda _: ex, commands, links, {}, settings=settings)
         coord = Coordinator(
             followers=[fr],
             settings=settings,
@@ -1006,8 +923,8 @@ async def test_e5_post_open_isolated_margin_no_starvation_and_fresh_snapshot(tmp
         ex_a = _PostOpenMarginExchange(
             eth_qty=Decimal("1.000"), eth_wallet=Decimal("60"), avail=Decimal("100")
         )
-        fr_a = FollowerRuntime(account_id="f1", client=ex_a, identity=None)  # type: ignore[arg-type]
-        exec_a = Executor(lambda _: ex_a, commands, links, {}, settings=settings)  # type: ignore[arg-type]
+        fr_a = FollowerRuntime(account_id="f1", client=ex_a, identity=None)
+        exec_a = Executor(lambda _: ex_a, commands, links, {}, settings=settings)
         coord_a = Coordinator(
             followers=[fr_a],
             settings=settings,
@@ -1088,8 +1005,8 @@ async def test_e5_post_open_isolated_margin_no_starvation_and_fresh_snapshot(tmp
         # Case B: Slow MARKET_OPEN exceeding stale_master_ms with master_fresh=None
         # still executes post-open ADJUST_MARGIN using effective_master_fresh!
         ex_b = _PostOpenMarginExchange(avail=Decimal("800"), slow_open_s=0.35)
-        fr_b = FollowerRuntime(account_id="f1", client=ex_b, identity=None)  # type: ignore[arg-type]
-        exec_b = Executor(lambda _: ex_b, commands, links, {}, settings=settings)  # type: ignore[arg-type]
+        fr_b = FollowerRuntime(account_id="f1", client=ex_b, identity=None)
+        exec_b = Executor(lambda _: ex_b, commands, links, {}, settings=settings)
         coord_b = Coordinator(
             followers=[fr_b],
             settings=settings,
@@ -1305,9 +1222,9 @@ async def test_e7_bridge_follower_snapshot_uses_lock_and_bounded_scope(tmp_path:
     try:
         await app.db.migrate()
         app._filters_cache = {"BTCUSDT": BTC_FILTER}
-        fr = FollowerRuntime(account_id="rast-1to1", client=None, identity=None)  # type: ignore[arg-type]
+        fr = FollowerRuntime(account_id="rast-1to1", client=None, identity=None)
         spy = _LockSpyClient(fr.lock)
-        fr.client = spy  # type: ignore[assignment]
+        fr.client = spy
         await app.follower_registry.load_at_boot([fr])
 
         # 1. While fr.lock is held, _bridge_follower_snapshot(refresh=True) MUST wait.
@@ -1385,7 +1302,7 @@ async def test_e8_offline_and_scrolled_frames_preserve_persisted_alias_ratios(tm
         )
         await src1.apply_master_state(_bridge_frame(1, [sp500_pos], epoch="ep-day1", live=True))
         spy_key = PositionKey("SPYUSDT", PosSide.SHORT)
-        sl_day1 = src1.state.positions[spy_key].stop.stop_price  # type: ignore[union-attr]
+        sl_day1 = src1.state.positions[spy_key].stop.stop_price
         assert await settings.get_flag(_ALIAS_RATIOS_FLAG_KEY) == '{"SPYUSDT:SHORT": "10.0500"}'
 
         # Restart overnight: initial offline empty frame MUST preserve ratio in SQLite
@@ -1409,7 +1326,7 @@ async def test_e8_offline_and_scrolled_frames_preserve_persisted_alias_ratios(tm
 
         # Morning live frame with same SP500USDT episode keeps exact Day 1 SL!
         await src2.apply_master_state(_bridge_frame(3, [sp500_pos], epoch="ep-day2", live=True))
-        sl_day2 = src2.state.positions[spy_key].stop.stop_price  # type: ignore[union-attr]
+        sl_day2 = src2.state.positions[spy_key].stop.stop_price
         assert sl_day2 == sl_day1
 
         # Unscrolled close prunes the ratio cleanly.
@@ -1526,8 +1443,8 @@ async def test_e9_auto_reentry_prompt_suppression_skip_respect_and_partial_liq(t
             notified.append((event.kind, event.text))
 
         ex_stub = _PartialLiqClient(partial_coid="ct-close-partial", liq_qty=Decimal("0.050"))
-        fr = FollowerRuntime(account_id="f1", client=ex_stub, identity=None)  # type: ignore[arg-type]
-        executor = Executor(lambda _: ex_stub, commands, links, {}, settings=settings)  # type: ignore[arg-type]
+        fr = FollowerRuntime(account_id="f1", client=ex_stub, identity=None)
+        executor = Executor(lambda _: ex_stub, commands, links, {}, settings=settings)
         coord = Coordinator(
             followers=[fr],
             settings=settings,
@@ -1749,7 +1666,7 @@ async def test_e10_snapshot_reader_cancels_siblings_before_unlock_on_error():
         with pytest.raises(AsterError):
             await read_follower_snapshot(
                 "f1",
-                client1,  # type: ignore[arg-type]
+                client1,
                 snapshot_scope={"BTCUSDT"},
                 leverage=None,
                 snapshot_observer=None,
@@ -1766,7 +1683,7 @@ async def test_e10_snapshot_reader_cancels_siblings_before_unlock_on_error():
         with pytest.raises(AsterError):
             await read_follower_snapshot(
                 "f1",
-                client2,  # type: ignore[arg-type]
+                client2,
                 snapshot_scope={"BTCUSDT", "ETHUSDT"},
                 leverage=None,
                 snapshot_observer=None,
@@ -1811,7 +1728,7 @@ async def test_e11_cli_reconcile_bridge_guard_and_network_profile_venue(
     await app.db.connect()
     try:
         await app.db.migrate()
-        fr = FollowerRuntime(account_id="rast-1to1", client=None, identity=None)  # type: ignore[arg-type]
+        fr = FollowerRuntime(account_id="rast-1to1", client=None, identity=None)
         await app.follower_registry.load_at_boot([fr])
         app.follower_snapshots.publish(
             AccountState(

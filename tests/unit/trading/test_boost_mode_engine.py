@@ -190,7 +190,7 @@ async def _build_boost_stack(
         bracket_calls.append(symbol)
         return await orig_bracket(account_id, symbol)
 
-    fake.leverage_bracket = tracked_bracket  # type: ignore[method-assign]
+    fake.leverage_bracket = tracked_bracket
 
     whitelist = symbol_whitelist if symbol_whitelist is not None else ["BTCUSDT"]
     leverage = LeverageManager(
@@ -671,7 +671,7 @@ async def test_dynamic_mark_price_stream_and_snapshot_scope_expansion():
         SimpleNamespace(
             account_id="copyc1",
             positions={xau_key: _master_pos("XAUUSDT", "1", entry="2500", pos_side=PosSide.LONG)},
-        )  # type: ignore[arg-type]
+        )
     )
     assert store.active_symbols() == {"XAUUSDT"}
 
@@ -1310,7 +1310,7 @@ async def test_snapshot_scope_isolates_unlisted_symbol_without_aster_1121_lag(tm
                 raise AsterError(-1121, "Invalid symbol.")
             return await orig_open_orders(account_id, symbol=symbol)
 
-        stack.fake.open_orders = strict_open_orders  # type: ignore[method-assign]
+        stack.fake.open_orders = strict_open_orders
 
         btc_leg = _master_pos(
             "BTCUSDT",
@@ -1508,7 +1508,7 @@ async def test_deposit_share_liquidation_beyond_stop_holds_1to1_when_allow_naked
                     row.liquidation_price = D("79.59")
             return rows
 
-        stack.fake.position_risk = _bz_pr  # type: ignore[method-assign]
+        stack.fake.position_risk = _bz_pr
         await stack.trades.open_trade("BZUSDT", "LONG", None, direction=1)
         leg = _master_pos(
             "BZUSDT",
