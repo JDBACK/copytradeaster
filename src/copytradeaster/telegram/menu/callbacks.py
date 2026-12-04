@@ -67,8 +67,6 @@ class MenuAction(StrEnum):
 
 
 class MenuCallback(CallbackData, prefix="m", sep=":"):
-    """One compact, typed callback family for all menu screens."""
-
     action: MenuAction
     key: str = ""
     page: int = 0
@@ -77,29 +75,17 @@ class MenuCallback(CallbackData, prefix="m", sep=":"):
 
 
 def callback_bytes(callback: MenuCallback) -> int:
-    """Return the exact Telegram callback-data byte length."""
     return len(callback.pack().encode("utf-8"))
 
 
 def follower_selection_key(account_id: str) -> str:
-    """Return a stable opaque callback key without exposing an internal account ID."""
     return hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:16]
 
 
 def _cb(action: MenuAction, revision: int, **kwargs: object) -> MenuCallback:
-    if any(isinstance(value, str) and ":" in value for value in kwargs.values()):
+    if any(isinstance(v, str) and ":" in v for v in kwargs.values()):
         raise ValueError("callback fields must not contain the separator")
-    callback = MenuCallback(action=action, revision=revision, **kwargs)
-    # pack() performs aiogram's exact UTF-8 64-byte validation at render time.
-    callback.pack()
-    return callback
-
-
-__all__ = [
-    "MenuAction",
-    "MenuCallback",
-    "Screen",
-    "_cb",
-    "callback_bytes",
-    "follower_selection_key",
-]
+    cb = MenuCallback(action=action, revision=revision, **kwargs)
+    # pack() validates Telegram's 64-byte UTF-8 callback_data cap at render time.
+    cb.pack()
+    return cb

@@ -1,173 +1,37 @@
-"""Aster V3 futures REST adapter (trading context).
-
-Query-mode everywhere: parameters travel in the signed query string, request
-body stays empty (matches the official example). Dry-run never sends HTTP.
-"""
+"""Aster V3 futures REST adapter (query-mode signed requests; dry-run never sends HTTP)."""
 
 from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from urllib.parse import urlencode
 
 import httpx
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from copytradeaster.aster.models import (
-    AgentDTO,
-    BalanceDTO,
-    BuilderDTO,
-    ExchangeInfo,
-    IncomeDTO,
-    LeverageBracketResponse,
-    OrderDTO,
-    PositionDTO,
-    UserTradeDTO,
-)
+from copytradeaster.aster import models as m
+from copytradeaster.aster import requests as reqs
 from copytradeaster.aster.ports import IdentityProvider, KeyProvider, NonceSource
 from copytradeaster.aster.rate_limits import RateLimits
+from copytradeaster.aster.requests import UNKNOWN_ASTER_CODES as UNKNOWN_ASTER_CODES
+from copytradeaster.aster.requests import UNKNOWN_CODES as UNKNOWN_CODES
+from copytradeaster.aster.requests import UNKNOWN_HTTP_STATUSES as UNKNOWN_HTTP_STATUSES
+from copytradeaster.aster.requests import AsterError as AsterError
+from copytradeaster.aster.requests import PlaceOrderRequest as PlaceOrderRequest
+from copytradeaster.aster.requests import RateLimitError as RateLimitError
+from copytradeaster.aster.requests import is_unknown_outcome as is_unknown_outcome
 from copytradeaster.aster.signing import prepare_signed_request
-from copytradeaster.domain.models import PosSide, Side, normalize_margin_type
+from copytradeaster.domain.coercion import decimal_or_none, parse_strict_bool
+from copytradeaster.domain.models import normalize_margin_type
 from copytradeaster.logging_utils import get_logger
 
 log = get_logger(__name__)
 
-UNKNOWN_CODES = {-1000, -1006, -1007}
-
-
-class AsterError(Exception):
-    def __init__(self, code: int, msg: str, http_status: int | None = None) -> None:
-        super().__init__(f"{code}: {msg}")
-        self.code = code
-        self.msg = msg
-        self.http_status = http_status
-
-
-class RateLimitError(AsterError):
-    """429/418 - IP/account rate limited."""
-
-
-@dataclass(frozen=True)
-class PlaceOrderRequest:
-    symbol: str
-    side: Side
-    type: str
-    quantity: Decimal | None = None
-    price: Decimal | None = None
-    stop_price: Decimal | None = None
-    reduce_only: bool = False
-    close_position: bool = False
-    position_side: PosSide = PosSide.BOTH
-    new_client_order_id: str = ""
-    new_order_resp_type: str = "ACK"
-    working_type: str | None = None  # STOP/TP market and limit flavors
-    time_in_force: str | None = None  # plain LIMIT validity (GTC/IOC/FOK/GTX/GTD)
-    builder: str | None = None
-    fee_rate: Decimal | None = None
-
-    def __post_init__(self) -> None:
-        has_builder = self.builder is not None
-        has_fee = self.fee_rate is not None
-        if has_builder != has_fee:
-            raise ValueError("builder and feeRate must be set together")
-        if self.time_in_force is not None:
-            tif = self.time_in_force.strip().upper()
-            if tif not in {"GTC", "IOC", "FOK", "GTX", "GTD"}:
-                raise ValueError("invalid timeInForce")
-            object.__setattr__(self, "time_in_force", tif)
-        if not has_builder and not has_fee:
-            return
-        if not isinstance(self.builder, str) or not self.builder.strip():
-            raise ValueError("builder address is required")
-        text = self.builder.strip()
-        if len(text) != 42 or not text.startswith("0x"):
-            raise ValueError("invalid builder address")
-        try:
-            int(text[2:], 16)
-        except ValueError:
-            raise ValueError("invalid builder address") from None
-        object.__setattr__(self, "builder", text)
-        raw = self.fee_rate
-        if isinstance(raw, (bool, float)):
-            raise TypeError("fee_rate float/bool is forbidden, use Decimal/str/int")
-        try:
-            fee = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
-        except (InvalidOperation, ValueError, TypeError, AttributeError):
-            raise ValueError("invalid feeRate") from None
-        if not fee.is_finite():
-            raise ValueError("invalid feeRate")
-        if fee < Decimal(0):
-            raise ValueError("invalid feeRate")
-        if fee > Decimal("0.001"):
-            raise ValueError("feeRate above Futures cap 0.001")
-        object.__setattr__(self, "fee_rate", fee)
-
-    def to_params(self) -> dict[str, str]:
-        params: dict[str, str] = {
-            "symbol": self.symbol,
-            "side": self.side.value,
-            "type": self.type,
-        }
-        if self.quantity is not None:
-            params["quantity"] = format(self.quantity, "f")
-        if self.price is not None:
-            params["price"] = format(self.price, "f")
-        if self.stop_price is not None:
-            params["stopPrice"] = format(self.stop_price, "f")
-        if self.reduce_only:
-            params["reduceOnly"] = "true"
-        if self.close_position:
-            params["closePosition"] = "true"
-        if self.position_side != PosSide.BOTH:
-            params["positionSide"] = self.position_side.value
-        if self.new_client_order_id:
-            params["newClientOrderId"] = self.new_client_order_id
-        params["newOrderRespType"] = self.new_order_resp_type
-        if self.working_type is not None and self.type in (
-            "STOP_MARKET",
-            "STOP",
-            "TAKE_PROFIT_MARKET",
-            "TAKE_PROFIT",
-        ):
-            params["workingType"] = self.working_type
-        if self.time_in_force is not None:
-            params["timeInForce"] = self.time_in_force
-        if self.builder is not None and self.fee_rate is not None:
-            params["builder"] = self.builder
-            params["feeRate"] = format(self.fee_rate, "f")
-        return params
-
-
-def _sanitized_request_target(exc: Exception) -> str:
-    """Extract only host + path from an httpx transport error (never query/secrets)."""
-    request = getattr(exc, "request", None)
-    url = getattr(request, "url", None)
-    if url is None:
-        return ""
-    host = getattr(url, "host", "") or ""
-    path = getattr(url, "path", "") or ""
-    if host or path:
-        return f" ({host}{path})"
-    return ""
-
-
-def _wrap_transport_error(exc: Exception) -> AsterError:
-    """httpx transport failures -> AsterError with UNKNOWN-classified codes.
-
-    The executor treats -1006/-1007 as outcome-unknown (order may or may not
-    exist on the exchange), so timeouts must surface here, not as raw httpx
-    exceptions that no caller catches. Never embed raw ``str(exc)`` because
-    httpx includes signed query strings in transport exception text.
-    """
-    kind = type(exc).__name__
-    target = _sanitized_request_target(exc)
-    if isinstance(exc, httpx.TimeoutException):
-        return AsterError(-1007, f"transport timeout: {kind}{target}", None)
-    return AsterError(-1006, f"transport error: {kind}{target}", None)
-
 
 class AsterClient:
+    """Async Aster V3 Futures REST client."""
+
     EXCHANGE_INFO_TTL_S = 3600.0
 
     def __init__(
@@ -180,53 +44,37 @@ class AsterClient:
         nonces: NonceSource,
         dry_run: bool = False,
     ) -> None:
-        self._http = http
-        self._base_url = base_url.rstrip("/")
-        self._limiter = limiter
-        self._identities = identities
-        self._keys = keys
-        self._nonces = nonces
-        self._dry_run = dry_run
-        self._exchange_info: ExchangeInfo | None = None
+        self._http, self._base_url, self._dry_run = http, base_url.rstrip("/"), dry_run
+        self._limiter, self._identities = limiter, identities
+        self._keys, self._nonces = keys, nonces
+        self._exchange_info: m.ExchangeInfo | None = None
         self._exchange_info_at = 0.0
 
-    # --- low-level -----------------------------------------------------------
-
-    def _parse_error(self, status: int | None, body: dict) -> AsterError:
-        code = int(body.get("code", 0) or 0)
-        msg = str(body.get("msg", ""))
-        if status in (429, 418):
-            return RateLimitError(code or status or 0, msg or "rate limited", status)
-        return AsterError(code, msg, status)
-
-    async def _request(
-        self, method: str, path: str, params: dict[str, str], weight: int
-    ) -> dict | list:
-        url = self._base_url + path
-        if params:
-            from urllib.parse import urlencode
-
-            url += "?" + urlencode(list(params.items()))
-        await self._limiter.acquire_request(weight)
+    async def _send(self, method: str, url: str) -> dict | list:
         try:
             resp = await self._http.request(method, url, content=b"")
         except httpx.TransportError as exc:
-            raise _wrap_transport_error(exc) from exc
-        if resp.status_code >= 400:
-            raise self._parse_error(resp.status_code, _safe_json(resp))
-        body = _safe_json(resp)
-        if (
-            isinstance(body, dict)
-            and "code" in body
-            and isinstance(body.get("code"), int)
-            and body["code"] < 0
-        ):
-            raise self._parse_error(resp.status_code, body)
+            raise reqs.wrap_transport_error(exc) from exc
+        body = reqs.safe_json(resp)
+        is_neg = isinstance(body, dict) and isinstance(body.get("code"), int) and body["code"] < 0
+        if resp.status_code >= 400 or is_neg:
+            d = body if isinstance(body, dict) else {}
+            code, msg, st = int(d.get("code", 0) or 0), str(d.get("msg", "")), resp.status_code
+            if st in (429, 418):
+                raise RateLimitError(code or st, msg or "rate limited", st)
+            raise AsterError(code, msg, st)
         return body
+
+    async def _request(
+        self, method: str, ep: str, params: dict[str, str], weight: int
+    ) -> dict | list:
+        qs = f"?{urlencode(list(params.items()))}" if params else ""
+        await self._limiter.acquire_request(weight)
+        return await self._send(method, f"{self._base_url}/fapi/v3/{ep}{qs}")
 
     async def _signed(
         self,
-        account_id: str,
+        aid: str,
         method: str,
         path: str,
         params: dict[str, str],
@@ -235,272 +83,148 @@ class AsterClient:
     ) -> dict | list:
         await self._limiter.acquire_request(weight)
         if is_order:
-            await self._limiter.acquire_order(account_id)
+            await self._limiter.acquire_order(aid)
         if self._dry_run and method != "GET":
-            # Check dry_run BEFORE burning a durable SQLite nonce or signing.
-            log.info(
-                "DRY-RUN signed request method=%s path=%s account_id=%s",
-                method,
-                path,
-                account_id,
-            )
+            log.info("DRY-RUN signed request method=%s path=%s account_id=%s", method, path, aid)
             return {}
-        identity = self._identities.identity(account_id)
-        key = self._keys.private_key(account_id)
-        nonce = await self._nonces.next_nonce(identity.signer)
-        _, full = prepare_signed_request(params, identity, key, nonce)
-        url = self._base_url + path + "?" + full
-        try:
-            resp = await self._http.request(method, url, content=b"")
-        except httpx.TransportError as exc:
-            raise _wrap_transport_error(exc) from exc
-        if resp.status_code >= 400:
-            raise self._parse_error(resp.status_code, _safe_json(resp))
-        body = _safe_json(resp)
-        if isinstance(body, dict) and isinstance(body.get("code"), int) and body["code"] < 0:
-            raise self._parse_error(resp.status_code, body)
-        # Do not log ``qs``/``full``: even without the final signature the
-        # signed query carries wallet identity and nonce fields.
-        log.debug("signed request method=%s path=%s account_id=%s", method, path, account_id)
+        ident = self._identities.identity(aid)
+        nonce = await self._nonces.next_nonce(ident.signer)
+        _, full = prepare_signed_request(params, ident, self._keys.private_key(aid), nonce)
+        body = await self._send(method, f"{self._base_url}{path}?{full}")
+        log.debug("signed request method=%s path=%s account_id=%s", method, path, aid)
         return body
 
-    # --- public (unsigned) ----------------------------------------------------
+    async def _post(self, aid: str, ep: str, params: dict[str, str]) -> dict | list:
+        return await self._signed(aid, "POST", f"/fapi/v3/{ep}", params, 1)
+
+    async def _order_req(
+        self, aid: str, method: str, params: dict[str, str], is_order: bool = True
+    ) -> m.OrderDTO:
+        body = await self._signed(aid, method, "/fapi/v3/order", params, 1, is_order=is_order)
+        return m.OrderDTO.model_validate(body)
+
+    async def _list[T: BaseModel](
+        self,
+        dto: type[T],
+        aid: str,
+        ep: str,
+        params: dict[str, str],
+        weight: int,
+        err_label: str | None = None,
+    ) -> list[T]:
+        body = await self._signed(aid, "GET", f"/fapi/v3/{ep}", params, weight=weight)
+        if err_label is None:
+            return [dto.model_validate(x) for x in body]
+        err = f"invalid {err_label} response"
+        if not isinstance(body, list):
+            raise AsterError(-1000, err)
+        try:
+            return [dto.model_validate(row) for row in body]
+        except (ValidationError, ValueError):
+            raise AsterError(-1000, err) from None
+
+    async def _bool_flag(self, aid: str, ep: str, key: str, label: str, strict: bool) -> bool:
+        body = await self._signed(aid, "GET", f"/fapi/v3/{ep}", {}, 30)
+        raw = body.get(key) if isinstance(body, dict) else None
+        if strict and type(raw) is bool:
+            return raw
+        if not strict and raw is not None:
+            try:
+                return parse_strict_bool(raw)
+            except ValueError:
+                pass
+        raise ValueError(f"invalid {label} mode response")
 
     async def server_time(self) -> int:
-        body = await self._request("GET", "/fapi/v3/time", {}, weight=1)
-        return int(body["serverTime"])
+        return int((await self._request("GET", "time", {}, 1))["serverTime"])
 
-    async def exchange_info(self, force: bool = False) -> ExchangeInfo:
-        now = time.monotonic()
-        if (
-            force
-            or self._exchange_info is None
-            or now - self._exchange_info_at > self.EXCHANGE_INFO_TTL_S
-        ):
-            body = await self._request("GET", "/fapi/v3/exchangeInfo", {}, weight=1)
-            self._exchange_info = ExchangeInfo.model_validate(body)
-            self._exchange_info_at = now
-        return self._exchange_info
+    async def exchange_info(self, force: bool = False) -> m.ExchangeInfo:
+        now, info = time.monotonic(), self._exchange_info
+        if force or info is None or now - self._exchange_info_at > self.EXCHANGE_INFO_TTL_S:
+            body = await self._request("GET", "exchangeInfo", {}, 1)
+            info = m.ExchangeInfo.model_validate(body)
+            self._exchange_info, self._exchange_info_at = info, now
+        return info
 
     async def mark_prices(self, symbols: Iterable[str]) -> dict[str, Decimal]:
-        """Public mark prices for presentation quotes only.
-
-        Unsigned all-symbol read (weight 10); the caller refreshes display PnL
-        from the returned mapping and never feeds it into trading decisions.
-        Unknown symbols and unparsable prices are dropped, not defaulted.
-        """
-        wanted = {str(symbol).strip().upper() for symbol in symbols}
-        wanted.discard("")
-        if not wanted:
+        """Unsigned all-symbol mark prices for display quotes only (never trading inputs)."""
+        if not (wanted := {s for x in symbols if (s := str(x).strip().upper())}):
             return {}
-        body = await self._request("GET", "/fapi/v3/premiumIndex", {}, weight=10)
-        rows = body if isinstance(body, list) else [body]
-        prices: dict[str, Decimal] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            symbol = str(row.get("symbol") or "").strip().upper()
-            if symbol not in wanted:
-                continue
-            try:
-                price = Decimal(str(row.get("markPrice") or ""))
-            except (InvalidOperation, ValueError):
-                continue
-            if price.is_finite() and price > 0:
-                prices[symbol] = price
-        return prices
+        body = await self._request("GET", "premiumIndex", {}, 10)
+        out: dict[str, Decimal] = {}
+        for r in body if isinstance(body, list) else [body]:
+            if isinstance(r, dict):
+                sym = str(r.get("symbol") or "").strip().upper()
+                p = decimal_or_none(str(r.get("markPrice") or ""))
+                if sym in wanted and p is not None and p > 0:
+                    out[sym] = p
+        return out
 
-    # --- account reads ---------------------------------------------------------
+    async def balance(self, account_id: str) -> list[m.BalanceDTO]:
+        return await self._list(m.BalanceDTO, account_id, "balance", {}, 5)
 
-    async def balance(self, account_id: str) -> list[BalanceDTO]:
-        body = await self._signed(account_id, "GET", "/fapi/v3/balance", {}, weight=5)
-        return [BalanceDTO.model_validate(x) for x in body]
+    async def position_risk(
+        self, account_id: str, symbol: str | None = None
+    ) -> list[m.PositionDTO]:
+        p = {"symbol": symbol} if symbol else {}
+        return await self._list(m.PositionDTO, account_id, "positionRisk", p, 5)
 
-    async def position_risk(self, account_id: str, symbol: str | None = None) -> list[PositionDTO]:
-        params = {"symbol": symbol} if symbol else {}
-        body = await self._signed(account_id, "GET", "/fapi/v3/positionRisk", params, weight=5)
-        return [PositionDTO.model_validate(x) for x in body]
-
-    async def open_orders(self, account_id: str, symbol: str | None = None) -> list[OrderDTO]:
-        params = {"symbol": symbol} if symbol else {}
-        weight = 1 if symbol else 40
+    async def open_orders(self, account_id: str, symbol: str | None = None) -> list[m.OrderDTO]:
+        p, w = ({"symbol": symbol} if symbol else {}), (1 if symbol else 40)
         try:
-            body = await self._signed(
-                account_id, "GET", "/fapi/v3/openOrders", params, weight=weight
-            )
+            return await self._list(m.OrderDTO, account_id, "openOrders", p, w)
         except AsterError as exc:
-            # Aster Futures Testnet intermittently returns -1000 from
-            # openOrders while the same signed identity/nonce succeeds on
-            # balance, positionRisk and allOrders.  allOrders is an
-            # authoritative documented substitute only for a concrete symbol;
-            # never turn an unavailable all-symbol snapshot into an empty list.
-            if symbol is None or exc.code not in UNKNOWN_CODES:
+            # Aster testnet intermittently returns -1000 on openOrders; fall back per symbol.
+            if symbol is None or exc.code not in UNKNOWN_ASTER_CODES:
                 raise
-            log.warning(
-                "openOrders unavailable; using symbol-scoped allOrders account_id=%s symbol=%s",
-                account_id,
-                symbol,
-            )
-            history = await self.all_orders(account_id, symbol, limit=1000)
-            return [order for order in history if order.status in {"NEW", "PARTIALLY_FILLED"}]
-        return [OrderDTO.model_validate(x) for x in body]
+            log.warning("openOrders fallback account_id=%s symbol=%s", account_id, symbol)
+            orders = await self.all_orders(account_id, symbol)
+            return [o for o in orders if o.status in {"NEW", "PARTIALLY_FILLED"}]
 
     async def all_orders(
         self, account_id: str, symbol: str, *, limit: int = 1000
-    ) -> list[OrderDTO]:
-        """Return symbol-scoped active/canceled/filled order history.
-
-        Aster requires ``symbol`` and caps ``limit`` at 1000.  Recovery uses
-        this endpoint because the current-order view alone is not proof that a
-        response-lost MARKET never executed.
-        """
+    ) -> list[m.OrderDTO]:
         if not isinstance(symbol, str) or not symbol.strip():
             raise AsterError(-1000, "symbol is required for allOrders")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("allOrders limit must be in [1, 1000]")
-        body = await self._signed(
-            account_id,
-            "GET",
-            "/fapi/v3/allOrders",
-            {"symbol": symbol.strip(), "limit": str(limit)},
-            weight=5,
-        )
-        if not isinstance(body, list):
-            raise AsterError(-1000, "invalid allOrders response")
-        try:
-            return [OrderDTO.model_validate(row) for row in body]
-        except Exception:
-            raise AsterError(-1000, "invalid allOrders response") from None
+        p = {"symbol": symbol.strip(), "limit": str(limit)}
+        return await self._list(m.OrderDTO, account_id, "allOrders", p, 5, "allOrders")
 
     async def query_order_history(
-        self,
-        account_id: str,
-        symbol: str,
-        *,
-        orig_client_order_id: str,
-    ) -> OrderDTO | None:
-        """Find a recent order by COID in authoritative symbol history."""
+        self, account_id: str, symbol: str, *, orig_client_order_id: str
+    ) -> m.OrderDTO | None:
         orders = await self.all_orders(account_id, symbol, limit=1000)
-        matches = [order for order in orders if order.client_order_id == orig_client_order_id]
-        if not matches:
-            if len(orders) >= 1000:
-                # A full page cannot prove absence: the target order may have
-                # fallen outside the returned window on a busy account.
-                raise AsterError(-1000, "allOrders recovery window saturated")
-            return None
-        return max(matches, key=lambda order: order.update_time)
+        if matches := [o for o in orders if o.client_order_id == orig_client_order_id]:
+            return max(matches, key=lambda o: o.update_time)
+        if len(orders) >= 1000:
+            raise AsterError(-1000, "allOrders recovery window saturated")
+        return None
 
-    async def agent(self, account_id: str) -> AgentDTO:
-        """Return the Agent record belonging to the configured signer.
-
-        ``GET /fapi/v3/agent`` is a signed USER_DATA request and returns a
-        collection in the documented API.  Some deployments wrap that
-        collection in ``data``/``agents`` while a single-record response is
-        also seen in compatibility responses; accept those wire shapes but
-        expose one typed record to callers.  A record for another signer is
-        never returned.
-        """
-        body = await self._signed(account_id, "GET", "/fapi/v3/agent", {}, weight=5)
-        if isinstance(body, list):
-            records = body
-        elif isinstance(body, dict):
-            nested = body.get("data")
-            if nested is None:
-                nested = body.get("agents", body.get("agent"))
-            if isinstance(nested, list):
-                records = nested
-            elif isinstance(nested, dict):
-                records = [nested]
-            else:
-                records = [body]
-        else:
-            raise AsterError(-1000, "invalid agent response")
-
-        expected_signer = self._identities.identity(account_id).signer.lower()
-        for record in records:
-            if not isinstance(record, dict):
-                continue
-            try:
-                dto = AgentDTO.model_validate(record)
-            except Exception:
-                raise AsterError(-1000, "invalid agent response") from None
-            if dto.agent_address and dto.agent_address.strip().lower() == expected_signer:
+    async def agent(self, account_id: str) -> m.AgentDTO:
+        """Return the typed Agent record matching this account's configured signer."""
+        body = await self._signed(account_id, "GET", "/fapi/v3/agent", {}, 5)
+        expected = self._identities.identity(account_id).signer.lower()
+        for dto in reqs.iter_records(m.AgentDTO, body, ("data", "agents", "agent"), "agent", True):
+            if dto.agent_address and dto.agent_address.strip().lower() == expected:
                 return dto
         raise AsterError(-2015, "agent not found")
 
-    async def builder(self, account_id: str) -> list[BuilderDTO]:
-        """Return the typed approved-Builder records for the account identity.
+    async def builder(self, account_id: str) -> list[m.BuilderDTO]:
+        """Return all typed approved-Builder records; any malformed element fails closed."""
+        body = await self._signed(account_id, "GET", "/fapi/v3/builder", {}, 5)
+        keys = ("data", "rows", "builders", "builder")
+        return list(reqs.iter_records(m.BuilderDTO, body, keys, "builder"))
 
-        ``GET /fapi/v3/builder`` is a signed USER_DATA request returning a
-        collection.  Accept the documented list shape plus ``data``/``rows``/
-        ``builders``/``builder`` wrappers seen across deployments, but expose
-        only typed records — never raw dicts.  Selection of the record that
-        proves the current Builder authorization belongs to the attestation
-        validator, not to transport: every well-formed record is returned.
-        A malformed critical record fails the whole read closed.
-        """
-        body = await self._signed(account_id, "GET", "/fapi/v3/builder", {}, weight=5)
-        if isinstance(body, list):
-            records = body
-        elif isinstance(body, dict):
-            nested: object = body.get("data")
-            if nested is None:
-                nested = body.get("rows", body.get("builders", body.get("builder")))
-            if isinstance(nested, list):
-                records = nested
-            elif isinstance(nested, dict):
-                records = [nested]
-            else:
-                records = [body]
-        else:
-            raise AsterError(-1000, "invalid builder response")
-
-        result: list[BuilderDTO] = []
-        for record in records:
-            if not isinstance(record, dict):
-                raise AsterError(-1000, "invalid builder response")
-            try:
-                result.append(BuilderDTO.model_validate(record))
-            except Exception:
-                raise AsterError(-1000, "invalid builder response") from None
-        return result
-
-    async def leverage_bracket(self, account_id: str, symbol: str) -> LeverageBracketResponse:
-        """Read and normalize the symbol-specific leverage brackets.
-
-        The documented shape is an object, while the connected Aster testnet
-        currently returns a one-element list for the same symbol query.  Both
-        wire shapes are accepted, but the returned value is always typed and
-        tied to the requested symbol.
-        """
-        if not isinstance(symbol, str) or not symbol.strip():
+    async def leverage_bracket(self, account_id: str, symbol: str) -> m.LeverageBracketResponse:
+        if not isinstance(symbol, str) or not (sym := symbol.strip()):
             raise AsterError(-1000, "symbol is required for leverage bracket")
-        requested = symbol.strip()
-        body = await self._signed(
-            account_id,
-            "GET",
-            "/fapi/v3/leverageBracket",
-            {"symbol": requested},
-            weight=1,
-        )
-        records: list[dict]
-        if isinstance(body, dict):
-            records = [body]
-        elif isinstance(body, list):
-            if not all(isinstance(item, dict) for item in body):
-                raise AsterError(-1000, "invalid leverage bracket response")
-            records = body
-        else:
-            raise AsterError(-1000, "invalid leverage bracket response")
-        if not records:
-            raise AsterError(-1000, "empty leverage bracket response")
-        try:
-            parsed = [LeverageBracketResponse.model_validate(record) for record in records]
-        except Exception:
-            raise AsterError(-1000, "invalid leverage bracket response") from None
-        for result in parsed:
-            if result.symbol == requested:
-                return result
+        body = await self._signed(account_id, "GET", "/fapi/v3/leverageBracket", {"symbol": sym}, 1)
+        # Aster testnet returns a 1-element list where docs show a single object.
+        dto, empty = m.LeverageBracketResponse, "empty leverage bracket response"
+        for res in reqs.iter_records(dto, body, (), "leverage bracket", False, empty):
+            if res.symbol == sym:
+                return res
         raise AsterError(-1000, "leverage bracket symbol mismatch")
 
     async def query_order(
@@ -510,19 +234,14 @@ class AsterClient:
         *,
         orig_client_order_id: str | None = None,
         order_id: int | None = None,
-    ) -> OrderDTO | None:
-        params: dict[str, str] = {"symbol": symbol}
-        if orig_client_order_id is not None:
-            params["origClientOrderId"] = orig_client_order_id
-        elif order_id is not None:
-            params["orderId"] = str(order_id)
+    ) -> m.OrderDTO | None:
         try:
-            body = await self._signed(account_id, "GET", "/fapi/v3/order", params, weight=1)
+            p = reqs.order_id_params(symbol, orig_client_order_id, order_id)
+            return await self._order_req(account_id, "GET", p, False)
         except AsterError as exc:
             if exc.code == -2013:
                 return None
             raise
-        return OrderDTO.model_validate(body)
 
     async def user_trades(
         self,
@@ -533,28 +252,12 @@ class AsterClient:
         end_time: int | None = None,
         from_id: int | None = None,
         limit: int = 1000,
-    ) -> list[UserTradeDTO]:
-        """One page only. A full page never proves complete history."""
-        params = _history_params(start_time, end_time, limit)
-        if not symbol:
-            raise ValueError("history symbol required")
-        params["symbol"] = symbol
-        if from_id is not None:
-            if start_time is not None or end_time is not None:
-                raise ValueError("fromId cannot be combined with time bounds")
-            if type(from_id) is not int or from_id < 0:
-                raise ValueError("invalid fromId")
-            params["fromId"] = str(from_id)
-        body = await self._signed(account_id, "GET", "/fapi/v3/userTrades", params, weight=5)
-        try:
-            if not isinstance(body, list):
-                raise ValueError("expected list")
-            rows = [UserTradeDTO.model_validate(row) for row in body]
-            if any(row.symbol != symbol for row in rows):
-                raise ValueError("symbol mismatch")
-            return rows
-        except (ValidationError, ValueError):
-            raise AsterError(-1000, "invalid user trades response") from None
+    ) -> list[m.UserTradeDTO]:
+        p = reqs.history_params(start_time, end_time, limit, symbol, True, from_id)
+        rows = await self._list(m.UserTradeDTO, account_id, "userTrades", p, 5, "user trades")
+        if any(row.symbol != symbol for row in rows):
+            raise AsterError(-1000, "invalid user trades response")
+        return rows
 
     async def income_history(
         self,
@@ -565,62 +268,20 @@ class AsterClient:
         symbol: str | None = None,
         income_type: str | None = None,
         limit: int = 1000,
-    ) -> list[IncomeDTO]:
-        """Bounded inclusive window; saturated windows require subdivision."""
-        params = _history_params(start_time, end_time, limit)
-        if symbol is not None:
-            params["symbol"] = symbol
-        if income_type is not None:
-            params["incomeType"] = income_type
-        body = await self._signed(account_id, "GET", "/fapi/v3/income", params, weight=30)
-        try:
-            if not isinstance(body, list):
-                raise ValueError("expected list")
-            rows = [IncomeDTO.model_validate(row) for row in body]
-            if any(
-                (symbol is not None and row.symbol != symbol)
-                or (income_type is not None and row.income_type != income_type)
-                for row in rows
-            ):
-                raise ValueError("history filter mismatch")
-            return rows
-        except (ValidationError, ValueError):
-            raise AsterError(-1000, "invalid income history response") from None
+    ) -> list[m.IncomeDTO]:
+        p = reqs.history_params(start_time, end_time, limit, symbol, False, None, income_type)
+        rows = await self._list(m.IncomeDTO, account_id, "income", p, 30, "income history")
+        bad_sym = symbol is not None and any(r.symbol != symbol for r in rows)
+        bad_typ = income_type is not None and any(r.income_type != income_type for r in rows)
+        if bad_sym or bad_typ:
+            raise AsterError(-1000, "invalid income history response")
+        return rows
 
-    # --- trading writes ----------------------------------------------------------
-
-    async def place_order(self, account_id: str, req: PlaceOrderRequest) -> OrderDTO:
+    async def place_order(self, account_id: str, req: PlaceOrderRequest) -> m.OrderDTO:
         if self._dry_run:
-            log.info(
-                "DRY-RUN place_order account_id=%s symbol=%s side=%s type=%s",
-                account_id,
-                req.symbol,
-                req.side.value,
-                req.type,
-            )
-            return OrderDTO(
-                orderId=0,
-                clientOrderId=req.new_client_order_id,
-                symbol=req.symbol,
-                side=req.side,
-                type=req.type,
-                status="DRY_RUN",
-                origQty=req.quantity if req.quantity is not None else Decimal(0),
-                executedQty=Decimal(0),
-                avgPrice=Decimal(0),
-                price=req.price if req.price is not None else Decimal(0),
-                stopPrice=req.stop_price if req.stop_price is not None else Decimal(0),
-                reduceOnly=req.reduce_only,
-                closePosition=req.close_position,
-                positionSide=req.position_side,
-                workingType=req.working_type or "MARK_PRICE",
-                timeInForce="GTC",
-                updateTime=0,
-            )
-        body = await self._signed(
-            account_id, "POST", "/fapi/v3/order", req.to_params(), weight=1, is_order=True
-        )
-        return OrderDTO.model_validate(body)
+            log.info("DRY-RUN place_order %s %s %s", account_id, req.symbol, req.type)
+            return reqs.order_dto_from_request(req.symbol, req.new_client_order_id, req)
+        return await self._order_req(account_id, "POST", req.to_params())
 
     async def cancel_order(
         self,
@@ -629,124 +290,44 @@ class AsterClient:
         *,
         orig_client_order_id: str | None = None,
         order_id: int | None = None,
-    ) -> OrderDTO:
+    ) -> m.OrderDTO:
         if self._dry_run:
-            return OrderDTO(
-                orderId=0,
-                clientOrderId=orig_client_order_id or "",
-                symbol=symbol,
-                side=Side.BUY,
-                type="CANCELED_DRY_RUN",
-                status="DRY_RUN",
-                origQty=Decimal(0),
-                executedQty=Decimal(0),
-                avgPrice=Decimal(0),
-                price=Decimal(0),
-                stopPrice=Decimal(0),
-                reduceOnly=False,
-                closePosition=False,
-                positionSide=PosSide.BOTH,
-                workingType="MARK_PRICE",
-                timeInForce="GTC",
-                updateTime=0,
-            )
-        params: dict[str, str] = {"symbol": symbol}
-        if orig_client_order_id is not None:
-            params["origClientOrderId"] = orig_client_order_id
-        elif order_id is not None:
-            params["orderId"] = str(order_id)
-        body = await self._signed(
-            account_id, "DELETE", "/fapi/v3/order", params, weight=1, is_order=True
-        )
-        return OrderDTO.model_validate(body)
+            return reqs.order_dto_from_request(symbol, orig_client_order_id or "")
+        p = reqs.order_id_params(symbol, orig_client_order_id, order_id)
+        return await self._order_req(account_id, "DELETE", p)
 
     async def set_leverage(self, account_id: str, symbol: str, leverage: int) -> None:
-        await self._signed(
-            account_id,
-            "POST",
-            "/fapi/v3/leverage",
-            {"symbol": symbol, "leverage": str(leverage)},
-            weight=1,
-        )
+        await self._post(account_id, "leverage", {"symbol": symbol, "leverage": str(leverage)})
 
     async def set_margin_type(self, account_id: str, symbol: str, margin_type: str) -> None:
-        normalized = normalize_margin_type(margin_type)
-        if normalized is None:
+        if (norm := normalize_margin_type(margin_type)) is None:
             raise ValueError("margin_type must be CROSSED or ISOLATED")
         try:
-            await self._signed(
-                account_id,
-                "POST",
-                "/fapi/v3/marginType",
-                {"symbol": symbol, "marginType": normalized},
-                weight=1,
-            )
+            await self._post(account_id, "marginType", {"symbol": symbol, "marginType": norm})
         except AsterError as exc:
-            if exc.code == -4046:  # authoritative "no need to change"
-                return
-            raise
+            if exc.code != -4046:  # Aster "no need to change margin type"
+                raise
 
     async def get_multi_assets_mode(self, account_id: str) -> bool:
-        body = await self._signed(account_id, "GET", "/fapi/v3/multiAssetsMargin", {}, weight=30)
-        value = body["multiAssetsMargin"]
-        if type(value) is not bool:
-            raise ValueError("invalid multi-assets mode response")
-        return value
+        k = "multiAssetsMargin"
+        return await self._bool_flag(account_id, k, k, "multi-assets", True)
 
     async def set_multi_assets_mode(self, account_id: str, enabled: bool) -> None:
-        await self._signed(
-            account_id,
-            "POST",
-            "/fapi/v3/multiAssetsMargin",
-            {"multiAssetsMargin": "true" if enabled else "false"},
-            weight=1,
-        )
+        p = {"multiAssetsMargin": str(enabled).lower()}
+        await self._post(account_id, "multiAssetsMargin", p)
 
     async def get_position_mode(self, account_id: str) -> bool:
-        body = await self._signed(account_id, "GET", "/fapi/v3/positionSide/dual", {}, weight=30)
-        return bool(body["dualSidePosition"])
+        ep, key = "positionSide/dual", "dualSidePosition"
+        return await self._bool_flag(account_id, ep, key, "position", False)
 
     async def set_position_mode(self, account_id: str, dual: bool) -> None:
-        await self._signed(
-            account_id,
-            "POST",
-            "/fapi/v3/positionSide/dual",
-            {"dualSidePosition": "true" if dual else "false"},
-            weight=1,
-        )
-
-    # --- user-data stream listenKey ---------------------------------------------
+        await self._post(account_id, "positionSide/dual", {"dualSidePosition": str(dual).lower()})
 
     async def start_listen_key(self, account_id: str) -> str:
-        body = await self._signed(account_id, "POST", "/fapi/v3/listenKey", {}, weight=1)
-        return str(body["listenKey"])
+        return str((await self._post(account_id, "listenKey", {}))["listenKey"])
 
     async def keepalive_listen_key(self, account_id: str) -> None:
-        await self._signed(account_id, "PUT", "/fapi/v3/listenKey", {}, weight=1)
+        await self._signed(account_id, "PUT", "/fapi/v3/listenKey", {}, 1)
 
     async def close_listen_key(self, account_id: str) -> None:
-        await self._signed(account_id, "DELETE", "/fapi/v3/listenKey", {}, weight=1)
-
-
-def _history_params(start: int | None, end: int | None, limit: int) -> dict[str, str]:
-    if type(limit) is not int or not 1 <= limit <= 1000:
-        raise ValueError("history limit must be between 1 and 1000")
-    params = {"limit": str(limit)}
-    for name, value in (("startTime", start), ("endTime", end)):
-        if value is not None:
-            if type(value) is not int or value < 0:
-                raise ValueError("invalid history time")
-            params[name] = str(value)
-    if start is not None and end is not None and not 0 <= end - start <= 7 * 86400000:
-        raise ValueError("history window must be ordered and at most seven days")
-    return params
-
-
-def _safe_json(resp: httpx.Response) -> dict | list:
-    try:
-        body = resp.json()
-    except ValueError:
-        raise AsterError(
-            0, f"non-json response (http {resp.status_code}): {resp.text[:200]}", resp.status_code
-        ) from None
-    return body
+        await self._signed(account_id, "DELETE", "/fapi/v3/listenKey", {}, 1)

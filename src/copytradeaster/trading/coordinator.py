@@ -1,113 +1,42 @@
-"""Coordinator: master deltas -> per-follower target states -> plans -> executor.
-
-Fan-out is concurrent and isolated: one follower's error never blocks the rest;
-3 consecutive follower errors raise the app-level degraded flag.
-
-State-based reconciliation contract:
-- Snapshot reads live in ``trading/snapshot_reader.py``;
-- External close latch / own-protective provenance live in ``trading/external_close.py``;
-- Desired target sizing & risk guards live in ``trading/target_builder.py``;
-- Plan context binding, ref persistence & post-fill safety live in ``trading/post_execution.py``.
-"""
+"""Coordinator: master deltas to per-follower targets, execution plans, and isolated fan-out."""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import inspect
-import json
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Any
 
 from copytradeaster.aster.trading_api import AsterClient
-from copytradeaster.domain.models import (
-    AccountState,
-    ActionKind,
-    ExecutionAction,
-    ExecutionPlan,
-    PositionKey,
-    PositionState,
-    RiskPolicy,
-    SkipReason,
-    TargetPosition,
-    TargetState,
-)
-from copytradeaster.logging_utils import error_category, get_logger, safe_fragment
+from copytradeaster.domain import models as dm
+from copytradeaster.logging_utils import get_logger
 from copytradeaster.master.projector import MasterDelta, MasterState
-from copytradeaster.notifications.formatter import format_skip_reason
-from copytradeaster.notifications.models import NotificationEvent, NotificationSeverity
-from copytradeaster.notifications.protocol import (
-    NotificationCallback,
-    Notifier,
-    as_notifier,
-)
-from copytradeaster.storage.repositories import (
-    CopyTradeRepo,
-    OrderLinkRepo,
-    SettingsRepo,
-    SyncBasisRepo,
-)
+from copytradeaster.notifications.protocol import NotificationCallback, Notifier, as_notifier
+from copytradeaster.storage import repositories as sr
+from copytradeaster.trading import coordinator_gates as _cg
+from copytradeaster.trading import coordinator_notify as _cn
+from copytradeaster.trading import post_execution as _pe
+from copytradeaster.trading import snapshot_reader as _sr
+from copytradeaster.trading import target_builder as _tb
 from copytradeaster.trading.executor import Executor
-from copytradeaster.trading.external_close import (
-    close_covers_qty,
-    ended_by_own_protective,
-    external_close_block_reason,
-    observe_external_follower_closes,
-    own_protective_filled,
-)
 from copytradeaster.trading.leverage import LeverageManager
 from copytradeaster.trading.planner import build_plan
-from copytradeaster.trading.post_execution import (
-    action_actual_drifted,
-    bind_plan_context,
-    canonical_target,
-    persist_refs,
-    post_execution_converge,
-    targets_at_actual_qty,
-)
 from copytradeaster.trading.registry import FollowerRegistry
-from copytradeaster.trading.snapshot_reader import (
-    SCOPED_OPEN_ORDERS_LIMIT,
-    STOP_TYPES,
-    TP_TYPES,
-    as_protective,
-    bot_owned,
-    pick_with_extras,
-    read_follower_snapshot,
-)
-from copytradeaster.trading.target_builder import (
-    LIQUIDATION_MMR_CUSHION,
-    SkipRecord,
-    TargetBuildContext,
-    apply_operator_cap,
-    build_targets,
-    effective_stop,
-    entry_leverage_for_stop,
-    filters_for,
-    liquidation_violated,
-    stop_usable,
-    target_stop_for_existing,
-)
 
 log = get_logger(__name__)
-
-POSTFILL_RECOMPUTE_DEBOUNCE_S = 2.0
-POSTFILL_STATE_MAX_AGE_S = 10.0
-DELTA_FANOUT_CONCURRENCY = 12
-NOTIFICATION_KEY_CACHE_MAX = 4096
-
-# Backward-compatible private aliases.
-_safe_fragment = safe_fragment
-_error_category = error_category
-_canonical_target = canonical_target
-_filters_for = filters_for
-_bot_owned = bot_owned
-_as_protective = as_protective
-_pick_with_extras = pick_with_extras
+POSTFILL_RECOMPUTE_DEBOUNCE_S, POSTFILL_STATE_MAX_AGE_S, DELTA_FANOUT_CONCURRENCY = 2.0, 10.0, 12
+NOTIFICATION_KEY_CACHE_MAX = _cn.NOTIFICATION_KEY_CACHE_MAX
+SCOPED_OPEN_ORDERS_LIMIT, STOP_TYPES, TP_TYPES = (
+    _sr.SCOPED_OPEN_ORDERS_LIMIT,
+    _sr.STOP_TYPES,
+    _sr.TP_TYPES,
+)
+LIQUIDATION_MMR_CUSHION, SkipRecord = _tb.LIQUIDATION_MMR_CUSHION, _tb.SkipRecord
+_FILL_KINDS = (dm.ActionKind.MARKET_OPEN, dm.ActionKind.MARKET_CLOSE)
 
 
 @dataclass(slots=True)
@@ -115,332 +44,94 @@ class FollowerRuntime:
     account_id: str
     client: AsterClient
     identity: object
-    lock: asyncio.Lock = None  # type: ignore[assignment]
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     execution_mode: str = "REAL"
 
-    def __post_init__(self) -> None:
-        if self.lock is None:
-            self.lock = asyncio.Lock()
 
+class Coordinator(_cg.CoordinatorGatesMixin):
+    """Fans out master deltas to followers under bounded concurrency and isolated locks."""
 
-class Coordinator:
     def __init__(
         self,
         followers: list[FollowerRuntime] | FollowerRegistry,
-        settings: SettingsRepo,
+        settings: sr.SettingsRepo,
         executor: Executor,
-        trades: CopyTradeRepo,
-        links: OrderLinkRepo,
-        filters_provider: Callable[[], dict[str, object]],
-        app_flags: SettingsRepo,
+        trades: sr.CopyTradeRepo,
+        links: sr.OrderLinkRepo,
+        filters_provider: Callable[[], dict[str, Any]],
+        app_flags: sr.SettingsRepo,
         symbol_whitelist: list[str],
         fee_buffer_pct: Decimal,
         working_type: str,
         on_notify: Callable[[str], Awaitable[None]] | None = None,
         stale_master_ms: int = 5000,
         notifier: Notifier | NotificationCallback | None = None,
-        basis: SyncBasisRepo | None = None,
+        basis: sr.SyncBasisRepo | None = None,
         snapshot_symbols: set[str] | None = None,
         leverage: LeverageManager | None = None,
         entry_admission: Callable[[], bool] | None = None,
         operator_max_leverage: int | None = None,
         liquidation_buffer_pct: Decimal | str | int = Decimal("0.005"),
         max_total_risk_pct: Decimal | None = None,
-        snapshot_observer: Callable[[AccountState], None] | None = None,
+        snapshot_observer: Callable[[dm.AccountState], None] | None = None,
     ) -> None:
-        self._registry = (
-            followers if isinstance(followers, FollowerRegistry) else FollowerRegistry(followers)
-        )
-        self._settings = settings
-        self._executor = executor
-        self._trades = trades
-        self._links = links
-        self._filters_provider = filters_provider
-        self._app_flags = app_flags
-        self._whitelist = set(symbol_whitelist)
-        self._fee_buffer = fee_buffer_pct
-        self._working_type = working_type
-        self._on_notify = on_notify
-        self._notifier = as_notifier(notifier) if notifier is not None else None
-        self._on_notify_accepts_event = self._callback_accepts_event(on_notify)
-        self._stale_master_ms = stale_master_ms
-        self._error_streaks: dict[str, int] = {}
-        self._error_incidents: dict[str, int] = {}
-        self._basis = basis
-        self._snapshot_symbols = snapshot_symbols
-        self._snapshot_scope: ContextVar = ContextVar("snapshot_scope", default=snapshot_symbols)
-        self._last_master_state: MasterState | None = None
-        self._last_master_state_at: float = 0.0
-        self._max_total_risk_pct = max_total_risk_pct
-        self._snapshot_observer = snapshot_observer
-        self._last_postfill_recompute: dict[str, float] = {}
-        self._postfill_tasks: set[asyncio.Task] = set()
-        self._postfill_admission_lock = asyncio.Lock()
-        self._postfill_admission_open = True
-        self._generation_admission_lock = asyncio.Lock()
-        self._generation_idle = asyncio.Event()
-        self._generation_idle.set()
-        self._generation_admission_open = True
-        self._active_generations = 0
-        self._notification_keys_seen: set[str] = set()
-        self._entry_skipped_hook: Callable[[str, str, str, str, str], Awaitable[None]] | None = None
-        self._leverage = leverage
         if operator_max_leverage is not None and operator_max_leverage <= 0:
             raise ValueError("operator_max_leverage must be positive")
-        self._operator_max_leverage = operator_max_leverage
-        buffer = (
-            liquidation_buffer_pct
-            if isinstance(liquidation_buffer_pct, Decimal)
-            else Decimal(str(liquidation_buffer_pct))
-        )
-        if not Decimal(0) <= buffer < Decimal(1):
+        buf = Decimal(str(liquidation_buffer_pct))
+        if not Decimal(0) <= buf < Decimal(1):
             raise ValueError("liquidation_buffer_pct must be in [0, 1)")
-        self._liquidation_buffer_pct = buffer
-        self._entry_admission = entry_admission or (lambda: True)
-        self._notification_key_order: deque[str] = deque()
+        s = self
+        s._registry = (
+            followers if isinstance(followers, FollowerRegistry) else FollowerRegistry(followers)
+        )
+        s._settings, s._executor, s._trades, s._links = settings, executor, trades, links
+        s._filters_provider, s._app_flags = filters_provider, app_flags
+        s._whitelist, s._fee_buffer, s._working_type = (
+            set(symbol_whitelist),
+            fee_buffer_pct,
+            working_type,
+        )
+        s._on_notify = on_notify
+        s._notifier = as_notifier(notifier) if notifier is not None else None
+        s._on_notify_accepts_event = _cn.callback_accepts_event(on_notify)
+        s._stale_master_ms, s._basis, s._snapshot_symbols = stale_master_ms, basis, snapshot_symbols
+        s._snapshot_scope: ContextVar = ContextVar("snapshot_scope", default=snapshot_symbols)
+        s._error_streaks, s._error_incidents = {}, {}
+        s._last_master_state, s._last_master_state_at = None, 0.0
+        s._max_total_risk_pct, s._snapshot_observer = max_total_risk_pct, snapshot_observer
+        s._last_postfill_recompute, s._postfill_tasks = {}, set()
+        s._postfill_admission_lock, s._postfill_admission_open = asyncio.Lock(), True
+        s._gen_lock()
+        s._notification_keys_seen, s._notification_key_order = set(), deque()
+        s._entry_skipped_hook = None
+        s._leverage, s._operator_max_leverage = leverage, operator_max_leverage
+        s._liquidation_buffer_pct, s._entry_admission = buf, entry_admission or (lambda: True)
 
-    def set_entry_skipped_hook(
-        self,
-        hook: Callable[[str, str, str, str, str], Awaitable[None]] | None,
-    ) -> None:
-        """Wire the durable ENTRY_SKIPPED feed writer (composition root only)."""
+    _post_execution_converge = _pe.post_execution_converge
+    _notify = _cn.emit_notification
+    targets_for = _tb.build_targets_for_coordinator
+
+    def set_entry_skipped_hook(self, hook: Callable[..., Awaitable[None]] | None) -> None:
         self._entry_skipped_hook = hook
 
-    @staticmethod
-    def _callback_accepts_event(callback: Callable[..., Awaitable[None]] | None) -> bool:
-        if callback is None or hasattr(callback, "emit"):
-            return callback is not None
-        try:
-            parameters = list(inspect.signature(callback).parameters.values())
-        except (TypeError, ValueError):
-            return False
-        if any(parameter.kind == inspect.Parameter.VAR_POSITIONAL for parameter in parameters):
-            return True
-        positional = [
-            parameter
-            for parameter in parameters
-            if parameter.kind
-            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if not positional:
-            return False
-        parameter = positional[0]
-        annotation = parameter.annotation
-        return (
-            parameter.name in {"event", "notification", "notification_event"}
-            or annotation is NotificationEvent
-            or str(annotation).endswith("NotificationEvent")
-        )
-
     def _delta_snapshot_scope(self, delta: MasterDelta) -> set[str] | None:
-        """Compute scoped openOrders symbols for a WS delta hot path."""
-        symbols: set[str] = set()
+        default = set(self._snapshot_symbols) if self._snapshot_symbols else None
+        syms: set[str] = set()
         for item in getattr(delta, "changed_symbols", ()) or ():
-            raw = item.symbol if isinstance(item, PositionKey) else str(item or "")
-            normalized = raw.strip().upper()
-            if normalized == "*":
-                return set(self._snapshot_symbols) if self._snapshot_symbols else None
-            if normalized:
-                symbols.add(normalized)
-        if symbols:
-            return symbols
-        return set(self._snapshot_symbols) if self._snapshot_symbols else None
-
-    async def on_master_delta(self, delta: MasterDelta) -> None:
-        self._last_master_state = delta.state
-        self._last_master_state_at = time.monotonic()
-        if not await self._enter_generation():
-            return
-        followers = self._registry.snapshot()
-        semaphore = asyncio.Semaphore(DELTA_FANOUT_CONCURRENCY)
-        token = self._snapshot_scope.set(self._delta_snapshot_scope(delta))
-        try:
-            master_fresh = self._state_fresh(delta.state)
-            shared_trade_cache: dict[PositionKey, int | None] = {}
-
-            async def _bounded_recompute(fr: FollowerRuntime) -> int:
-                async with semaphore:
-                    return await self._recompute_follower(
-                        fr,
-                        delta,
-                        master_fresh=master_fresh,
-                        active_trade_cache=shared_trade_cache,
-                    )
-
-            results = await asyncio.gather(
-                *(_bounded_recompute(fr) for fr in followers),
-                return_exceptions=True,
-            )
-            for fr, result in zip(followers, results, strict=True):
-                if isinstance(result, Exception):
-                    await self._handle_recompute_failure(fr, result)
-                else:
-                    self._error_streaks[fr.account_id] = 0
-        finally:
-            self._snapshot_scope.reset(token)
-            await self._leave_generation()
-
-    async def _handle_recompute_failure(self, fr: FollowerRuntime, exc: Exception) -> None:
-        streak = self._error_streaks.get(fr.account_id, 0) + 1
-        self._error_streaks[fr.account_id] = streak
-        category = error_category(exc)
-        log.error("follower %s recompute failed (%d): %s", fr.account_id, streak, category)
-        if streak >= 3:
-            await self._app_flags.set_flag("degraded", f"{fr.account_id}:recompute:{category}")
-        if streak not in (1, 3):
-            return
-        safe_account = safe_fragment(fr.account_id)
-        if streak == 1:
-            incident = self._error_incidents.get(fr.account_id, 0) + 1
-            self._error_incidents[fr.account_id] = incident
-        else:
-            incident = self._error_incidents.get(fr.account_id, 1)
-        await self._notify(
-            (
-                f"Сверка follower {safe_account} не выполнена "
-                f"(категория: {category}, инцидент {incident}, streak {streak})."
-            ),
-            event_key=(
-                f"degraded:recompute:{safe_account}:incident-{incident}:streak-{streak}:{category}"
-            ),
-            account_id=fr.account_id,
-            kind="follower.recompute_failed",
-            severity=NotificationSeverity.WARN,
-        )
-
-    async def on_command_confirmed(self, account_id: str, action: ExecutionAction) -> None:
-        """Post-fill safety net: re-run the affected follower asynchronously after fills."""
-        if action.kind not in (ActionKind.MARKET_OPEN, ActionKind.MARKET_CLOSE):
-            return
-        now = time.monotonic()
-        last = self._last_postfill_recompute.get(account_id, 0.0)
-        if now - last < POSTFILL_RECOMPUTE_DEBOUNCE_S:
-            return
-        self._last_postfill_recompute[account_id] = now
-        fr = self._registry.get(account_id)
-        state = self._last_master_state
-        captured_at = self._last_master_state_at
-        if fr is None or state is None:
-            return
-        if time.monotonic() - captured_at > POSTFILL_STATE_MAX_AGE_S:
-            log.info(
-                "post-fill recompute skipped for %s: cached master state is stale",
-                safe_fragment(account_id),
-            )
-            return
-        async with self._postfill_admission_lock:
-            if not self._postfill_admission_open:
-                return
-            task = asyncio.create_task(self._postfill_recompute(fr, state, symbol=action.symbol))
-            self._postfill_tasks.add(task)
-            task.add_done_callback(self._postfill_tasks.discard)
-
-    async def _postfill_recompute(
-        self, fr: FollowerRuntime, state: MasterState, *, symbol: str | None = None
-    ) -> None:
-        normalized = str(symbol or "").strip().upper()
-        scope = (
-            {normalized}
-            if normalized
-            else (set(self._snapshot_symbols) if self._snapshot_symbols else None)
-        )
-        token = self._snapshot_scope.set(scope)
-        try:
-            await self._executor.wait_until_idle(fr.account_id)
-            await self._recompute_follower(
-                fr,
-                MasterDelta(frozenset({normalized} if normalized else {"*"}), state),
-                use_latest_master=True,
-            )
-        except Exception as exc:  # noqa: BLE001 - notification path must not raise
-            log.warning(
-                "post-fill recompute failed for %s: %s",
-                safe_fragment(fr.account_id),
-                error_category(exc),
-            )
-        finally:
-            self._snapshot_scope.reset(token)
-
-    # --- admission barriers -----------------------------------------------------
-
-    def _ensure_generation_state(self) -> asyncio.Lock:
-        lock = getattr(self, "_generation_admission_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._generation_admission_lock = lock
-            self._generation_idle = asyncio.Event()
-            self._generation_idle.set()
-            self._generation_admission_open = True
-            self._active_generations = 0
-        return lock
-
-    async def close_postfill_admission(self) -> None:
-        lock = getattr(self, "_postfill_admission_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._postfill_admission_lock = lock
-        async with lock:
-            self._postfill_admission_open = False
-
-    async def open_postfill_admission(self) -> None:
-        lock = getattr(self, "_postfill_admission_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._postfill_admission_lock = lock
-        async with lock:
-            self._postfill_admission_open = True
-
-    async def close_generation_admission(self, timeout_s: float = 5.0) -> None:
-        if timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
-        lock = self._ensure_generation_state()
-        async with lock:
-            self._generation_admission_open = False
-            if self._active_generations == 0:
-                self._generation_idle.set()
-            idle = self._generation_idle
-        await asyncio.wait_for(idle.wait(), timeout=timeout_s)
-
-    async def open_generation_admission(self) -> None:
-        lock = self._ensure_generation_state()
-        async with lock:
-            self._generation_admission_open = True
-
-    async def pause_barrier(self, timeout_s: float = 5.0) -> None:
-        await self._app_flags.set_flag("allow_new_entries", "false")
-        await self.close_generation_admission(timeout_s=timeout_s)
-
-    async def resume_after_pause(self) -> None:
-        await self._app_flags.set_flag("allow_new_entries", "true")
-        await self.open_generation_admission()
-
-    async def _enter_generation(self) -> bool:
-        lock = self._ensure_generation_state()
-        async with lock:
-            if not self._generation_admission_open:
-                return False
-            self._active_generations += 1
-            self._generation_idle.clear()
-            return True
-
-    async def _leave_generation(self) -> None:
-        lock = getattr(self, "_generation_admission_lock", None)
-        if lock is None:
-            return
-        async with lock:
-            self._active_generations -= 1
-            if self._active_generations <= 0:
-                self._active_generations = 0
-                self._generation_idle.set()
-
-    # --- follower recompute -----------------------------------------------------
+            raw = item.symbol if isinstance(item, dm.PositionKey) else str(item or "")
+            if (norm := raw.strip().upper()) == "*":
+                return default
+            if norm:
+                syms.add(norm)
+        return syms or default
 
     def _state_fresh(self, master: MasterState) -> bool:
-        if master.event_time <= 0:
-            return True
-        return (time.time() * 1000 - master.event_time) <= self._stale_master_ms
+        return (
+            master.event_time <= 0
+            or time.time() * 1000 - master.event_time <= self._stale_master_ms
+        )
 
-    async def _entries_allowed(self, policy: RiskPolicy) -> bool:
+    async def _entries_allowed(self, policy: dm.RiskPolicy) -> bool:
         if not policy.allow_new_entries:
             return False
         try:
@@ -448,15 +139,41 @@ class Coordinator:
                 return False
         except Exception:
             return False
-        get_flags = getattr(self._app_flags, "get_flags", None)
-        if callable(get_flags):
-            flags = await get_flags(("allow_new_entries", "emergency_active"))
-            flag = flags.get("allow_new_entries")
-            emergency = flags.get("emergency_active")
-        else:
-            flag = await self._app_flags.get_flag("allow_new_entries")
-            emergency = await self._app_flags.get_flag("emergency_active")
-        return flag != "false" and emergency != "true"
+        if callable(get_flags := getattr(self._app_flags, "get_flags", None)):
+            f = await get_flags(("allow_new_entries", "emergency_active"))
+            return f.get("allow_new_entries") != "false" and f.get("emergency_active") != "true"
+        a = await self._app_flags.get_flag("allow_new_entries") != "false"
+        return a and await self._app_flags.get_flag("emergency_active") != "true"
+
+    async def on_master_delta(self, delta: MasterDelta) -> None:
+        self._last_master_state, self._last_master_state_at = delta.state, time.monotonic()
+        if not await self._enter_generation():
+            return
+        followers, sem = self._registry.snapshot(), asyncio.Semaphore(DELTA_FANOUT_CONCURRENCY)
+        token = self._snapshot_scope.set(self._delta_snapshot_scope(delta))
+        try:
+            fresh, cache = self._state_fresh(delta.state), {}
+
+            async def _run(fr: FollowerRuntime) -> int:
+                async with sem:
+                    return await self._recompute_follower(
+                        fr, delta, master_fresh=fresh, active_trade_cache=cache
+                    )
+
+            outcomes = await asyncio.gather(*(_run(f) for f in followers), return_exceptions=True)
+            for fr, res in zip(followers, outcomes, strict=True):
+                if isinstance(res, Exception):
+                    await _cn.handle_recompute_failure(self, fr, res)
+                else:
+                    self._error_streaks[fr.account_id] = 0
+        finally:
+            self._snapshot_scope.reset(token)
+            await self._leave_generation()
+
+    async def on_command_confirmed(self, account_id: str, action: dm.ExecutionAction) -> None:
+        await self._schedule_postfill(
+            account_id, action, POSTFILL_RECOMPUTE_DEBOUNCE_S, POSTFILL_STATE_MAX_AGE_S
+        )
 
     async def _recompute_follower(
         self,
@@ -465,29 +182,18 @@ class Coordinator:
         *,
         master_fresh: bool | None = None,
         use_latest_master: bool = False,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
+        active_trade_cache: dict[dm.PositionKey, int | None] | None = None,
     ) -> int:
         async with fr.lock, self._executor.mutation_context(fr.account_id):
             await self._executor.resolve_in_flight(fr.account_id, client=fr.client)
             if use_latest_master:
-                latest = self._last_master_state
-                latest_at = self._last_master_state_at
-                if latest is None:
-                    return 0
-                if time.monotonic() - latest_at > POSTFILL_STATE_MAX_AGE_S:
-                    log.info(
-                        "post-fill recompute skipped for %s: cached master state aged out",
-                        safe_fragment(fr.account_id),
-                    )
+                latest, age = self._last_master_state, time.monotonic() - self._last_master_state_at
+                if latest is None or age > POSTFILL_STATE_MAX_AGE_S:
                     return 0
                 delta = MasterDelta(frozenset({"*"}), latest)
-                master_fresh = None
-                active_trade_cache = None
+                master_fresh = active_trade_cache = None
             return await self._recompute_follower_locked(
-                fr,
-                delta,
-                master_fresh=master_fresh,
-                active_trade_cache=active_trade_cache,
+                fr, delta, master_fresh=master_fresh, active_trade_cache=active_trade_cache
             )
 
     async def _recompute_follower_locked(
@@ -496,503 +202,66 @@ class Coordinator:
         delta: MasterDelta,
         *,
         master_fresh: bool | None = None,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
+        active_trade_cache: dict[dm.PositionKey, int | None] | None = None,
     ) -> int:
         policy = await self._settings.get_policy(fr.account_id)
         if policy is None or not policy.enabled:
             return -1
-        actual = await self._snapshot(fr)
-        sync_external = getattr(getattr(self._basis, "db", None), "sync_external_writes", None)
-        if callable(sync_external):
-            await sync_external()
-        trade_cache: dict[PositionKey, int | None] = (
-            active_trade_cache if active_trade_cache is not None else {}
-        )
-        await self._observe_external_follower_closes(
-            fr, delta.state, actual, active_trade_cache=trade_cache
-        )
-        targets, skips = await self._targets_for(
-            fr.account_id,
-            delta.state,
-            actual,
-            policy,
-            client=fr.client,
-            master_fresh=master_fresh,
-            active_trade_cache=trade_cache,
-        )
-        await self._emit_skips(fr.account_id, skips, delta.state)
-
-        plan = build_plan(
-            actual,
-            TargetState(account_id=fr.account_id, targets=targets),
-            self._filters_provider(),  # type: ignore[arg-type]
-            self._coid_factory(),
-            working_type=self._working_type,
-        )
-        if not plan.actions:
-            await self._persist_refs(fr.account_id, targets, failed=False, master=delta.state)
-            return 0
-        log.info(
-            "[%s] plan: %s",
-            fr.account_id,
-            [
-                (a.kind.value, a.payload.get("quantity") or a.payload.get("leverage"))
-                for a in plan.actions
-            ],
-        )
-        plan = await self._bind_plan_context(
-            fr.account_id, targets, plan, actual, active_trade_cache=trade_cache
-        )
-        results = await self._executor.submit(plan, client=fr.client)
-        if any(
-            action.kind in (ActionKind.MARKET_OPEN, ActionKind.MARKET_CLOSE)
-            and result.status == "CONFIRMED"
-            for action, result in zip(plan.actions, results, strict=True)
-        ):
-            action_symbols = {
-                str(action.symbol).strip().upper()
-                for action in plan.actions
-                if str(action.symbol or "").strip()
-            }
-            current_scope = self._snapshot_scope.get()
-            converge_scope = (
-                (set(current_scope) | action_symbols) if current_scope else (action_symbols or None)
-            )
-            token = self._snapshot_scope.set(converge_scope)
-            try:
-                safety_results = await self._post_execution_converge(
-                    fr, delta.state, targets, plan, results, active_trade_cache=trade_cache
-                )
-            finally:
-                self._snapshot_scope.reset(token)
-            results.extend(safety_results)
-        await self._notify_command_results(fr.account_id, results)
+        actual, aid = await self._snapshot(fr), fr.account_id
+        db = getattr(self._basis, "db", None)
+        if callable(sync := getattr(db, "sync_external_writes", None)):
+            await sync()
+        cache = {} if active_trade_cache is None else active_trade_cache
+        await _pe.observe_closes(self, aid, delta.state, actual, cache)
+        tkw = dict(client=fr.client, master_fresh=master_fresh, active_trade_cache=cache)
+        targets, skips = await self.targets_for(aid, delta.state, actual, policy, **tkw)
+        await _cn.emit_skips(self, aid, skips, delta.state)
+        ts, flt = dm.TargetState(aid, targets), self._filters_provider()
+        plan = build_plan(actual, ts, flt, self._coid_factory(), working_type=self._working_type)
+        results: list = []
+        if plan.actions:
+            plan = await _pe.bind_plan(self, aid, targets, plan, actual, cache)
+            results = await self._executor.submit(plan, client=fr.client)
+            if any(
+                a.kind in _FILL_KINDS and r.status == "CONFIRMED"
+                for a, r in zip(plan.actions, results, strict=True)
+            ):
+                syms = {s for a in plan.actions if (s := str(a.symbol or "").strip().upper())}
+                cur = self._snapshot_scope.get()
+                tok = self._snapshot_scope.set((set(cur) | syms) if cur else (syms or None))
+                try:
+                    more = await self._post_execution_converge(
+                        fr, delta.state, targets, plan, results, active_trade_cache=cache
+                    )
+                    results.extend(more)
+                finally:
+                    self._snapshot_scope.reset(tok)
+            await _cn.notify_command_results(self, aid, results)
         failed = any(r.status != "CONFIRMED" for r in results)
-        await self._persist_refs(fr.account_id, targets, failed=failed, master=delta.state)
+        await _pe.persist_refs(aid, targets, failed=failed, master=delta.state, basis=self._basis)
         return len(results)
 
-    async def _emit_skips(
-        self, account_id: str, skips: list[SkipRecord], master: MasterState
-    ) -> None:
-        safe_account = safe_fragment(account_id)
-        for skip in skips:
-            if skip.reason in {
-                SkipReason.PAUSED,
-                SkipReason.INTENTIONAL_FLAT,
-                SkipReason.OWN_PROTECTIVE_FILLED,
-            }:
-                continue
-            safe_symbol = safe_fragment(skip.symbol)
-            safe_reason = safe_fragment(skip.reason.value)
-            safe_pos_side = safe_fragment(skip.pos_side.value)
-            episode = self._skip_episode_token(skip, master)
-            skip_text = format_skip_reason(
-                skip.symbol,
-                skip.reason,
-                skip.pos_side,
-                account_id=account_id,
-            )
-            await self._notify(
-                skip_text,
-                event_key=(
-                    f"skip:{safe_account}:{safe_symbol}:{safe_pos_side}:{safe_reason}:{episode}"
-                ),
-                account_id=account_id,
-                kind="copy.skip",
-                severity=NotificationSeverity.INFO,
-            )
-            hook = self._entry_skipped_hook
-            if hook is not None:
-                try:
-                    await hook(
-                        account_id,
-                        skip.symbol,
-                        skip.reason.value,
-                        episode,
-                        skip.pos_side.value,
-                    )
-                except Exception:
-                    log.exception("entry skipped hook failed (account_id=%s)", account_id)
-
-    @staticmethod
-    def _skip_episode_token(skip: SkipRecord, master: MasterState) -> str:
-        if skip.trade_id is not None:
-            return f"trade-{skip.trade_id}"
-        position = master.positions.get(PositionKey(skip.symbol, skip.pos_side))
-        material = {
-            "symbol": skip.symbol,
-            "pos_side": skip.pos_side.value,
-            "qty": None if position is None else str(position.qty),
-            "entry": None if position is None else str(position.entry_price),
-            "stop": (
-                None if position is None or position.stop is None else str(position.stop.stop_price)
-            ),
-            "tp": (
-                None
-                if position is None or position.take_profit is None
-                else str(position.take_profit.stop_price)
-            ),
-        }
-        digest = hashlib.sha256(
-            json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()[:16]
-        return f"state-{digest}"
-
-    async def _notify_command_results(self, account_id: str, results: list) -> None:
-        safe_account = safe_fragment(account_id)
-        for result in results:
-            if result.status == "CONFIRMED":
-                continue
-            safe_status = safe_fragment(result.status)
-            safe_reason = safe_fragment(result.error or result.status)
-            await self._notify(
-                (
-                    f"Follower {safe_account}: команда не подтверждена "
-                    f"({safe_status}, категория: {safe_reason})."
-                ),
-                event_key=(
-                    f"degraded:command:{safe_account}:{safe_fragment(result.command_key)}:"
-                    f"{safe_status}:{safe_reason}"
-                ),
-                account_id=account_id,
-                kind="execution.degraded",
-                severity=NotificationSeverity.WARN,
-            )
-
-    # --- delegated submodule facades (preserve test & internal seams) -----------
-
-    async def _snapshot(self, fr: FollowerRuntime) -> AccountState:
-        return await read_follower_snapshot(
-            fr.account_id,
-            fr.client,
-            snapshot_scope=self._snapshot_scope.get(),
-            leverage=self._leverage,
-            snapshot_observer=self._snapshot_observer,
+    async def _snapshot(self, fr: FollowerRuntime) -> dm.AccountState:
+        scope, lev, obs = self._snapshot_scope.get(), self._leverage, self._snapshot_observer
+        return await _sr.read_follower_snapshot(
+            fr.account_id, fr.client, snapshot_scope=scope, leverage=lev, snapshot_observer=obs
         )
 
-    async def _targets_for(
-        self,
-        account_id: str,
-        master: MasterState,
-        actual: AccountState,
-        policy: RiskPolicy,
-        *,
-        client: AsterClient | None = None,
-        master_fresh: bool | None = None,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> tuple[list[TargetPosition], list[SkipRecord]]:
-        if master_fresh is None:
-            master_fresh = self._state_fresh(master)
-        entries_allowed = await self._entries_allowed(policy)
-        ctx = TargetBuildContext(
-            account_id=account_id,
-            master=master,
-            actual=actual,
-            policy=policy,
-            client=client,
-            master_fresh=master_fresh,
-            entries_allowed=entries_allowed,
-            whitelist=self._whitelist,
-            filters_by_symbol=self._filters_provider(),
-            fee_buffer=self._fee_buffer,
-            leverage=self._leverage,
-            operator_max_leverage=self._operator_max_leverage,
-            liquidation_buffer_pct=self._liquidation_buffer_pct,
-            max_total_risk_pct=self._max_total_risk_pct,
-            basis=self._basis,
-            skip_record=self._skip_record,
-            external_close_block_reason=lambda aid, key: self._external_close_block_reason(
-                aid, key, active_trade_cache=active_trade_cache
-            ),
-            own_protective_filled=lambda aid, key: self._own_protective_filled(
-                aid, key, active_trade_cache=active_trade_cache
-            ),
-            ended_by_own_protective=lambda aid, key: self._ended_by_own_protective(
-                aid, key, active_trade_cache=active_trade_cache
-            ),
-            prev_master_abs=self._prev_master_abs,
-        )
-        return await build_targets(ctx)
-
-    async def _post_execution_converge(
-        self,
-        fr: FollowerRuntime,
-        master: MasterState,
-        targets: list[TargetPosition],
-        executed_plan: ExecutionPlan,
-        executed_results: list,
-        *,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> list:
-        return await post_execution_converge(
-            account_id=fr.account_id,
-            client=fr.client,
-            master=master,
-            targets=targets,
-            executed_plan=executed_plan,
-            executed_results=executed_results,
-            snapshot_fn=lambda: self._snapshot(fr),
-            observe_closes_fn=lambda actual: self._observe_external_follower_closes(
-                fr, master, actual, active_trade_cache=active_trade_cache
-            ),
-            bind_plan_fn=lambda tgts, plan, actual: self._bind_plan_context(
-                fr.account_id, tgts, plan, actual, active_trade_cache=active_trade_cache
-            ),
-            filters_provider=self._filters_provider,
-            coid_factory=self._coid_factory,
-            executor=self._executor,
-            app_flags=self._app_flags,
-            notify_fn=self._notify,
-            stop_usable_fn=self._stop_usable,
-            liquidation_violated_fn=self._liquidation_violated,
-            fee_buffer=self._fee_buffer,
-            whitelist=self._whitelist,
-            working_type=self._working_type,
-        )
-
-    @staticmethod
-    def _targets_at_actual_qty(
-        targets: list[TargetPosition], actual: AccountState
-    ) -> list[TargetPosition]:
-        return targets_at_actual_qty(targets, actual)
-
-    async def _persist_refs(
-        self,
-        account_id: str,
-        targets: list[TargetPosition],
-        *,
-        failed: bool,
-        master: MasterState,
-    ) -> None:
-        await persist_refs(account_id, targets, failed=failed, master=master, basis=self._basis)
-
-    async def _bind_plan_context(
-        self,
-        account_id: str,
-        targets: list[TargetPosition],
-        plan: ExecutionPlan,
-        actual: AccountState,
-        *,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> ExecutionPlan:
-        return await bind_plan_context(
-            account_id,
-            targets,
-            plan,
-            actual,
-            basis=self._basis,
-            trades=self._trades,
-            commands=self.commands,
-            active_trade_cache=active_trade_cache,
-        )
-
-    @staticmethod
-    def _action_actual_drifted(
-        action: ExecutionAction, actual: AccountState, target: TargetPosition
-    ) -> bool:
-        return action_actual_drifted(action, actual, target)
-
-    async def _skip_record(self, key: PositionKey, reason: SkipReason) -> SkipRecord:
+    async def _skip_record(self, key: dm.PositionKey, reason: dm.SkipReason) -> SkipRecord:
         active = await self._trades.active_trade(key.symbol, key.pos_side.value)
-        trade_id = int(active["trade_id"]) if active is not None else None
-        return SkipRecord(
-            symbol=key.symbol, reason=reason, pos_side=key.pos_side, trade_id=trade_id
-        )
+        tid = int(active["trade_id"]) if active else None
+        return SkipRecord(key.symbol, reason, key.pos_side, tid)
 
-    def _apply_operator_cap(self, leverage: int | None) -> int | None:
-        return apply_operator_cap(leverage, self._operator_max_leverage)
-
-    def _liquidation_violated(self, follower_pos: PositionState, stop: Decimal) -> bool:
-        return liquidation_violated(follower_pos, stop, self._liquidation_buffer_pct)
-
-    def _entry_leverage_for_stop(
-        self,
-        expected_entry: Decimal,
-        stop_price: Decimal,
-        policy: RiskPolicy,
-        leverage: int | None,
-        margin_type: str | None = None,
-    ) -> int | None:
-        return entry_leverage_for_stop(
-            expected_entry,
-            stop_price,
-            policy,
-            leverage,
-            liquidation_buffer_pct=self._liquidation_buffer_pct,
-            operator_max_leverage=self._operator_max_leverage,
-            fee_buffer=self._fee_buffer,
-            margin_type=margin_type,
-        )
-
-    def _stop_usable(self, master_pos: PositionState, stop: Decimal | None) -> bool:
-        return stop_usable(master_pos, stop)
-
-    def _effective_stop(
-        self, master_pos: PositionState, master_stop: Decimal | None, follower_pos: PositionState
-    ) -> tuple[Decimal | None, str]:
-        return effective_stop(master_pos, master_stop, follower_pos)
-
-    def _target_stop_for_existing(
-        self,
-        master_pos: PositionState,
-        master_stop: Decimal | None,
-        master_stop_type: str,
-        follower_pos: PositionState,
-    ) -> tuple[Decimal | None, str]:
-        return target_stop_for_existing(master_pos, master_stop, master_stop_type, follower_pos)
-
-    async def _prev_master_abs(self, account_id: str, key: PositionKey) -> Decimal | None:
-        if self._basis is None:
-            return None
-        row = await self._basis.get(account_id, key.symbol, key.pos_side.value)
-        if row is None:
-            return None
-        value = Decimal(str(row["master_ref_abs"]))
-        return value if value > 0 else None
-
-    async def _observe_external_follower_closes(
-        self,
-        fr: FollowerRuntime,
-        master: MasterState,
-        actual: AccountState,
-        *,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> None:
-        await observe_external_follower_closes(
-            fr.account_id,
-            master,
-            actual,
-            whitelist=self._whitelist,
-            basis=self._basis,
-            trades=self._trades,
-            commands=self.commands,
-            links=self._links,
-            client_lookup=self._client_for,
-            active_trade_cache=active_trade_cache,
-        )
-
-    @staticmethod
-    def _close_covers_qty(close_row, previous_qty: Decimal) -> bool:
-        return close_covers_qty(close_row, previous_qty)
-
-    async def _external_close_block_reason(
-        self,
-        account_id: str,
-        key: PositionKey,
-        *,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> str | None:
-        return await external_close_block_reason(
-            account_id,
-            key,
-            basis=self._basis,
-            trades=self._trades,
-            active_trade_cache=active_trade_cache,
-        )
-
-    async def _ended_by_own_protective(
-        self,
-        account_id: str,
-        key: PositionKey,
-        *,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> bool:
-        return await ended_by_own_protective(
-            account_id,
-            key,
-            basis=self._basis,
-            trades=self._trades,
-            links=self._links,
-            client_lookup=self._client_for,
-            active_trade_cache=active_trade_cache,
-        )
-
-    async def _own_protective_filled(
-        self,
-        account_id: str,
-        key: PositionKey,
-        *,
-        active_trade_cache: dict[PositionKey, int | None] | None = None,
-    ) -> bool:
-        return await own_protective_filled(
-            account_id,
-            key,
-            basis=self._basis,
-            trades=self._trades,
-            active_trade_cache=active_trade_cache,
-        )
+    def _liquidation_violated(self, follower_pos: dm.PositionState, stop: Decimal) -> bool:
+        return _tb.liquidation_violated(follower_pos, stop, self._liquidation_buffer_pct)
 
     def _client_for(self, account_id: str):
-        for fr in self._registry.snapshot():
-            if fr.account_id == account_id:
-                return fr.client
-        return None
+        return next(
+            (f.client for f in self._registry.snapshot() if f.account_id == account_id), None
+        )
 
     def _coid_factory(self):
-        def factory(kind, symbol, seq):
-            return f"ct-{symbol}-{kind.value.lower()[:8]}-{seq:04d}"
-
-        return factory
-
-    # --- notifications & lifecycle properties -----------------------------------
-
-    async def _notify(
-        self,
-        text: str,
-        *,
-        event_key: str | None = None,
-        account_id: str | None = None,
-        kind: str = "engine.info",
-        severity: NotificationSeverity = NotificationSeverity.INFO,
-    ) -> None:
-        notification_key = event_key or f"{kind}:{safe_fragment(account_id)}"
-        if notification_key in self._notification_keys_seen:
-            return
-        if self._notifier is not None:
-            event = NotificationEvent(
-                event_key=notification_key,
-                account_id=account_id,
-                kind=kind,
-                severity=severity,
-                text=text,
-            )
-            try:
-                await self._notifier.emit(event)
-            except Exception:  # noqa: BLE001 - sink failures are isolated
-                log.exception(
-                    "notification enqueue failed (event_key=%s kind=%s account_id=%s)",
-                    event.event_key,
-                    event.kind,
-                    event.account_id,
-                )
-                return
-            self._remember_notification_key(notification_key)
-            return
-        if self._on_notify is not None:
-            try:
-                if self._on_notify_accepts_event:
-                    await self._on_notify(
-                        NotificationEvent(
-                            event_key=notification_key,
-                            account_id=account_id,
-                            kind=kind,
-                            severity=severity,
-                            text=text,
-                        )
-                    )
-                else:
-                    await self._on_notify(text)
-            except Exception:  # noqa: BLE001 - legacy sink is also best-effort
-                log.exception("legacy notification callback failed")
-                return
-            self._remember_notification_key(notification_key)
-
-    def _remember_notification_key(self, event_key: str) -> None:
-        self._notification_keys_seen.add(event_key)
-        self._notification_key_order.append(event_key)
-        while len(self._notification_key_order) > NOTIFICATION_KEY_CACHE_MAX:
-            expired = self._notification_key_order.popleft()
-            self._notification_keys_seen.discard(expired)
+        return lambda kind, sym, seq: f"ct-{sym}-{kind.value.lower()[:8]}-{seq:04d}"
 
     @property
     def followers(self) -> list[FollowerRuntime]:
@@ -1001,33 +270,6 @@ class Coordinator:
     @property
     def registry(self) -> FollowerRegistry:
         return self._registry
-
-    async def drain_postfill_tasks(
-        self, timeout_s: float = 5.0, *, close_admission: bool = True
-    ) -> None:
-        if timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
-        if close_admission:
-            await self.close_postfill_admission()
-        deadline = time.monotonic() + timeout_s
-        while self._postfill_tasks:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                tasks = tuple(self._postfill_tasks)
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                return
-            tasks = tuple(self._postfill_tasks)
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks, return_exceptions=True), timeout=remaining
-                )
-            except TimeoutError:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                return
 
     @property
     def commands(self):
@@ -1043,45 +285,18 @@ class Coordinator:
     ) -> int:
         if not await self._enter_generation():
             return -1
-        self._last_master_state = delta.state
-        self._last_master_state_at = time.monotonic()
-        effective_scope = snapshot_scope if snapshot_scope is not None else self._snapshot_symbols
-        token = self._snapshot_scope.set(effective_scope)
+        self._last_master_state, self._last_master_state_at = delta.state, time.monotonic()
+        sc = self._snapshot_symbols if snapshot_scope is None else snapshot_scope
+        tok = self._snapshot_scope.set(sc)
         try:
             return await self._recompute_follower(fr, delta, master_fresh=master_fresh)
         finally:
-            self._snapshot_scope.reset(token)
+            self._snapshot_scope.reset(tok)
             await self._leave_generation()
 
-    async def snapshot_follower(self, fr: FollowerRuntime) -> AccountState:
+    async def snapshot_follower(self, fr: FollowerRuntime) -> dm.AccountState:
         async with fr.lock:
             return await self._snapshot(fr)
 
-    async def snapshot_follower_locked(self, fr: FollowerRuntime) -> AccountState:
+    async def snapshot_follower_locked(self, fr: FollowerRuntime) -> dm.AccountState:
         return await self._snapshot(fr)
-
-    async def targets_for(
-        self,
-        account_id: str,
-        master: MasterState,
-        actual: AccountState,
-        policy: RiskPolicy,
-        *,
-        client: AsterClient | None = None,
-    ) -> tuple[list[TargetPosition], list[SkipRecord]]:
-        return await self._targets_for(account_id, master, actual, policy, client=client)
-
-
-__all__ = [
-    "Coordinator",
-    "DELTA_FANOUT_CONCURRENCY",
-    "FollowerRuntime",
-    "LIQUIDATION_MMR_CUSHION",
-    "NOTIFICATION_KEY_CACHE_MAX",
-    "POSTFILL_RECOMPUTE_DEBOUNCE_S",
-    "POSTFILL_STATE_MAX_AGE_S",
-    "SCOPED_OPEN_ORDERS_LIMIT",
-    "STOP_TYPES",
-    "SkipRecord",
-    "TP_TYPES",
-]

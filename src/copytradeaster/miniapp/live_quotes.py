@@ -3,334 +3,222 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from copytradeaster.logging_utils import get_logger
 
 log = get_logger(__name__)
-
-MARKET_BACKOFF_MAX_S = 30.0
-MARKET_BACKOFF_INITIAL_S = 1.0
-LIVE_MARK_ACK_TIMEOUT_S = 10.0
-MARK_FALLBACK_INTERVAL_S = 3.0
-MARK_FALLBACK_FRESH_S = 12.0
-# A streaming symbol delivers roughly one mark frame per second, so five
-# silent seconds mean that symbol's quotes stopped flowing.
-MARK_FRAME_FRESH_S = 5.0
-# Mark frames are coalesced per symbol and published to the UI at most once
-# per window. Without it a whitelist of N symbols re-invalidated every client
-# resource N times a second, which is faster than a client's own weak DTO read
-# (measured ~0.9s over the tunnel): the response was always fenced by the next
-# quote, so the DTO starved and the client looped without ever converging.
+MARKET_BACKOFF_INITIAL_S, MARKET_BACKOFF_MAX_S = 1.0, 30.0
+LIVE_MARK_ACK_TIMEOUT_S, MARK_FALLBACK_INTERVAL_S = 10.0, 3.0
+MARK_FALLBACK_FRESH_S, MARK_FRAME_FRESH_S = 12.0, 5.0
+# Coalesce per-symbol mark invalidations so client DTO reads converge over slow tunnels.
 MARK_RENDER_CADENCE_S = 1.0
 
 
-@dataclass(frozen=True, slots=True)
-class MarkQuoteTimings:
-    ack_timeout_s: float = LIVE_MARK_ACK_TIMEOUT_S
-    backoff_initial_s: float = MARKET_BACKOFF_INITIAL_S
-    backoff_max_s: float = MARKET_BACKOFF_MAX_S
-    fallback_interval_s: float = MARK_FALLBACK_INTERVAL_S
-    fallback_fresh_s: float = MARK_FALLBACK_FRESH_S
-    frame_fresh_s: float = MARK_FRAME_FRESH_S
-    render_cadence_s: float = MARK_RENDER_CADENCE_S
+def _ts(at: float | None) -> float:
+    return time.monotonic() if at is None else at
 
 
 def _fresh(stamp: float | None, now: float, window_s: float) -> bool:
-    """Whether a per-symbol quote stamp is still inside its freshness window."""
     return stamp is not None and now - stamp <= window_s
 
 
-def _normalize_symbols(symbols: Sequence[str]) -> list[str]:
-    return [str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()]
+def _norm_syms(symbols: Sequence[str]) -> list[str]:
+    return [s for raw in symbols if (s := str(raw).strip().upper())]
+
+
+async def cancel_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
+    for t in tasks:
+        if not t.done():
+            t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _sleep_or_stop(stop: asyncio.Event, timeout: float) -> bool:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=timeout)
+        return True
+    except TimeoutError:
+        return False
 
 
 def _mark_prices(payload: str | bytes, whitelist: set[str]) -> dict[str, Decimal]:
-    normalized_whitelist = {str(symbol).strip().upper() for symbol in whitelist}
-    if isinstance(payload, bytes):
-        payload = payload.decode("utf-8")
+    allowed = {str(s).strip().upper() for s in whitelist}
     try:
-        raw = json.loads(payload)
+        raw = json.loads(payload.decode("utf-8") if isinstance(payload, bytes) else payload)
     except (TypeError, ValueError, UnicodeDecodeError):
         return {}
-    if isinstance(raw, dict) and "data" in raw:
-        raw = raw["data"]
-    items = raw if isinstance(raw, list) else [raw]
+    raw = raw["data"] if isinstance(raw, dict) and "data" in raw else raw
     prices: dict[str, Decimal] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        symbol = str(item.get("s") or "").strip().upper()
-        if symbol not in normalized_whitelist:
-            continue
-        try:
-            price = Decimal(str(item.get("p") or ""))
-        except (InvalidOperation, ValueError):
-            continue
-        if price.is_finite() and price > 0:
-            prices[symbol] = price
+    for item in raw if isinstance(raw, list) else [raw]:
+        if isinstance(item, dict) and (sym := str(item.get("s") or "").strip().upper()) in allowed:
+            with contextlib.suppress(InvalidOperation, ValueError):
+                if (price := Decimal(str(item.get("p") or ""))).is_finite() and price > 0:
+                    prices[sym] = price
     return prices
 
 
-class MarkPriceCoordinator:
-    """Manage shared mark-price stream, proactive REST fallback, and trailing flush."""
+class MarkQuoteMixin:
+    """Shared mark-price WS stream, REST fallback, and trailing cadence flush."""
 
-    def __init__(
-        self,
-        *,
-        timings: Callable[[], MarkQuoteTimings] = MarkQuoteTimings,
-    ) -> None:
-        self._timings = timings
-        # Quotes are tracked per symbol, never as one global flag: a symbol
-        # that keeps streaming must not mark another symbol's dead feed as
-        # healthy, nor keep the REST fallback idle for it.
-        self.market_frames: dict[str, float] = {}
-        self.fallback_quotes_at: dict[str, float] = {}
-        self.pending_marks: dict[str, Decimal] = {}
-        self.marks_flushed_at: float = 0.0
-        self.quotes_live: bool = False
-        self._flush_timer: asyncio.TimerHandle | None = None
+    app: Any
+    _stop: asyncio.Event
+    _market_ws_factory: Callable[[str], Any]
+    _quotes_live: bool = False
+    _marks_flushed_at: float = 0.0
+    _flush_timer: asyncio.TimerHandle | None = None
+
+    def _init_quote_state(self) -> None:
+        self._market_frames: dict[str, float] = {}
+        self._fallback_quotes_at: dict[str, float] = {}
+        self._pending_marks: dict[str, Decimal] = {}
+        self._marks_flushed_at, self._quotes_live, self._flush_timer = 0.0, False, None
+
+    def _timing(self, name: str) -> float:
+        mod = sys.modules.get(type(self).__module__)
+        return float(getattr(mod, name, globals()[name]))
+
+    def _publish_all_health(self) -> None:
+        raise NotImplementedError
+
+    def _ensure_quotes(self) -> MarkQuoteMixin:
+        return self
 
     def cancel_flush_timer(self) -> None:
         if self._flush_timer is not None:
             self._flush_timer.cancel()
             self._flush_timer = None
 
-    def record_market_frames(
+    def _stamp_quotes(self, attr: str, prices: Mapping[str, Decimal], at: float | None) -> None:
+        stamp = _ts(at)
+        self.__dict__.setdefault(attr, {}).update({str(s).strip().upper(): stamp for s in prices})
+
+    def _record_fallback_quotes(
         self, prices: Mapping[str, Decimal], *, at: float | None = None
     ) -> None:
-        """Stamp streamed quotes per symbol: a frame proves only its own symbol."""
-        stamp = time.monotonic() if at is None else at
-        for symbol in prices:
-            self.market_frames[str(symbol).strip().upper()] = stamp
+        self._stamp_quotes("_fallback_quotes_at", prices, at)
 
-    def record_fallback_quotes(
-        self, prices: Mapping[str, Decimal], *, at: float | None = None
-    ) -> None:
-        stamp = time.monotonic() if at is None else at
-        for symbol in prices:
-            self.fallback_quotes_at[str(symbol).strip().upper()] = stamp
-
-    def queue_mark_prices(
-        self,
-        prices: Mapping[str, Decimal],
-        *,
-        apply_fn: Callable[[dict[str, Decimal]], Any],
-        at: float | None = None,
-    ) -> None:
-        """Coalesce quotes per symbol and publish at most once per cadence.
-
-        When a quote arrives inside the cadence window, a single trailing
-        timer guarantees it flushes once the cadence elapses even if no
-        subsequent frame arrives.
-        """
+    def _queue_mark_prices(self, prices: Mapping[str, Decimal], *, at: float | None = None) -> None:
         if not prices:
             return
-        cadence = self._timings().render_cadence_s
-        stamp = time.monotonic() if at is None else at
-        self.pending_marks = {
-            **self.pending_marks,
-            **{str(symbol).strip().upper(): price for symbol, price in prices.items()},
-        }
-        elapsed = stamp - self.marks_flushed_at
-        if elapsed >= cadence:
-            self.flush_mark_prices(apply_fn=apply_fn, at=stamp)
-            return
-        if self._flush_timer is None or self._flush_timer.cancelled():
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            delay = max(0.0, cadence - elapsed)
-            self._flush_timer = loop.call_later(
-                delay,
-                self._flush_from_timer,
-                apply_fn,
-            )
+        cadence, stamp = self._timing("MARK_RENDER_CADENCE_S"), _ts(at)
+        pending = self.__dict__.setdefault("_pending_marks", {})
+        pending.update({str(s).strip().upper(): p for s, p in prices.items()})
+        if (elapsed := stamp - self._marks_flushed_at) >= cadence:
+            self._flush_mark_prices(at=stamp)
+        elif self._flush_timer is None or self._flush_timer.cancelled():
+            with contextlib.suppress(RuntimeError):
+                delay = max(0.0, cadence - elapsed)
+                self._flush_timer = asyncio.get_running_loop().call_later(
+                    delay, self._flush_mark_prices
+                )
 
-    def _flush_from_timer(self, apply_fn: Callable[[dict[str, Decimal]], Any]) -> None:
-        self._flush_timer = None
-        self.flush_mark_prices(apply_fn=apply_fn)
-
-    def flush_mark_prices(
-        self,
-        *,
-        apply_fn: Callable[[dict[str, Decimal]], Any],
-        at: float | None = None,
-    ) -> None:
-        """Publish the coalesced quotes and re-invalidate the UI once."""
+    def _flush_mark_prices(self, *, at: float | None = None) -> None:
         self.cancel_flush_timer()
-        if not self.pending_marks:
+        if not (pending := self.__dict__.get("_pending_marks")):
             return
-        prices = self.pending_marks
-        self.pending_marks = {}
-        self.marks_flushed_at = time.monotonic() if at is None else at
-        apply_fn(prices)
+        self._pending_marks, self._marks_flushed_at = {}, _ts(at)
+        self.app.follower_snapshots.apply_mark_prices(pending)
 
-    def needs_fallback_symbols(
-        self, whitelist: Sequence[str], *, at: float | None = None
-    ) -> list[str]:
-        """Symbols without a fresh WS mark frame (5s window) needing REST fallback.
-
-        Intentionally checks ONLY stream freshness so fallback polls proactively
-        at the 3s cadence while the WS feed is silent instead of waiting until
-        the 12s health deadline expires.
-        """
-        stamp = time.monotonic() if at is None else at
-        frame_window = self._timings().frame_fresh_s
+    def _needs_fallback_symbols(self, *, at: float | None = None) -> list[str]:
+        now, win = _ts(at), self._timing("MARK_FRAME_FRESH_S")
+        frames = self.__dict__.setdefault("_market_frames", {})
         return [
-            symbol
-            for symbol in _normalize_symbols(whitelist)
-            if not _fresh(self.market_frames.get(symbol), stamp, frame_window)
+            s
+            for s in _norm_syms(self.app.cfg.symbol_whitelist)
+            if not _fresh(frames.get(s), now, win)
         ]
 
-    def unhealthy_quote_symbols(
-        self, whitelist: Sequence[str], *, at: float | None = None
-    ) -> list[str]:
-        """Symbols with no fresh quote from either WS stream (5s) or REST fallback (12s)."""
-        stamp = time.monotonic() if at is None else at
-        timings = self._timings()
-        unhealthy: list[str] = []
-        for symbol in _normalize_symbols(whitelist):
-            streamed = _fresh(self.market_frames.get(symbol), stamp, timings.frame_fresh_s)
-            fetched = _fresh(self.fallback_quotes_at.get(symbol), stamp, timings.fallback_fresh_s)
-            if not streamed and not fetched:
-                unhealthy.append(symbol)
-        return unhealthy
+    def _unhealthy_quote_symbols(self, *, at: float | None = None) -> list[str]:
+        now, win = _ts(at), self._timing("MARK_FALLBACK_FRESH_S")
+        fallback = self.__dict__.setdefault("_fallback_quotes_at", {})
+        return [
+            s for s in self._needs_fallback_symbols(at=now) if not _fresh(fallback.get(s), now, win)
+        ]
 
-    def refresh_health(self, whitelist: Sequence[str], *, on_change: Callable[[], None]) -> bool:
-        """Update quote health from ``unhealthy_quote_symbols``; notify on transition."""
-        live = not self.unhealthy_quote_symbols(whitelist)
-        if live == self.quotes_live:
-            return False
-        self.quotes_live = live
-        on_change()
-        return True
+    _silent_symbols = _unhealthy_quote_symbols
 
-    async def run_market_stream(
-        self,
-        *,
-        ws_user_base: str,
-        whitelist_fn: Callable[[], Sequence[str]],
-        stop: asyncio.Event,
-        ws_factory: Callable[[str], Any],
-        apply_fn: Callable[[dict[str, Decimal]], Any],
-        on_health_change: Callable[[], None],
-    ) -> None:
-        timings = self._timings()
-        backoff = timings.backoff_initial_s
-        url = ws_user_base.rstrip("/")
-        while not stop.is_set():
-            whitelist = _normalize_symbols(whitelist_fn())
-            params = [f"{symbol.lower()}@markPrice@1s" for symbol in whitelist]
+    def _refresh_quote_health(self) -> None:
+        if (live := not self._unhealthy_quote_symbols()) != self._quotes_live:
+            self._quotes_live = live
+            self._publish_all_health()
+
+    def _log_quote_err(self, label: str, exc: Exception) -> None:
+        (log.debug if self._quotes_live else log.warning)(
+            "%s failed class=%s", label, type(exc).__name__
+        )
+
+    async def _run_market_stream(self) -> None:
+        backoff, url = (
+            self._timing("MARKET_BACKOFF_INITIAL_S"),
+            self.app.cfg.ws_user_base.rstrip("/"),
+        )
+        while not self._stop.is_set():
+            params = [
+                f"{s.lower()}@markPrice@1s" for s in _norm_syms(self.app.cfg.symbol_whitelist)
+            ]
             try:
-                async with ws_factory(url) as ws:
+                async with self._market_ws_factory(url) as ws:
                     await ws.send(json.dumps({"method": "SUBSCRIBE", "params": params, "id": 1}))
-                    timings = self._timings()
-                    deadline = time.monotonic() + timings.ack_timeout_s
-                    while not stop.is_set():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("mark-price stream produced no frame")
-                        receive = asyncio.create_task(ws.recv())
-                        stopping = asyncio.create_task(stop.wait())
+                    deadline = time.monotonic() + self._timing("LIVE_MARK_ACK_TIMEOUT_S")
+                    while not self._stop.is_set():
+                        rem = deadline - time.monotonic()
+                        rt, st = (
+                            asyncio.create_task(ws.recv()),
+                            asyncio.create_task(self._stop.wait()),
+                        )
                         try:
-                            done, _ = await asyncio.wait(
-                                {receive, stopping},
-                                timeout=remaining,
-                                return_when=asyncio.FIRST_COMPLETED,
+                            done, _ = (
+                                await asyncio.wait(
+                                    {rt, st}, timeout=rem, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if rem > 0
+                                else (set(), set())
                             )
                         finally:
-                            for task in (receive, stopping):
-                                if not task.done():
-                                    task.cancel()
-                            await asyncio.gather(receive, stopping, return_exceptions=True)
-                        if stopping in done:
+                            await cancel_tasks((rt, st))
+                        if st in done:
                             return
-                        if receive not in done:
+                        if rt not in done:
                             raise TimeoutError("mark-price stream produced no frame")
-                        current_whitelist = set(_normalize_symbols(whitelist_fn()))
-                        prices = _mark_prices(receive.result(), current_whitelist)
-                        timings = self._timings()
-                        if prices:
-                            self.record_market_frames(prices)
-                            self.refresh_health(
-                                tuple(current_whitelist), on_change=on_health_change
-                            )
-                            self.queue_mark_prices(prices, apply_fn=apply_fn)
-                            backoff = timings.backoff_initial_s
-                        deadline = time.monotonic() + timings.ack_timeout_s
+                        wl = set(_norm_syms(self.app.cfg.symbol_whitelist))
+                        if prices := _mark_prices(rt.result(), wl):
+                            self._stamp_quotes("_market_frames", prices, None)
+                            self._refresh_quote_health()
+                            self._queue_mark_prices(prices)
+                            backoff = self._timing("MARKET_BACKOFF_INITIAL_S")
+                        deadline = time.monotonic() + self._timing("LIVE_MARK_ACK_TIMEOUT_S")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if self.quotes_live:
-                    log.debug("mark-price stream failed class=%s", type(exc).__name__)
-                else:
-                    log.warning("mark-price stream failed class=%s", type(exc).__name__)
+                self._log_quote_err("mark-price stream", exc)
             finally:
-                self.market_frames.clear()
-                self.flush_mark_prices(apply_fn=apply_fn)
-                self.refresh_health(whitelist_fn(), on_change=on_health_change)
-            if stop.is_set():
+                self.__dict__.setdefault("_market_frames", {}).clear()
+                self._flush_mark_prices()
+                self._refresh_quote_health()
+            if self._stop.is_set() or await _sleep_or_stop(self._stop, backoff):
                 break
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=backoff)
-                break
-            except TimeoutError:
-                pass
-            timings = self._timings()
-            backoff = min(backoff * 2, timings.backoff_max_s)
+            backoff = min(backoff * 2, self._timing("MARKET_BACKOFF_MAX_S"))
 
-    async def run_mark_fallback(
-        self,
-        *,
-        whitelist_fn: Callable[[], Sequence[str]],
-        stop: asyncio.Event,
-        fetch_fn: Callable[[Sequence[str]], Any],
-        apply_fn: Callable[[dict[str, Decimal]], Any],
-        on_health_change: Callable[[], None],
-    ) -> None:
-        """Proactively poll REST marks for symbols lacking a fresh WS frame."""
-        while not stop.is_set():
-            whitelist = whitelist_fn()
-            needed = self.needs_fallback_symbols(whitelist)
-            if needed:
+    async def _run_mark_fallback(self) -> None:
+        while not self._stop.is_set():
+            if needed := self._needs_fallback_symbols():
+                fetch = getattr(getattr(self.app, "master_client", None), "mark_prices", None)
                 try:
-                    prices = await fetch_fn(needed)
+                    if fetch is not None and (prices := await fetch(list(needed))):
+                        self._record_fallback_quotes(prices)
+                        self._queue_mark_prices(prices)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    if self.quotes_live:
-                        log.debug("mark-price fallback failed class=%s", type(exc).__name__)
-                    else:
-                        log.warning("mark-price fallback failed class=%s", type(exc).__name__)
-                else:
-                    if prices:
-                        self.record_fallback_quotes(prices)
-                        self.queue_mark_prices(prices, apply_fn=apply_fn)
-                self.refresh_health(whitelist, on_change=on_health_change)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=self._timings().fallback_interval_s)
+                    self._log_quote_err("mark-price fallback", exc)
+                self._refresh_quote_health()
+            if await _sleep_or_stop(self._stop, self._timing("MARK_FALLBACK_INTERVAL_S")):
                 return
-            except TimeoutError:
-                pass
-
-
-__all__ = [
-    "LIVE_MARK_ACK_TIMEOUT_S",
-    "MARK_FALLBACK_FRESH_S",
-    "MARK_FALLBACK_INTERVAL_S",
-    "MARK_FRAME_FRESH_S",
-    "MARK_RENDER_CADENCE_S",
-    "MARKET_BACKOFF_INITIAL_S",
-    "MARKET_BACKOFF_MAX_S",
-    "MarkPriceCoordinator",
-    "MarkQuoteTimings",
-    "_fresh",
-    "_mark_prices",
-]

@@ -1,11 +1,4 @@
-"""Builder (Aster Code) onboarding application service — Stage 3 part 1.
-
-The backend generates and stores the per-user signer key; the user's main
-wallet only signs the ApproveAgent registration payload (combined ApproveBuilder
-fields included).  Shared validation, ``ApproveAgent`` submission, and recovery
-helpers live in ``onboarding/common.py``; same-signer reauthorization lives in
-``onboarding/builder_reauth.py``.
-"""
+"""Builder (Aster Code) onboarding application service (4-state durable lifecycle)."""
 
 from __future__ import annotations
 
@@ -13,390 +6,175 @@ import asyncio
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 from eth_account import Account
 
-from copytradeaster.domain.models import TradingIdentity
 from copytradeaster.logging_utils import get_logger
-from copytradeaster.onboarding.builder_reauth import REAUTH_PENDING_PREFIX, BuilderReauthorizer
-from copytradeaster.onboarding.common import (
-    activate_account,
-    attempt_matches_config,
-    build_approve_agent_params,
-    build_builder_prepare_result,
-    check_identity_conflict,
-    datetime_from_ms,
-    normalize_address,
-    permission_config_from_builder,
-    read_signed_bundle,
-    recover_approval_sent,
-    submit_approve_agent,
-    validate_builder_config,
-    validate_builder_record,
-    validate_master_not_same,
-    validate_signed_bundle,
-    validate_telegram_user_id,
-    verify_agent_with_client,
-    verify_wallet_signature,
-)
-from copytradeaster.onboarding.errors import OnboardingError, OnboardingErrorCode
-from copytradeaster.onboarding.models import (
-    BuilderAttestation,
-    BuilderOnboardingConfig,
-    BuilderOnboardingResult,
-    BuilderPrepareRequest,
-    BuilderPrepareResult,
-    BuilderReauthorizeResult,
-    BuilderSubmitRequest,
-    OnboardingCommit,
-    mask_address,
-    stable_account_id,
-)
-from copytradeaster.onboarding.providers import (
-    ActivationCallback,
-    EphemeralIdentityProvider,
-    EphemeralKeyProvider,
-    OnboardingClientFactory,
-    OnboardingStore,
-    SignedReadClient,
-    maybe_await,
-)
-from copytradeaster.storage.repositories import BuilderOnboardingAttempt
+
+from . import models as m
+from . import providers as prov
+from . import submission as sub
+from . import validation as val
+from .builder_reauth import REAUTH_PENDING_PREFIX as REAUTH_PENDING_PREFIX
+from .builder_reauth import prepare_reauth, submit_reauth
+from .errors import OnboardingError as _Err
+from .errors import OnboardingErrorCode as _E
+from .validation import datetime_from_ms as datetime_from_ms
+from .validation import validate_builder_record as validate_builder_record
 
 log = get_logger(__name__)
-
 EPHEMERAL_PREFIX = "__builder_preflight_"
 
 
 def _default_signer() -> tuple[str, str]:
-    account = Account.create()
-    key = account.key.hex()
-    return account.address, (key if key.startswith("0x") else f"0x{key}")
+    acc = Account.create()
+    key = acc.key.hex()
+    return acc.address, (key if key.startswith("0x") else f"0x{key}")
 
 
-class BuilderOnboardingService:
+class BuilderOnboardingService(sub.BuilderFlowBase):
     """Prepare, verify, and commit one Builder-authorised follower identity."""
 
     def __init__(
         self,
         http,
         limiter,
-        client_factory: OnboardingClientFactory,
-        store: OnboardingStore,
-        config: BuilderOnboardingConfig | None = None,
-        activation: ActivationCallback | None = None,
+        client_factory: prov.OnboardingClientFactory,
+        store: prov.OnboardingStore,
+        config: m.BuilderOnboardingConfig | None = None,
+        activation: prov.ActivationCallback | None = None,
         *,
         clock_ms: Callable[[], int] | None = None,
         signer_factory: Callable[[], tuple[str, str]] | None = None,
-        runtime_client_factory: Callable[[str], SignedReadClient | Awaitable[SignedReadClient]]
+        runtime_client_factory: Callable[
+            [str], prov.SignedReadClient | Awaitable[prov.SignedReadClient]
+        ]
         | None = None,
     ) -> None:
-        self._http = http
-        self._limiter = limiter
-        self._client_factory = client_factory
-        self._store = store
-        self._config = config or BuilderOnboardingConfig()
-        self._activation = activation
+        self._http, self._limiter = http, limiter
+        self._client_factory, self._store, self._activation = client_factory, store, activation
+        self._config = config or m.BuilderOnboardingConfig()
         self._clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
         self._signer_factory = signer_factory or _default_signer
+        self._runtime_client_factory = runtime_client_factory
         self._user_locks: dict[int, asyncio.Lock] = {}
-        self._reauthorizer = BuilderReauthorizer(
-            http=http,
-            limiter=limiter,
-            store=store,
-            config=self._config,
-            clock_ms=self._clock_ms,
-            user_lock=self._user_lock,
-            runtime_client_factory=runtime_client_factory,
-        )
 
     def _user_lock(self, user_id: int) -> asyncio.Lock:
-        if user_id not in self._user_locks:
-            self._user_locks[user_id] = asyncio.Lock()
-        return self._user_locks[user_id]
+        return self._user_locks.setdefault(user_id, asyncio.Lock())
 
-    # --- prepare --------------------------------------------------------------
-
-    async def prepare(self, request: BuilderPrepareRequest) -> BuilderPrepareResult:
+    async def prepare(self, request: m.BuilderPrepareRequest) -> m.BuilderPrepareResult:
         """Validate, generate or resume the signer, and return the wallet signing payload."""
-        validate_builder_config(self._config)
-        if not isinstance(request, BuilderPrepareRequest):
-            raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-        validate_telegram_user_id(request.telegram_user_id)
-        user_address = normalize_address(request.user_address)
-        validate_master_not_same(user_address, self._config.master_user_address)
-        await check_identity_conflict(
-            self._store,
-            request.telegram_user_id,
-            user_address,
-            context="builder onboarding",
-        )
-
+        val.validate_builder_config(self._config)
+        if not isinstance(request, m.BuilderPrepareRequest):
+            raise _Err(_E.INVALID_INPUT)
+        val.validate_telegram_user_id(request.telegram_user_id)
+        uid, user_addr = request.telegram_user_id, val.normalize_address(request.user_address)
+        val.validate_master_not_same(user_addr, self._config.master_user_address)
+        await val.check_identity_conflict(self._store, uid, user_addr, context="builder onboarding")
         now_ms = self._clock_ms()
-        async with self._user_lock(request.telegram_user_id):
-            try:
-                await self._store.cleanup_expired_prepared_attempts(now_ms)
-            except Exception:
-                log.warning("cleanup_expired_prepared_attempts failed")
-
-            existing = await self._store.get_builder_attempt(request.telegram_user_id)
-            if existing is not None:
-                if existing.state == "PREPARED":
-                    if (
-                        not existing.pending_id.startswith(REAUTH_PENDING_PREFIX)
-                        and now_ms <= existing.approval_deadline_ms
-                        and existing.user_address.lower() == user_address.lower()
-                        and attempt_matches_config(existing, self._config)
-                    ):
-                        log.info(
-                            "builder onboarding returned existing prepared pending_id=%s ttl_s=%s",
-                            existing.pending_id,
-                            self._config.approval_ttl_s,
-                        )
-                        return build_builder_prepare_result(existing, self._config)
-                    await self._store.delete_builder_attempt(request.telegram_user_id)
-                elif existing.state in {"APPROVAL_SENT", "APPROVED"}:
-                    log.info(
-                        "builder onboarding returned in-flight/approved pending_id=%s state=%s",
-                        existing.pending_id,
-                        existing.state,
-                    )
-                    return build_builder_prepare_result(existing, self._config)
-
-            signer_address, signer_private_key = self._signer_factory()
-            params, agent_expires_at_ms, deadline_ms = build_approve_agent_params(
-                self._config,
-                user_address=user_address,
-                signer_address=signer_address,
+        async with self._user_lock(uid):
+            await self._best_effort(
+                self._store.cleanup_expired_prepared_attempts(now_ms),
+                "cleanup_expired_prepared_attempts failed",
+            )
+            res = await self._prepare_or_reuse(
+                uid,
+                m.stable_account_id(uid),
+                user_addr,
+                self._signer_factory,
+                pid=secrets.token_hex(16),
                 now_ms=now_ms,
+                can_reuse_inflight=lambda ex: not ex.pending_id.startswith(REAUTH_PENDING_PREFIX),
+                can_reuse=lambda ex: (
+                    not ex.pending_id.startswith(REAUTH_PENDING_PREFIX)
+                    and ex.user_address.lower() == user_addr.lower()
+                    and val.attempt_matches_config(ex, self._config)
+                ),
             )
-            pending_id = secrets.token_hex(16)
-            attempt = BuilderOnboardingAttempt(
-                pending_id=pending_id,
-                telegram_user_id=request.telegram_user_id,
-                account_id=stable_account_id(request.telegram_user_id),
-                user_address=user_address,
-                signer_address=signer_address,
-                signer_private_key=signer_private_key,
-                params=params,
-                state="PREPARED",
-                approval_deadline_ms=deadline_ms,
-                agent_expires_at_ms=agent_expires_at_ms,
-            )
-            await self._store.save_builder_attempt(attempt)
+        log.info("builder onboarding prepared pending_id=%s", res.pending_id)
+        return res
 
-        log.info(
-            "builder onboarding prepared pending_id=%s approval_ttl_s=%s",
-            pending_id,
-            self._config.approval_ttl_s,
-        )
-        return build_builder_prepare_result(attempt, self._config)
-
-    # --- submit ---------------------------------------------------------------
-
-    async def submit(self, request: BuilderSubmitRequest) -> BuilderOnboardingResult:
-        """Verify the wallet signature, submit to Aster, preflight, commit paused."""
-        validate_builder_config(self._config)
-        if not isinstance(request, BuilderSubmitRequest):
-            raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-        validate_telegram_user_id(request.telegram_user_id)
-        if not isinstance(request.pending_id, str) or not request.pending_id.strip():
-            raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-
+    async def submit(self, request: m.BuilderSubmitRequest) -> m.BuilderOnboardingResult:
+        """Verify wallet signature, submit to Aster, preflight, and commit paused."""
+        self._validate_submit_head(request)
         async with self._user_lock(request.telegram_user_id):
-            pending_id = request.pending_id.strip()
-            if pending_id.startswith(REAUTH_PENDING_PREFIX):
-                raise OnboardingError(OnboardingErrorCode.APPROVAL_UNKNOWN)
-            attempt = await self._store.get_builder_attempt_by_pending_id(pending_id)
-            if attempt is None or attempt.telegram_user_id != request.telegram_user_id:
-                raise OnboardingError(OnboardingErrorCode.APPROVAL_UNKNOWN)
-
-            now_ms = self._clock_ms()
-            if attempt.state == "PREPARED":
-                if now_ms > attempt.approval_deadline_ms:
-                    raise OnboardingError(OnboardingErrorCode.APPROVAL_EXPIRED)
-                signature = verify_wallet_signature(
-                    attempt,
-                    expected_user_address=attempt.user_address,
-                    signature_raw=request.signature,
-                    registration_chain_id=self._config.registration_chain_id,
-                )
-                await submit_approve_agent(
-                    self._http,
-                    self._limiter,
-                    self._store,
-                    self._config,
-                    attempt,
-                    signature,
-                    context="builder approveAgent",
-                )
-
-            if attempt.state == "APPROVAL_SENT":
-                client = await self._open_verify_client(attempt)
-                await recover_approval_sent(
-                    client,
-                    self._store,
-                    attempt,
-                    self._ephemeral_id(attempt),
-                    now_ms=now_ms,
-                    context="builder",
-                )
-
-            if attempt.state != "APPROVED":
-                raise OnboardingError(OnboardingErrorCode.AGENT_NOT_CONFIRMED)
-
-            client = await self._open_verify_client(attempt)
-            ephemeral_id = self._ephemeral_id(attempt)
-            validation = await verify_agent_with_client(
-                client,
-                ephemeral_id,
-                attempt.signer_address,
-                permission_config_from_builder(self._config),
-                checked_at_ms=self._clock_ms(),
-                context="builder",
+            a = await self._load_submit_attempt(request, REAUTH_PENDING_PREFIX, expect_reauth=False)
+            eid = f"{EPHEMERAL_PREFIX}{a.pending_id}__"
+            open_client = partial(
+                sub.open_ephemeral_client,
+                self._client_factory,
+                eid,
+                a.user_address,
+                a.signer_address,
+                a.signer_private_key,
+                self._config.trading_chain_id,
+                "builder onboarding",
             )
-            bundle = await read_signed_bundle(client, ephemeral_id, context="builder")
-            try:
-                validate_signed_bundle(
-                    bundle, expected_position_mode=self._config.expected_position_mode
-                )
-            except OnboardingError as exc:
-                await self._store.update_builder_attempt_state(
-                    attempt.pending_id, "APPROVED", last_error_code=exc.code.value
-                )
-                raise
-            try:
-                attestation = await self._verify_builder(client, attempt)
-            except OnboardingError as exc:
-                await self._store.update_builder_attempt_state(
-                    attempt.pending_id, "APPROVED", last_error_code=exc.code.value
-                )
-                raise
-
-            commit = OnboardingCommit(
-                account_id=stable_account_id(attempt.telegram_user_id),
-                telegram_user_id=attempt.telegram_user_id,
-                user_address=attempt.user_address,
-                signer_address=attempt.signer_address,
-                signer_private_key=attempt.signer_private_key,
-                validation=validation,
-                read_bundle=bundle,
-                allow_new_entries=False,
-                identity_source="builder",
-                builder_address=attestation.builder_address,
-                builder_name=attestation.builder_name,
-                builder_max_fee_rate=attestation.max_fee_rate,
-                builder_agent_expires_at_ms=attestation.agent_expires_at_ms,
-                builder_verified_at_ms=attestation.verified_at_ms,
+            v, bundle, rec, b_addr, b_name = await sub.advance_builder_attempt(
+                self,
+                a,
+                request.signature,
+                open_client,
+                eid,
+                "builder approveAgent",
+                "builder",
+                with_bundle=True,
+                record_errors=True,
+            )
+            assert bundle is not None
+            acct_id = m.stable_account_id(a.telegram_user_id)
+            commit = m.OnboardingCommit(
+                acct_id,
+                a.telegram_user_id,
+                a.user_address,
+                a.signer_address,
+                a.signer_private_key,
+                v,
+                bundle,
+                False,
+                "builder",
+                b_addr,
+                b_name,
+                str(rec.max_fee_rate),
+                a.agent_expires_at_ms,
+                self._clock_ms(),
             )
             try:
                 await self._store.commit_onboarding(commit)
             except Exception:
                 log.error("builder onboarding commit failed")
                 await self._store.update_builder_attempt_state(
-                    attempt.pending_id, "APPROVED", last_error_code="COMMIT_FAILED"
+                    a.pending_id, "APPROVED", last_error_code="COMMIT_FAILED"
                 )
-                raise OnboardingError(OnboardingErrorCode.COMMIT_FAILED) from None
-
-            account_id = commit.account_id
-            attempt.state = "COMMITTED"
-            try:
-                await self._store.update_builder_attempt_state(attempt.pending_id, "COMMITTED")
-            except Exception:
-                log.warning("builder committed attempt state update failed")
-
-            await activate_account(self._activation, account_id, context="builder onboarding")
-
-            try:
-                await self._store.delete_builder_attempt_by_pending_id(attempt.pending_id)
-            except Exception:
-                log.warning("builder committed attempt cleanup failed")
-
-            log.info("builder onboarding committed account_id=%s paused=True", account_id)
-            return BuilderOnboardingResult(
-                account_id=account_id,
-                masked_user_address=mask_address(attempt.user_address),
-                masked_signer_address=mask_address(attempt.signer_address),
-                builder_name=self._config.builder_name,
-                max_fee_rate=self._config.max_fee_rate,
-                position_mode=bundle.position_mode,
-                available_usdt=bundle.available_usdt,
-                agent_expires_at_ms=attempt.agent_expires_at_ms,
-                paused=True,
+                raise _Err(_E.COMMIT_FAILED) from None
+            a.state = "COMMITTED"
+            await self._best_effort(
+                self._store.update_builder_attempt_state(a.pending_id, "COMMITTED"),
+                "builder committed attempt state update failed",
+            )
+            await sub.activate_account(self._activation, acct_id, context="builder onboarding")
+            await self._best_effort(
+                self._store.delete_builder_attempt_by_pending_id(a.pending_id),
+                "builder committed attempt cleanup failed",
+            )
+            log.info("builder onboarding committed account_id=%s paused=True", acct_id)
+            return m.BuilderOnboardingResult(
+                acct_id,
+                m.mask_address(a.user_address),
+                m.mask_address(a.signer_address),
+                self._config.builder_name,
+                self._config.max_fee_rate,
+                bundle.position_mode,
+                bundle.available_usdt,
+                a.agent_expires_at_ms,
+                True,
             )
 
-    # --- reauthorization (same signer, no rotation) -----------------------------
+    async def reauthorize_prepare(self, telegram_user_id: int) -> m.BuilderPrepareResult:
+        return await prepare_reauth(self, telegram_user_id)
 
-    async def reauthorize_prepare(self, telegram_user_id: int) -> BuilderPrepareResult:
-        """Build a same-signer re-approval payload for the current identity."""
-        return await self._reauthorizer.prepare(telegram_user_id)
-
-    async def reauthorize_submit(self, request: BuilderSubmitRequest) -> BuilderReauthorizeResult:
-        """Verify a same-signer re-approval and repair the durable proof."""
-        return await self._reauthorizer.submit(request)
-
-    # --- internals --------------------------------------------------------------
-
-    def _ephemeral_id(self, attempt: BuilderOnboardingAttempt) -> str:
-        return f"{EPHEMERAL_PREFIX}{attempt.pending_id}__"
-
-    async def _open_verify_client(self, attempt: BuilderOnboardingAttempt) -> SignedReadClient:
-        ephemeral_id = self._ephemeral_id(attempt)
-        identity = TradingIdentity(
-            account_id=ephemeral_id,
-            user=attempt.user_address,
-            signer=attempt.signer_address,
-            chain_id=self._config.trading_chain_id,
-        )
-        identity_provider = EphemeralIdentityProvider(ephemeral_id, identity)
-        key_provider = EphemeralKeyProvider(ephemeral_id, attempt.signer_private_key)
-        try:
-            return await maybe_await(self._client_factory(identity_provider, key_provider))
-        except Exception:
-            log.warning("builder onboarding client construction failed")
-            raise OnboardingError(OnboardingErrorCode.SIGNED_READ_FAILED) from None
-
-    async def _verify_builder(
-        self, client: SignedReadClient, attempt: BuilderOnboardingAttempt
-    ) -> BuilderAttestation:
-        """Confirm the signed Builder proof before any durable commit."""
-        ephemeral_id = self._ephemeral_id(attempt)
-        try:
-            records = await client.builder(ephemeral_id)
-        except OnboardingError:
-            raise
-        except Exception as exc:
-            code = getattr(exc, "code", None)
-            log.warning("builder verify failed class=%s", type(exc).__name__)
-            raise OnboardingError(
-                OnboardingErrorCode.SIGNED_READ_FAILED,
-                exchange_code=code if isinstance(code, int) else None,
-            ) from None
-        record = validate_builder_record(
-            records,
-            user_address=attempt.user_address,
-            builder_address=self._config.builder_address,
-            max_fee_rate=self._config.max_fee_rate,
-        )
-        builder_address = normalize_address(str(record.builder_address))
-        builder_name = (
-            record.builder_name.strip()
-            if isinstance(record.builder_name, str) and record.builder_name.strip()
-            else self._config.builder_name
-        )
-        return BuilderAttestation(
-            builder_address=builder_address,
-            builder_name=builder_name,
-            max_fee_rate=str(record.max_fee_rate),
-            agent_expires_at_ms=attempt.agent_expires_at_ms,
-            verified_at_ms=self._clock_ms(),
-        )
-
-
-__all__ = [
-    "BuilderOnboardingService",
-    "EPHEMERAL_PREFIX",
-    "REAUTH_PENDING_PREFIX",
-    "datetime_from_ms",
-    "validate_builder_record",
-]
+    async def reauthorize_submit(
+        self, request: m.BuilderSubmitRequest
+    ) -> m.BuilderReauthorizeResult:
+        return await submit_reauth(self, request)

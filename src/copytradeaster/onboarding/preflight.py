@@ -1,59 +1,35 @@
-"""Unified Mainnet preflight checklist (PM-B4 Package C).
-
-Read-only by construction: every check uses signed GET endpoints
-(``agent`` / ``builder`` / ``balance`` / ``positionRisk`` / ``openOrders`` /
-``positionSide/dual`` / ``time`` / ``exchangeInfo`` / ``leverageBracket``) or a
-local command-store read.  No order writes exist on this path — the reader
-protocols expose no mutating method, so a preflight run cannot place, move, or
-cancel an order on any network.
-
-Fail-closed semantics: any unreadable or mismatched check blocks readiness,
-with one deliberate exception carried over from ``App.start`` (app.py:440):
-a position-mode metadata failure on TESTNET only warns, because a wrong-sided
-order is still rejected by the exchange.  On MAINNET the same failure blocks.
-"""
+"""Read-only unified Mainnet preflight checklist (signed GETs and local journal only)."""
 
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlsplit
 
 from eth_utils import is_address
 
-from copytradeaster.aster.models import (
-    AgentDTO,
-    ExchangeInfo,
-    LeverageBracketResponse,
-)
+from copytradeaster.aster.models import ExchangeInfo, LeverageBracketResponse
 from copytradeaster.aster.network_profile import AsterNetworkProfile
 from copytradeaster.logging_utils import get_logger
-from copytradeaster.onboarding.builder import validate_builder_record
-from copytradeaster.onboarding.direct import validate_agent_permissions
-from copytradeaster.onboarding.errors import OnboardingError
-from copytradeaster.onboarding.models import DirectOnboardingConfig
-from copytradeaster.onboarding.providers import SignedReadClient
+
+from .errors import OnboardingError
+from .models import DirectOnboardingConfig
+from .providers import SignedReadClient
+from .validation import validate_agent_permissions, validate_builder_record
 
 log = get_logger(__name__)
-
 CLOCK_DRIFT_MAX_MS = 2000
 
 
 class PreflightExchangeReads(SignedReadClient, Protocol):
-    """GET-only exchange surface needed by the checklist (no order writes)."""
-
     async def server_time(self) -> int: ...
-
     async def exchange_info(self, force: bool = False) -> ExchangeInfo: ...
-
     async def leverage_bracket(self, account_id: str, symbol: str) -> LeverageBracketResponse: ...
 
 
 class PreflightSettings(Protocol):
-    """Structural view of Settings; avoids importing config into onboarding."""
-
     rest_base_url: str
     ws_user_base: str
     position_mode: str
@@ -67,8 +43,6 @@ class PreflightCommands(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class PreflightCheck:
-    """One checklist row; ``detail`` is operator-safe (no secrets/keys)."""
-
     name: str
     ok: bool
     blocked: bool
@@ -83,53 +57,44 @@ class MainnetPreflightReport:
 
     @property
     def blocked(self) -> bool:
-        return any(check.blocked for check in self.checks)
+        return any(c.blocked for c in self.checks)
 
     @property
     def ready(self) -> bool:
-        return not self.blocked and all(check.ok for check in self.checks)
+        return not self.blocked and all(c.ok for c in self.checks)
 
     def blocked_names(self) -> tuple[str, ...]:
-        return tuple(check.name for check in self.checks if check.blocked)
+        return tuple(c.name for c in self.checks if c.blocked)
 
 
-def _pass(name: str, detail: str) -> PreflightCheck:
-    return PreflightCheck(name=name, ok=True, blocked=False, detail=detail)
+def _host(url: str) -> str:
+    return (urlsplit(url).hostname or "").lower().rstrip(".")
 
 
-def _block(name: str, detail: str) -> PreflightCheck:
-    return PreflightCheck(name=name, ok=False, blocked=True, detail=detail)
-
-
-def _supports_symbol_arg(fn: Callable[..., object]) -> bool:
+async def _read[T](coro: Awaitable[T], label: str) -> tuple[bool, T | None]:
     try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "symbol" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
+        return True, await coro
+    except Exception as exc:
+        log.warning("preflight %s read failed (%s)", label, type(exc).__name__)
+        return False, None
 
 
-async def _read_preflight_open_orders(
-    reads: PreflightExchangeReads,
-    account_id: str,
-    whitelist: list[str],
-    positions: list,
+async def _read_open_orders(
+    reads: PreflightExchangeReads, acct: str, whitelist: list[str], positions: list
 ) -> list:
     scope = {str(s).strip().upper() for s in whitelist if str(s).strip()} | {
         str(p.symbol).strip().upper() for p in positions if p.position_amt != 0
     }
-    if scope and len(scope) < 40 and _supports_symbol_arg(reads.open_orders):
-        orders: list = []
-        for sym in sorted(scope):
-            orders.extend(await reads.open_orders(account_id, symbol=sym))
-        return orders
-    return list(await reads.open_orders(account_id))
-
-
-def _warn(name: str, detail: str) -> PreflightCheck:
-    return PreflightCheck(name=name, ok=False, blocked=False, detail=detail)
+    try:
+        ps = inspect.signature(reads.open_orders).parameters
+        has_sym = "symbol" in ps or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values()
+        )
+    except (TypeError, ValueError):
+        has_sym = False
+    if scope and len(scope) < 40 and has_sym:
+        return [o for sym in sorted(scope) for o in await reads.open_orders(acct, symbol=sym)]
+    return list(await reads.open_orders(acct))
 
 
 async def run_mainnet_preflight(
@@ -147,200 +112,132 @@ async def run_mainnet_preflight(
     now_ms: Callable[[], int],
     clock_drift_max_ms: int = CLOCK_DRIFT_MAX_MS,
 ) -> MainnetPreflightReport:
-    """Evaluate the unified checklist; never raises, never writes orders."""
+    """Evaluate the 11-item read-only checklist; never raises, never writes orders."""
     checks: list[PreflightCheck] = []
+    p, s, a = profile, settings, account_id
 
-    # 1. host/profile: the composed Settings must point at the profile's hosts,
-    # and mainnet additionally requires the explicit allow_mainnet override.
-    rest_host = (urlsplit(settings.rest_base_url).hostname or "").lower().rstrip(".")
-    ws_host = (urlsplit(settings.ws_user_base).hostname or "").lower().rstrip(".")
-    profile_rest = (urlsplit(profile.rest_base_url).hostname or "").lower().rstrip(".")
-    profile_ws = (urlsplit(profile.ws_user_base).hostname or "").lower().rstrip(".")
-    if rest_host != profile_rest or ws_host != profile_ws:
-        checks.append(_block("host_profile", f"settings hosts do not match {profile.name} profile"))
-    elif profile.is_mainnet and not settings.allow_mainnet:
-        checks.append(_block("host_profile", "MAINNET profile requires allow_mainnet"))
+    def add(name: str, ok: bool, detail: str, *, warn: bool = False) -> None:
+        checks.append(PreflightCheck(name, ok, not ok and not warn, detail))
+
+    h_ok = (_host(s.rest_base_url), _host(s.ws_user_base)) == (
+        _host(p.rest_base_url),
+        _host(p.ws_user_base),
+    )
+    if not h_ok:
+        add("host_profile", False, f"settings hosts do not match {p.name} profile")
+    elif p.is_mainnet and not s.allow_mainnet:
+        add("host_profile", False, "MAINNET profile requires allow_mainnet")
     else:
-        checks.append(_pass("host_profile", f"hosts match {profile.name} profile"))
+        add("host_profile", True, f"hosts match {p.name} profile")
 
-    # 2. trading chain: re-assert the profile invariant defensively.
-    want_chain = 1666 if profile.is_mainnet else 714
-    if profile.trading_chain_id != want_chain or profile.registration_chain_id != 56:
-        checks.append(
-            _block(
-                "trading_chain",
-                f"{profile.name} profile carries unexpected chains",
-            )
+    ch_ok = p.trading_chain_id == (1666 if p.is_mainnet else 714) and p.registration_chain_id == 56
+    add(
+        "trading_chain",
+        ch_ok,
+        f"trading={p.trading_chain_id} registration=56" if ch_ok else f"{p.name} bad chains",
+    )
+
+    ok, srv_ms = await _read(reads.server_time(), "clock")
+    if not ok or srv_ms is None:
+        add("clock", False, "server time unreadable")
+    else:
+        d = abs(int(srv_ms) - int(now_ms()))
+        ok_d = d <= clock_drift_max_ms
+        add(
+            "clock", ok_d, f"drift {d}ms" if ok_d else f"drift {d}ms exceeds {clock_drift_max_ms}ms"
         )
-    else:
-        checks.append(
-            _pass(
-                "trading_chain",
-                f"trading={profile.trading_chain_id} registration=56",
-            )
-        )
 
-    # 3. clock: exchange time must be inside the nonce window.
-    try:
-        server_ms = int(await reads.server_time())
-        drift = abs(server_ms - int(now_ms()))
-        if drift > clock_drift_max_ms:
-            checks.append(_block("clock", f"drift {drift}ms exceeds {clock_drift_max_ms}ms"))
-        else:
-            checks.append(_pass("clock", f"drift {drift}ms"))
-    except Exception as exc:
-        log.warning("preflight clock read failed (%s)", type(exc).__name__)
-        checks.append(_block("clock", "server time unreadable"))
-
-    # 4-5. signer + Agent perms share one signed agent read.
-    agent: AgentDTO | None = None
-    try:
-        agent = await reads.agent(account_id)
-    except Exception as exc:
-        log.warning("preflight agent read failed (%s)", type(exc).__name__)
-        checks.append(_block("signer", "agent record unreadable"))
-        checks.append(_block("agent_perms", "agent record unreadable"))
+    ok, agent = await _read(reads.agent(a), "agent")
+    if not ok or agent is None:
+        add("signer", False, "agent record unreadable")
+        add("agent_perms", False, "agent record unreadable")
     else:
-        actual = (agent.agent_address or "").strip().lower()
-        expected = expected_signer_address.strip().lower()
-        if not actual or not is_address(expected_signer_address.strip()) or actual != expected:
-            checks.append(_block("signer", "agent/signer mismatch"))
+        exp = expected_signer_address.strip()
+        s_ok = bool((agent.agent_address or "").strip().lower() == exp.lower() and is_address(exp))
+        add("signer", s_ok, "agent matches signer" if s_ok else "agent/signer mismatch")
+        if not s_ok:
+            add("agent_perms", False, "agent/signer mismatch")
         else:
-            checks.append(_pass("signer", "agent address matches expected signer"))
-        if agent is not None and any(c.name == "signer" and c.ok for c in checks):
             try:
-                validate_agent_permissions(
-                    agent,
-                    expected_signer_address,
-                    agent_config,
-                    checked_at_ms=int(now_ms()),
-                )
+                validate_agent_permissions(agent, exp, agent_config, checked_at_ms=int(now_ms()))
+                add("agent_perms", True, "read+perp granted, no withdraw, unexpired")
             except OnboardingError as exc:
-                checks.append(_block("agent_perms", f"agent policy rejected: {exc.code.value}"))
+                add("agent_perms", False, f"agent policy rejected: {exc.code.value}")
             except Exception:
-                checks.append(_block("agent_perms", "agent policy check failed"))
-            else:
-                checks.append(_pass("agent_perms", "read+perp granted, no withdraw, unexpired"))
-        elif not any(c.name == "agent_perms" for c in checks):
-            checks.append(_block("agent_perms", "agent/signer mismatch"))
+                add("agent_perms", False, "agent policy check failed")
 
-    # 6. Builder proof: exact record required only when a builder is configured.
     if not builder_address:
-        checks.append(_pass("builder_proof", "no builder configured"))
+        add("builder_proof", True, "no builder configured")
     elif agent is None:
-        checks.append(_block("builder_proof", "agent record unreadable"))
+        add("builder_proof", False, "agent record unreadable")
     else:
-        try:
-            records = await reads.builder(account_id)
-            validate_builder_record(
-                list(records),
-                user_address=user_address,
-                builder_address=builder_address,
-                max_fee_rate=builder_max_fee_rate,
-            )
-        except OnboardingError as exc:
-            checks.append(_block("builder_proof", f"builder proof rejected: {exc.code.value}"))
-        except Exception:
-            log.warning("preflight builder read failed")
-            checks.append(_block("builder_proof", "builder record unreadable"))
+        ok, recs = await _read(reads.builder(a), "builder")
+        if not ok or recs is None:
+            add("builder_proof", False, "builder record unreadable")
         else:
-            checks.append(_pass("builder_proof", "builder record verified"))
-
-    # 7. position mode: fail CLOSED on MAINNET (app.py:440 is fail-open today).
-    want_hedge = settings.position_mode.strip().upper() == "HEDGE"
-    try:
-        is_hedge = bool(await reads.get_position_mode(account_id))
-    except Exception:
-        log.warning("preflight position-mode read failed")
-        if profile.is_mainnet:
-            checks.append(_block("position_mode", "mode metadata unreadable on MAINNET"))
-        else:
-            checks.append(
-                _warn("position_mode", "mode metadata unreadable; exchange rejects wrong-side")
-            )
-    else:
-        if is_hedge != want_hedge:
-            checks.append(
-                _block(
-                    "position_mode",
-                    f"exchange={('HEDGE' if is_hedge else 'ONE_WAY')} "
-                    f"want={settings.position_mode.strip().upper()}",
+            try:
+                validate_builder_record(
+                    list(recs),
+                    user_address=user_address,
+                    builder_address=builder_address,
+                    max_fee_rate=builder_max_fee_rate,
                 )
-            )
-        else:
-            checks.append(_pass("position_mode", settings.position_mode.strip().upper()))
+                add("builder_proof", True, "builder record verified")
+            except OnboardingError as exc:
+                add("builder_proof", False, f"builder proof rejected: {exc.code.value}")
 
-    # 8. follower readable: balances, positions, open orders.
+    want = s.position_mode.strip().upper()
+    ok, is_hedge = await _read(reads.get_position_mode(a), "position-mode")
+    if not ok:
+        # Fail closed on MAINNET; testnet warns because Aster rejects wrong-side orders anyway.
+        msg = "mode unreadable on MAINNET" if p.is_mainnet else "mode unreadable; exchange enforces"
+        add("position_mode", False, msg, warn=not p.is_mainnet)
+    else:
+        act = "HEDGE" if is_hedge else "ONE_WAY"
+        add("position_mode", act == want, want if act == want else f"exchange={act} want={want}")
+
     try:
-        balances = list(await reads.balance(account_id))
-        positions = list(await reads.position_risk(account_id))
-        open_orders = await _read_preflight_open_orders(
-            reads, account_id, list(settings.symbol_whitelist or ()), positions
+        bal, pos = list(await reads.balance(a)), list(await reads.position_risk(a))
+        ords = await _read_open_orders(reads, a, list(s.symbol_whitelist or ()), pos)
+        oq = sum(1 for x in pos if x.position_amt != 0)
+        add(
+            "follower_readable",
+            True,
+            f"balances={len(bal)} open_positions={oq} open_orders={len(ords)}",
         )
     except Exception:
         log.warning("preflight follower reads failed")
-        checks.append(_block("follower_readable", "balance/positions/orders unreadable"))
+        add("follower_readable", False, "balance/positions/orders unreadable")
+
+    ok, info = await _read(reads.exchange_info(), "exchangeInfo")
+    if not ok:
+        add("exchange_info", False, "exchangeInfo unreadable")
     else:
-        open_qty = sum(1 for p in positions if p.position_amt != 0)
-        checks.append(
-            _pass(
-                "follower_readable",
-                f"balances={len(balances)} open_positions={open_qty} "
-                f"open_orders={len(open_orders)}",
-            )
+        n_tr = sum(
+            1 for x in (getattr(info, "symbols", []) or []) if getattr(x, "status", "") == "TRADING"
+        )
+        add("exchange_info", n_tr > 0, f"TRADING symbols={n_tr}" if n_tr else "no TRADING symbols")
+
+    wl = list(s.symbol_whitelist or [])
+    if not wl:
+        add("leverage_prep", False, "symbol whitelist is empty")
+    else:
+        ok, br = await _read(reads.leverage_bracket(a, wl[0]), "leverage bracket")
+        cnt = len(getattr(br, "brackets", []) or [])
+        add(
+            "leverage_prep",
+            ok,
+            f"{wl[0]} brackets={cnt}" if ok else f"bracket unreadable {wl[0]}",
+            warn=not ok,
         )
 
-    # 9. exchangeInfo readable with tradable symbols.
-    try:
-        info = await reads.exchange_info()
-        symbols = list(getattr(info, "symbols", []) or [])
-        tradable = [s for s in symbols if getattr(s, "status", "") == "TRADING"]
-    except Exception:
-        log.warning("preflight exchangeInfo read failed")
-        checks.append(_block("exchange_info", "exchangeInfo unreadable"))
+    ok, rows = await _read(commands.in_flight(), "in-flight")
+    if not ok:
+        add("no_inflight", False, "command journal unreadable")
     else:
-        if not tradable:
-            checks.append(_block("exchange_info", "exchangeInfo has no TRADING symbols"))
-        else:
-            checks.append(_pass("exchange_info", f"TRADING symbols={len(tradable)}"))
-
-    # 10. leverage prep: bracket readable for the first whitelisted symbol.
-    # Warn-only: the control-plane worker retries and the executor P0 gate
-    # fails closed per order, so an unreadable bracket must not block boot.
-    whitelist = list(settings.symbol_whitelist or [])
-    if not whitelist:
-        checks.append(_block("leverage_prep", "symbol whitelist is empty"))
-    else:
-        try:
-            bracket = await reads.leverage_bracket(account_id, whitelist[0])
-            count = len(getattr(bracket, "brackets", []) or [])
-        except Exception:
-            log.warning("preflight leverage bracket read failed")
-            checks.append(_warn("leverage_prep", f"bracket unreadable for {whitelist[0]}"))
-        else:
-            checks.append(_pass("leverage_prep", f"{whitelist[0]} brackets={count}"))
-
-    # 11. no unresolved SENDING/UNKNOWN: any in-flight row blocks readiness.
-    try:
-        rows = list(await commands.in_flight())
-    except Exception:
-        log.warning("preflight in-flight read failed")
-        checks.append(_block("no_inflight", "command journal unreadable"))
-    else:
-        if rows:
-            checks.append(_block("no_inflight", f"{len(rows)} unresolved command(s)"))
-        else:
-            checks.append(_pass("no_inflight", "no unresolved commands"))
-
-    return MainnetPreflightReport(profile=profile.name, account_id=account_id, checks=tuple(checks))
-
-
-__all__ = [
-    "CLOCK_DRIFT_MAX_MS",
-    "MainnetPreflightReport",
-    "PreflightCheck",
-    "PreflightCommands",
-    "PreflightExchangeReads",
-    "PreflightSettings",
-    "run_mainnet_preflight",
-]
+        add(
+            "no_inflight",
+            not rows,
+            f"{len(rows)} unresolved command(s)" if rows else "no unresolved commands",
+        )
+    return MainnetPreflightReport(p.name, a, tuple(checks))

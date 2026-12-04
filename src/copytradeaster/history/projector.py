@@ -1,26 +1,15 @@
-"""Pure follower quantity projection. No trading actions, I/O or guessed seed.
-
-Caller proves coverage and supplies quantity at the boundary. 'complete' here
-means a known episode beginning, not complete financial accounting or freshness.
-Published reference reconciliation for late backfill belongs to persistence.
-"""
+"""Pure follower quantity projection from fills and authoritative starting seeds."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal, localcontext
+from typing import Literal
 
 from copytradeaster.aster.models import UserTradeDTO
 from copytradeaster.domain.models import PosSide, Side
-from copytradeaster.history.models import (
-    Episode,
-    EpisodeTransition,
-    FillAllocation,
-    PositionSeed,
-    ProjectionResult,
-    TradeSource,
-)
+from copytradeaster.history import models as hm
 
 ZERO = Decimal(0)
 
@@ -29,51 +18,36 @@ def project_with_transitions(
     fills: Sequence[UserTradeDTO],
     *,
     symbol: str,
-    seeds: Mapping[PosSide, PositionSeed],
+    seeds: Mapping[PosSide, hm.PositionSeed],
     reference: Callable[[UserTradeDTO, str], str],
-    order_sources: Mapping[int, TradeSource] | None = None,
-) -> ProjectionResult:
-    """Project episodes and the semantic transitions that built them.
-
-    Reference factory receives the first fill and direction, including flip
-    remainders. Every nonzero ``entry``/``exit`` allocation appends one
-    transition carrying the state right after it was applied, so events
-    derived later describe the transition itself instead of re-reading
-    episode totals (which diverge between one batch and sequential
-    publications of the same fills).
-    """
-    sources = order_sources or {}
-    ordered = sorted(fills, key=lambda fill: (fill.time, fill.trade_id))
-    seen: dict[int, UserTradeDTO] = {}
-    active: dict[PosSide, Episode] = {}
-    quantities = {leg: seed.quantity for leg, seed in seeds.items()}
-    completed: list[Episode] = []
-    transitions: list[EpisodeTransition] = []
+    order_sources: Mapping[int, hm.TradeSource] | None = None,
+) -> hm.ProjectionResult:
+    """Project episodes and per-allocation transitions in stable (occurred_at, trade_id) order."""
     if PosSide.BOTH in seeds and len(seeds) > 1:
         raise ValueError("mixed position modes require an explicit boundary")
+    sources = order_sources or {}
+    seen: dict[int, UserTradeDTO] = {}
+    active: dict[PosSide, hm.Episode] = {}
+    quantities = {leg: seed.quantity for leg, seed in seeds.items()}
+    completed: list[hm.Episode] = []
+    transitions: list[hm.EpisodeTransition] = []
     for leg, seed in seeds.items():
         if leg != PosSide.BOTH and seed.quantity is not None and seed.quantity < 0:
             raise ValueError("hedge seed quantity must be nonnegative")
         if seed.quantity != ZERO:
-            direction = (
-                "unknown"
-                if seed.quantity is None
-                else "short"
-                if leg == PosSide.SHORT or seed.quantity < 0
-                else "long"
-            )
-            active[leg] = _empty(
+            qty = None if seed.quantity is None else abs(seed.quantity)
+            active[leg] = hm.Episode(
                 seed.public_ref or "",
                 symbol,
                 leg,
-                direction,
+                _direction(leg, seed.quantity),
                 None,
-                abs(seed.quantity) if seed.quantity is not None else None,
-                "partial_history",
+                None,
+                qty,
+                quality="partial_history",
             )
-    with localcontext() as context:
-        context.prec = 80
-        for fill in ordered:
+    with localcontext(prec=80):
+        for fill in sorted(fills, key=lambda f: (f.time, f.trade_id)):
             if fill.symbol != symbol or fill.position_side not in seeds:
                 raise ValueError("fill scope has no authoritative seed")
             if fill.trade_id in seen:
@@ -83,14 +57,14 @@ def project_with_transitions(
             seen[fill.trade_id] = fill
             leg = fill.position_side
             quantity = quantities[leg]
-            source = sources.get(fill.order_id, "unknown")
+            src = sources.get(fill.order_id, "unknown")
             if quantity is None:
-                episode = active[leg]
+                ep = active[leg]
                 active[leg] = replace(
-                    episode,
-                    realized_pnl_gross=episode.realized_pnl_gross + fill.realized_pnl,
-                    source=_source(episode, source),
-                    allocations=episode.allocations + (_allocation(fill, fill.qty, "unknown"),),
+                    ep,
+                    realized_pnl_gross=ep.realized_pnl_gross + fill.realized_pnl,
+                    source=_source(ep, src),
+                    allocations=ep.allocations + (_alloc(fill, fill.qty, "unknown"),),
                 )
                 continue
             delta = fill.qty if fill.side == Side.BUY else -fill.qty
@@ -104,144 +78,104 @@ def project_with_transitions(
             if not closing and fill.realized_pnl != ZERO:
                 raise ValueError("realized PnL on entry contradicts known starting position")
             if closing:
-                episode = active[leg]
-                remaining = abs(quantity) - close_qty
+                ep, rem = active[leg], abs(quantity) - close_qty
                 if close_qty != ZERO:
-                    transitions.append(
-                        EpisodeTransition(
-                            ref=episode.public_ref,
-                            symbol=symbol,
-                            leg=leg,
-                            trade_id=fill.trade_id,
-                            order_id=fill.order_id,
-                            role="exit",
-                            occurred_at=fill.time,
-                            qty=close_qty,
-                            remainder=remaining,
-                            price=fill.price,
-                            closed_gross=_closed_gross(fill, close_qty),
-                        )
+                    gross = (
+                        fill.realized_pnl
+                        if close_qty == fill.qty
+                        else fill.realized_pnl * close_qty / fill.qty
                     )
-                episode = replace(
-                    episode,
-                    remaining_qty=remaining,
-                    exit_qty=episode.exit_qty + close_qty,
-                    exit_quote=episode.exit_quote + close_qty * fill.price,
-                    realized_pnl_gross=episode.realized_pnl_gross + fill.realized_pnl,
-                    source=_source(episode, source),
-                    closed_at=fill.time if remaining == ZERO else None,
-                    allocations=episode.allocations + (_allocation(fill, close_qty, "exit"),),
+                    transitions.append(_transition(ep, fill, "exit", close_qty, rem, gross))
+                ep = replace(
+                    ep,
+                    remaining_qty=rem,
+                    exit_qty=ep.exit_qty + close_qty,
+                    exit_quote=ep.exit_quote + close_qty * fill.price,
+                    realized_pnl_gross=ep.realized_pnl_gross + fill.realized_pnl,
+                    source=_source(ep, src),
+                    closed_at=fill.time if rem == ZERO else None,
+                    allocations=ep.allocations + (_alloc(fill, close_qty, "exit"),),
                 )
-                if remaining == ZERO:
-                    completed.append(episode)
+                if rem == ZERO:
+                    completed.append(ep)
                     del active[leg]
                 else:
-                    active[leg] = episode
+                    active[leg] = ep
             if entry_qty:
                 if leg not in active:
-                    direction = "short" if leg == PosSide.SHORT or delta < ZERO else "long"
-                    active[leg] = _empty(
-                        reference(fill, direction),
-                        symbol,
-                        leg,
-                        direction,
-                        fill.time,
-                        ZERO,
-                        "complete",
+                    direction = _direction(leg, delta)
+                    active[leg] = hm.Episode(
+                        reference(fill, direction), symbol, leg, direction, fill.time, None, ZERO
                     )
-                episode = active[leg]
-                remainder_after = (episode.remaining_qty or ZERO) + entry_qty
-                transitions.append(
-                    EpisodeTransition(
-                        ref=episode.public_ref,
-                        symbol=symbol,
-                        leg=leg,
-                        trade_id=fill.trade_id,
-                        order_id=fill.order_id,
-                        role="entry",
-                        occurred_at=fill.time,
-                        qty=entry_qty,
-                        remainder=remainder_after,
-                        price=fill.price,
-                        closed_gross=ZERO,
-                    )
-                )
+                ep = active[leg]
+                rem = (ep.remaining_qty or ZERO) + entry_qty
+                transitions.append(_transition(ep, fill, "entry", entry_qty, rem, ZERO))
                 active[leg] = replace(
-                    episode,
-                    remaining_qty=(episode.remaining_qty or ZERO) + entry_qty,
-                    entry_qty=episode.entry_qty + entry_qty,
-                    entry_quote=episode.entry_quote + entry_qty * fill.price,
-                    source=_source(episode, source),
-                    allocations=episode.allocations + (_allocation(fill, entry_qty, "entry"),),
+                    ep,
+                    remaining_qty=rem,
+                    entry_qty=ep.entry_qty + entry_qty,
+                    entry_quote=ep.entry_quote + entry_qty * fill.price,
+                    source=_source(ep, src),
+                    allocations=ep.allocations + (_alloc(fill, entry_qty, "entry"),),
                 )
             quantities[leg] = quantity + delta
+    all_eps = completed + list(active.values())
     episodes = tuple(
-        sorted(
-            completed + list(active.values()),
-            key=lambda e: (e.opened_at if e.opened_at is not None else -1, e.public_ref),
-        )
+        sorted(all_eps, key=lambda e: (-1 if e.opened_at is None else e.opened_at, e.public_ref))
     )
-    ordered_transitions = tuple(
-        sorted(transitions, key=lambda item: (item.occurred_at, item.trade_id))
-    )
-    return ProjectionResult(episodes=episodes, transitions=ordered_transitions)
+    ordered = tuple(sorted(transitions, key=lambda t: (t.occurred_at, t.trade_id)))
+    return hm.ProjectionResult(episodes, ordered)
 
 
 def project_episodes(
     fills: Sequence[UserTradeDTO],
     *,
     symbol: str,
-    seeds: Mapping[PosSide, PositionSeed],
+    seeds: Mapping[PosSide, hm.PositionSeed],
     reference: Callable[[UserTradeDTO, str], str],
-    order_sources: Mapping[int, TradeSource] | None = None,
-) -> tuple[Episode, ...]:
-    """Project episodes only; transitions are available via project_with_transitions."""
+    order_sources: Mapping[int, hm.TradeSource] | None = None,
+) -> tuple[hm.Episode, ...]:
+    """Project episodes without returning transitions."""
     return project_with_transitions(
         fills, symbol=symbol, seeds=seeds, reference=reference, order_sources=order_sources
     ).episodes
 
 
-def _closed_gross(fill: UserTradeDTO, close_qty: Decimal) -> Decimal:
-    """Gross of exactly the closed share of one exit allocation.
-
-    A fill that closes exactly its own quantity carries its full realized
-    PnL; a flip fill that also opens the next episode attributes only the
-    closed share, pro-rata by ``close_qty`` over the fill quantity. This is
-    the fill-level share of this transition, distinct from the episode-level
-    pro-rata split of the episode total kept in the allocation index.
-    """
-    if close_qty == fill.qty:
-        return fill.realized_pnl
-    return fill.realized_pnl * close_qty / fill.qty
+def _direction(leg: PosSide, qty: Decimal | None) -> Literal["long", "short", "unknown"]:
+    return "unknown" if qty is None else ("short" if leg == PosSide.SHORT or qty < ZERO else "long")
 
 
-def _empty(ref, symbol, leg, direction, opened_at, quantity, quality) -> Episode:
-    return Episode(
-        ref,
-        symbol,
-        leg,
-        direction,
-        opened_at,
-        None,
-        quantity,
-        ZERO,
-        ZERO,
-        ZERO,
-        ZERO,
-        ZERO,
-        "unknown",
-        quality,
-        (),
+def _alloc(
+    fill: UserTradeDTO, qty: Decimal, role: Literal["entry", "exit", "unknown"]
+) -> hm.FillAllocation:
+    return hm.FillAllocation(fill.trade_id, fill.order_id, qty, role, fill.time)
+
+
+def _transition(
+    ep: hm.Episode,
+    fill: UserTradeDTO,
+    role: Literal["entry", "exit"],
+    qty: Decimal,
+    rem: Decimal | None,
+    gross: Decimal,
+) -> hm.EpisodeTransition:
+    f = fill
+    return hm.EpisodeTransition(
+        ep.public_ref,
+        ep.symbol,
+        ep.position_side,
+        f.trade_id,
+        f.order_id,
+        role,
+        f.time,
+        qty,
+        rem,
+        f.price,
+        gross,
     )
 
 
-def _allocation(fill: UserTradeDTO, qty: Decimal, role) -> FillAllocation:
-    return FillAllocation(fill.trade_id, fill.order_id, qty, role, fill.time)
-
-
-def _source(episode: Episode, new: TradeSource) -> TradeSource:
-    if not episode.allocations:
-        return new if episode.quality == "complete" else "unknown"
-    if "unknown" in (episode.source, new):
-        return "unknown"
-    return new if episode.source == new else "mixed"
+def _source(ep: hm.Episode, new: hm.TradeSource) -> hm.TradeSource:
+    if not ep.allocations:
+        return new if ep.quality == "complete" else "unknown"
+    return "unknown" if "unknown" in (ep.source, new) else (new if ep.source == new else "mixed")

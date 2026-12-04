@@ -1,8 +1,4 @@
-"""Protocols for the boundaries the Aster adapter depends on.
-
-The adapter knows nothing about SQLite; storage-backed implementations live in
-credentials/service.py and storage/repositories.py.
-"""
+"""Protocols for Aster adapter dependencies (identities, keys, nonces)."""
 
 from __future__ import annotations
 
@@ -16,15 +12,10 @@ class IdentityProvider(Protocol):
 
 
 class KeyProvider(Protocol):
-    def private_key(self, account_id: str) -> str:
-        """Signer key (trading context)."""
-        ...
-
-    def main_private_key(self, account_id: str) -> str | None:
-        """Main wallet key (registration context), if stored."""
-        ...
+    def private_key(self, account_id: str) -> str: ...
+    def main_private_key(self, account_id: str) -> str | None: ...
 
 
 class NonceSource(Protocol):
     async def next_nonce(self, signer: str) -> int:
-        """MUST commit/persist BEFORE returning (persist-before-send contract)."""
+        """Persist/commit nonce before returning (persist-before-send contract)."""

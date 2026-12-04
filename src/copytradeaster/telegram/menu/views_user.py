@@ -2,85 +2,75 @@
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from aiogram.filters.callback_data import CallbackData
+from aiogram.types import InlineKeyboardMarkup, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from copytradeaster.application.models import (
-    ActivityFeedPage,
-    AsterState,
-    Confirmation,
-    ConfirmationAction,
-    CopyState,
-    DashboardDTO,
-    NotificationSettingsDTO,
-    PermissionsState,
-    RiskDTO,
-    StatusDTO,
-    StatusReason,
-    StatusRemediation,
-    StatusState,
-    SystemState,
-)
+from copytradeaster.application import models as m
 from copytradeaster.notifications.worker import trade_keyboard
-from copytradeaster.telegram.menu.callbacks import MenuAction, Screen, _cb
+from copytradeaster.telegram.menu.callbacks import MenuAction as A
+from copytradeaster.telegram.menu.callbacks import Screen as S
+from copytradeaster.telegram.menu.callbacks import _cb
 from copytradeaster.telegram.menu.sessions import MenuView
 
-_SYSTEM_ICONS: dict[SystemState, str] = {
-    SystemState.READY: "🟢",
-    SystemState.STALE: "🟠",
-    SystemState.DEGRADED: "🟠",
-    SystemState.UNKNOWN: "⚪",
+_Btn = tuple[str, A | str | CallbackData]
+_SYSTEM = {
+    m.SystemState.READY: ("🟢", "работает"),
+    m.SystemState.STALE: ("🟠", "данные устарели"),
+    m.SystemState.DEGRADED: ("🟠", "нужна проверка"),
+    m.SystemState.UNKNOWN: ("⚪", "неизвестно"),
 }
-_SYSTEM_LABELS: dict[SystemState, str] = {
-    SystemState.READY: "работает",
-    SystemState.STALE: "данные устарели",
-    SystemState.DEGRADED: "нужна проверка",
-    SystemState.UNKNOWN: "неизвестно",
+_COPY_LABELS = {
+    m.CopyState.EMPTY: "счёт не подключён",
+    m.CopyState.ACTIVE: "включено",
+    m.CopyState.PAUSED: "новые входы на паузе",
+    m.CopyState.DEGRADED: "нужна проверка",
+    m.CopyState.BLOCKED: "недоступно",
 }
-_COPY_LABELS: dict[CopyState, str] = {
-    CopyState.EMPTY: "счёт не подключён",
-    CopyState.ACTIVE: "включено",
-    CopyState.PAUSED: "новые входы на паузе",
-    CopyState.DEGRADED: "нужна проверка",
-    CopyState.BLOCKED: "недоступно",
+_STATUS_LABELS = {
+    m.StatusState.READY: "всё в порядке",
+    m.StatusState.STALE: "данные устарели",
+    m.StatusState.DEGRADED: "нужна проверка",
+    m.StatusState.BLOCKED: "требуется действие",
 }
-_STATUS_LABELS: dict[StatusState, str] = {
-    StatusState.READY: "всё в порядке",
-    StatusState.STALE: "данные устарели",
-    StatusState.DEGRADED: "нужна проверка",
-    StatusState.BLOCKED: "требуется действие",
+_ASTER_LABELS = {
+    m.AsterState.OK: "подключён",
+    m.AsterState.STALE: "данные устарели",
+    m.AsterState.BLOCKED: "недоступен",
+    m.AsterState.UNKNOWN: "неизвестно",
 }
-_ASTER_LABELS: dict[AsterState, str] = {
-    AsterState.OK: "подключён",
-    AsterState.STALE: "данные устарели",
-    AsterState.BLOCKED: "недоступен",
-    AsterState.UNKNOWN: "неизвестно",
+_PERMISSIONS_LABELS = {
+    m.PermissionsState.VALID: "подтверждены",
+    m.PermissionsState.STALE: "устарели",
+    m.PermissionsState.BLOCKED: "отклонены",
+    m.PermissionsState.UNAVAILABLE: "не проверены",
 }
-_PERMISSIONS_LABELS: dict[PermissionsState, str] = {
-    PermissionsState.VALID: "подтверждены",
-    PermissionsState.STALE: "устарели",
-    PermissionsState.BLOCKED: "отклонены",
-    PermissionsState.UNAVAILABLE: "не проверены",
+_STATUS_REASON_NOTICES = {
+    m.StatusReason.NONE: None,
+    m.StatusReason.ACCOUNT_NOT_CONNECTED: "Счёт подписчика не подключён.",
+    m.StatusReason.ACCOUNT_DISCONNECTED: "Счёт отключён. Подключите его заново, чтобы продолжить.",
+    m.StatusReason.SYSTEM_NOT_READY: "Система пока не готова.",
+    m.StatusReason.SYSTEM_STALE: "Данные системы устарели.",
+    m.StatusReason.SYSTEM_DEGRADED: "Система требует проверки.",
+    m.StatusReason.ASTER_UNAVAILABLE: "Aster временно не отвечает.",
+    m.StatusReason.SNAPSHOT_MISSING: "Снимок позиций пока не получен.",
+    m.StatusReason.SNAPSHOT_STALE: "Снимок позиций устарел.",
+    m.StatusReason.PERMISSION_UNAVAILABLE: "Права подключения пока не проверены.",
+    m.StatusReason.PERMISSION_STALE: "Проверка прав устарела.",
+    m.StatusReason.PERMISSION_INVALID: "Права подключения отклонены. Продолжите в чате с ботом.",
+    m.StatusReason.COPY_BLOCKED: "Копирование заблокировано. Продолжите в чате с ботом.",
+    m.StatusReason.COPY_DEGRADED: "Копирование требует проверки.",
 }
-_STATUS_REASON_NOTICES: dict[StatusReason, str | None] = {
-    StatusReason.NONE: None,
-    StatusReason.ACCOUNT_NOT_CONNECTED: "Счёт подписчика не подключён.",
-    StatusReason.ACCOUNT_DISCONNECTED: ("Счёт отключён. Подключите его заново, чтобы продолжить."),
-    StatusReason.SYSTEM_NOT_READY: "Система пока не готова.",
-    StatusReason.SYSTEM_STALE: "Данные системы устарели.",
-    StatusReason.SYSTEM_DEGRADED: "Система требует проверки.",
-    StatusReason.ASTER_UNAVAILABLE: "Aster временно не отвечает.",
-    StatusReason.SNAPSHOT_MISSING: "Снимок позиций пока не получен.",
-    StatusReason.SNAPSHOT_STALE: "Снимок позиций устарел.",
-    StatusReason.PERMISSION_UNAVAILABLE: "Права подключения пока не проверены.",
-    StatusReason.PERMISSION_STALE: "Проверка прав устарела.",
-    StatusReason.PERMISSION_INVALID: "Права подключения отклонены. Продолжите в чате с ботом.",
-    StatusReason.COPY_BLOCKED: "Копирование заблокировано. Продолжите в чате с ботом.",
-    StatusReason.COPY_DEGRADED: "Копирование требует проверки.",
+_REMEDIATION_NOTICES = {
+    m.StatusRemediation.REFRESH: "Нажмите «Обновить» для повторной проверки.",
+    m.StatusRemediation.OPEN_BOT: "Продолжите в чате с ботом.",
 }
-_NOTICE_TRANSLATIONS: dict[str, str] = {
+_NOTICE_TRANSLATIONS = {
     "account is not connected": "Счёт подписчика не подключён.",
     "account is disconnected; connect credentials to continue": (
         "Счёт отключён. Подключите его заново, чтобы продолжить."
@@ -97,7 +87,7 @@ _NOTICE_TRANSLATIONS: dict[str, str] = {
         "Проверка ограничения по IP временно пропущена только для тестовой биржи."
     ),
 }
-_CONFIRMATION_PROMPTS: dict[str, tuple[str, str]] = {
+_CONFIRMATION_PROMPTS = {
     "resume": (
         "Возобновить копирование?\n\n"
         "Новые входы снова станут доступны с текущими настройками риска. "
@@ -128,16 +118,75 @@ _CONFIRMATION_PROMPTS: dict[str, tuple[str, str]] = {
         "🚨 Подтвердить глобальное закрытие",
     ),
 }
+_EMPTY_ADMIN_HEAD = (
+    "Админский доступ активен.\nВы управляете счётом-источником и всей системой через админку.\n"
+)
+_EMPTY_TAILS = {
+    (True, True): (
+        "Личный тестовый счёт подписчика не подключён — он нужен "
+        "только если вы хотите отдельно проверить копирование на себе."
+    ),
+    (
+        True,
+        False,
+    ): "Подключение счёта подписчика в основной сети выполняется только через Mini App.",
+    (False, True): (
+        "Подключите отдельный счёт на тестовой бирже Aster, затем проверьте риск "
+        "и включите копирование."
+    ),
+    (False, False): (
+        "Подключите счёт через Mini App (кнопка «ASTER COPY» в меню чата): "
+        "приватный ключ агента создаётся безопасно и никогда не передаётся в чат."
+    ),
+}
+_CONNECTED = {
+    m.CopyState.ACTIVE: (
+        "🟢 Всё работает\nКопирование: включено",
+        ("⏸ Поставить на паузу", A.PAUSE),
+    ),
+    m.CopyState.PAUSED: (
+        "⏸ Новые входы на паузе\nЗакрытия, сокращения и защита продолжают работать.",
+        ("▶️ Возобновить копирование", A.RESUME),
+    ),
+}
+_NAV: tuple[_Btn, ...] = (("‹ Назад", A.BACK), ("⌂ На главную", A.HOME))
+_ADMIN_NAV: tuple[_Btn, ...] = (("‹ Админка", A.ADMIN), ("⌂ На главную", A.HOME))
+_INFO: tuple[_Btn, ...] = (("Как это работает", A.HOW), ("Безопасность", A.SECURITY))
+_TILES: tuple[_Btn, ...] = (
+    ("⚙️ Риск", A.RISK),
+    ("📊 Статус", A.STATUS),
+    ("🕘 Активность", A.ACTIVITY),
+    ("🔔 Уведомления", A.NOTIFICATIONS),
+    ("👤 Счёт", A.ACCOUNT),
+    ("❓ Помощь", A.HELP),
+)
 
 
-def _builder() -> InlineKeyboardBuilder:
-    return InlineKeyboardBuilder()
+def _kb(
+    buttons: Sequence[_Btn],
+    adjust: Sequence[int] = (),
+    *,
+    rev: int = 0,
+    web_apps: Sequence[tuple[str, WebAppInfo]] = (),
+) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for text, web_app in web_apps:
+        b.button(text=text, web_app=web_app)
+    for text, data in buttons:
+        b.button(text=text, callback_data=_cb(data, rev) if isinstance(data, A) else data)
+    if adjust:
+        b.adjust(*adjust)
+    return b.as_markup()
+
+
+def _view(
+    screen: S, text: str, rev: int, btns: Sequence[_Btn], adjust: Sequence[int] = ()
+) -> MenuView:
+    return MenuView(screen, text, _kb(btns, adjust, rev=rev), rev)
 
 
 def _percent(value: Decimal | None) -> str:
-    if value is None:
-        return "—"
-    return f"{(value * 100):.1f}%".replace(".", ",")
+    return "—" if value is None else f"{(value * 100):.1f}%".replace(".", ",")
 
 
 def _when(value: datetime | None) -> str:
@@ -147,432 +196,193 @@ def _when(value: datetime | None) -> str:
     return ts.strftime("%H:%M UTC")
 
 
-def _system_icon(state: SystemState) -> str:
-    return _SYSTEM_ICONS.get(state, "⚪")
+def _with_notices(text: str, *raw: str | None) -> str:
+    notices = list(dict.fromkeys(_NOTICE_TRANSLATIONS.get(x, x) for x in raw if x))
+    return f"{text}\n\n" + "\n".join(notices) if notices else text
 
 
-def _system_label(state: SystemState) -> str:
-    return _SYSTEM_LABELS.get(state, "неизвестно")
-
-
-def _copy_label(state: CopyState) -> str:
-    return _COPY_LABELS.get(state, "неизвестно")
-
-
-def _status_label(state: StatusState) -> str:
-    return _STATUS_LABELS.get(state, "неизвестно")
-
-
-def _aster_label(state: AsterState) -> str:
-    return _ASTER_LABELS.get(state, "неизвестно")
-
-
-def _permissions_label(state: PermissionsState) -> str:
-    return _PERMISSIONS_LABELS.get(state, "не проверены")
-
-
-def _status_reason_notice(reason: StatusReason) -> str | None:
-    return _STATUS_REASON_NOTICES.get(reason)
-
-
-def _status_remediation_notice(remediation: StatusRemediation | None) -> str | None:
-    if remediation is StatusRemediation.REFRESH:
-        return "Нажмите «Обновить» для повторной проверки."
-    if remediation is StatusRemediation.OPEN_BOT:
-        return "Продолжите в чате с ботом."
-    return None
-
-
-def _notice(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return _NOTICE_TRANSLATIONS.get(value, value)
-
-
-def _unique_notices(*raw: str | None) -> list[str]:
-    return list(dict.fromkeys(notice for notice in raw if notice))
-
-
-def _tri_state(value: bool | None) -> str:
-    if value is True:
-        return "да"
-    if value is False:
-        return "нет"
-    return "неизвестно"
+def _tri(value: bool | None) -> str:
+    return "да" if value is True else "нет" if value is False else "неизвестно"
 
 
 def render_dashboard(
-    dto: DashboardDTO,
-    revision: int = 0,
-    *,
-    direct_onboarding_enabled: bool = True,
+    dto: m.DashboardDTO, revision: int = 0, *, direct_onboarding_enabled: bool = True
 ) -> MenuView:
-    builder = _builder()
-    account = dto.account_masked or "—"
-    positions = "—" if dto.open_positions is None else str(dto.open_positions)
-    risk = _percent(dto.risk_percent)
-
-    if dto.copy_state is CopyState.EMPTY:
+    buttons: list[_Btn] = []
+    if dto.copy_state is m.CopyState.EMPTY:
+        head = _EMPTY_ADMIN_HEAD if dto.is_admin else "Аккаунт пока не подключён.\n"
+        text = f"Aster Copy\n\n{head}{_EMPTY_TAILS[(dto.is_admin, direct_onboarding_enabled)]}"
         if dto.is_admin:
-            if direct_onboarding_enabled:
-                text = (
-                    "Aster Copy\n\n"
-                    "Админский доступ активен.\n"
-                    "Вы управляете счётом-источником и всей системой через админку.\n"
-                    "Личный тестовый счёт подписчика не подключён — он нужен "
-                    "только если вы хотите отдельно проверить копирование на себе."
-                )
-            else:
-                text = (
-                    "Aster Copy\n\n"
-                    "Админский доступ активен.\n"
-                    "Вы управляете счётом-источником и всей системой через админку.\n"
-                    "Подключение счёта подписчика в основной сети выполняется только "
-                    "через Mini App."
-                )
-            builder.button(
-                text="🛠 Администрирование", callback_data=_cb(MenuAction.ADMIN, revision)
-            )
-            if direct_onboarding_enabled:
-                builder.button(
-                    text="🔐 Подключить личный тестовый счёт",
-                    callback_data=_cb(MenuAction.CONNECT, revision),
-                )
-            builder.button(text="Как это работает", callback_data=_cb(MenuAction.HOW, revision))
-            builder.button(text="Безопасность", callback_data=_cb(MenuAction.SECURITY, revision))
-            builder.adjust(1, 1, 2) if direct_onboarding_enabled else builder.adjust(1, 2)
-        else:
-            if direct_onboarding_enabled:
-                text = (
-                    "Aster Copy\n\n"
-                    "Аккаунт пока не подключён.\n"
-                    "Подключите отдельный счёт на тестовой бирже Aster, затем проверьте риск "
-                    "и включите копирование."
-                )
-                builder.button(
-                    text="🔐 Подключить Aster", callback_data=_cb(MenuAction.CONNECT, revision)
-                )
-                builder.button(text="Как это работает", callback_data=_cb(MenuAction.HOW, revision))
-                builder.button(
-                    text="Безопасность", callback_data=_cb(MenuAction.SECURITY, revision)
-                )
-                builder.adjust(1, 2)
-            else:
-                text = (
-                    "Aster Copy\n\n"
-                    "Аккаунт пока не подключён.\n"
-                    "Подключите счёт через Mini App (кнопка «ASTER COPY» в меню чата): "
-                    "приватный ключ агента создаётся безопасно и никогда не передаётся в чат."
-                )
-                builder.button(text="Как это работает", callback_data=_cb(MenuAction.HOW, revision))
-                builder.button(
-                    text="Безопасность", callback_data=_cb(MenuAction.SECURITY, revision)
-                )
-                builder.adjust(2)
+            buttons.append(("🛠 Администрирование", A.ADMIN))
+        if direct_onboarding_enabled:
+            lbl = "🔐 Подключить личный тестовый счёт" if dto.is_admin else "🔐 Подключить Aster"
+            buttons.append((lbl, A.CONNECT))
+        buttons.extend(_INFO)
+        adjust: tuple[int, ...] = (*([1] * (len(buttons) - 2)), 2)
     else:
-        if dto.copy_state is CopyState.ACTIVE:
-            heading = "🟢 Всё работает\nКопирование: включено"
-            builder.button(
-                text="⏸ Поставить на паузу", callback_data=_cb(MenuAction.PAUSE, revision)
-            )
-        elif dto.copy_state is CopyState.PAUSED:
-            heading = "⏸ Новые входы на паузе\nЗакрытия, сокращения и защита продолжают работать."
-            builder.button(
-                text="▶️ Возобновить копирование", callback_data=_cb(MenuAction.RESUME, revision)
-            )
-        else:
-            heading = (
-                f"{_system_icon(dto.system_state)} Нужна проверка\n"
-                "Показаны последние сохранённые данные."
-            )
-            builder.button(
-                text="↻ Проверить снова", callback_data=_cb(MenuAction.STATUS_REFRESH, revision)
-            )
-
+        icon = _SYSTEM.get(dto.system_state, ("⚪", "неизвестно"))[0]
+        fallback = (
+            f"{icon} Нужна проверка\nПоказаны последние сохранённые данные.",
+            ("↻ Проверить снова", A.STATUS_REFRESH),
+        )
+        heading, primary = _CONNECTED.get(dto.copy_state, fallback)
+        pos = "—" if dto.open_positions is None else str(dto.open_positions)
         text = (
-            "Aster Copy\n\n"
-            f"{heading}\n"
-            f"Счёт: {account}\n"
-            f"Риск на стоп: {risk}\n"
-            "Плечо: автоматически по активу\n"
-            f"Открытые позиции: {positions}\n\n"
+            f"Aster Copy\n\n{heading}\nСчёт: {dto.account_masked or '—'}\n"
+            f"Риск на стоп: {_percent(dto.risk_percent)}\n"
+            f"Плечо: автоматически по активу\nОткрытые позиции: {pos}\n\n"
             f"Обновлено в {_when(dto.updated_at)}"
         )
-        builder.button(text="⚙️ Риск", callback_data=_cb(MenuAction.RISK, revision))
-        builder.button(text="📊 Статус", callback_data=_cb(MenuAction.STATUS, revision))
-        builder.button(text="🕘 Активность", callback_data=_cb(MenuAction.ACTIVITY, revision))
-        builder.button(text="🔔 Уведомления", callback_data=_cb(MenuAction.NOTIFICATIONS, revision))
-        builder.button(text="👤 Счёт", callback_data=_cb(MenuAction.ACCOUNT, revision))
-        builder.button(text="❓ Помощь", callback_data=_cb(MenuAction.HELP, revision))
-        if dto.is_admin:
-            builder.button(text="🛠 Админ", callback_data=_cb(MenuAction.ADMIN, revision))
-            builder.adjust(1, 2, 2, 2, 1)
-        else:
-            builder.adjust(1, 2, 2, 2)
-
-    notices = _unique_notices(_notice(dto.message), _notice(dto.permission.warning))
-    if notices:
-        text += "\n\n" + "\n".join(notices)
-
-    return MenuView(Screen.HOME, text, builder.as_markup(), revision)
+        buttons = [primary, *_TILES, *([("🛠 Админ", A.ADMIN)] if dto.is_admin else [])]
+        adjust = (1, 2, 2, 2, 1) if dto.is_admin else (1, 2, 2, 2)
+    return _view(
+        S.HOME, _with_notices(text, dto.message, dto.permission.warning), revision, buttons, adjust
+    )
 
 
-def render_status(dto: StatusDTO, revision: int = 0) -> MenuView:
-    builder = _builder()
-    permission = dto.permissions
-    text = (
+def render_status(dto: m.StatusDTO, revision: int = 0) -> MenuView:
+    p = dto.permissions
+    text = _with_notices(
         "Статус\n\n"
-        f"Состояние: {_status_label(dto.state)}\n"
-        f"Система: {_system_label(dto.system_state)}\n"
-        f"Копирование: {_copy_label(dto.copy_state)}\n"
-        f"Aster: {_aster_label(dto.aster_state)}\n"
-        f"Разрешения: {_permissions_label(dto.permissions_state)} "
-        f"(чтение {_tri_state(permission.can_read)} · "
-        f"торговля {_tri_state(permission.can_perp_trade)} · "
-        f"вывод средств {_tri_state(permission.can_withdraw)} · "
-        f"ограничение по IP {_tri_state(permission.whitelist_ok)})\n"
+        f"Состояние: {_STATUS_LABELS.get(dto.state, 'неизвестно')}\n"
+        f"Система: {_SYSTEM.get(dto.system_state, ('⚪', 'неизвестно'))[1]}\n"
+        f"Копирование: {_COPY_LABELS.get(dto.copy_state, 'неизвестно')}\n"
+        f"Aster: {_ASTER_LABELS.get(dto.aster_state, 'неизвестно')}\n"
+        f"Разрешения: {_PERMISSIONS_LABELS.get(dto.permissions_state, 'не проверены')} "
+        f"(чтение {_tri(p.can_read)} · торговля {_tri(p.can_perp_trade)} · "
+        f"вывод средств {_tri(p.can_withdraw)} · ограничение по IP {_tri(p.whitelist_ok)})\n"
         f"Счёт: {dto.account_masked or '—'}\n"
         f"Позиции: {dto.positions_count if dto.positions_count is not None else '—'}\n"
-        f"Последняя проверка: {_when(dto.last_check_at)}"
+        f"Последняя проверка: {_when(dto.last_check_at)}",
+        _STATUS_REASON_NOTICES.get(dto.reason),
+        _REMEDIATION_NOTICES.get(dto.remediation),
+        p.warning,
     )
-    notices = _unique_notices(
-        _status_reason_notice(dto.reason),
-        _status_remediation_notice(dto.remediation),
-        _notice(permission.warning),
-    )
-    if notices:
-        text += "\n\n" + "\n".join(notices)
-    builder.button(text="↻ Обновить", callback_data=_cb(MenuAction.STATUS_REFRESH, revision))
-    builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    builder.adjust(1, 2)
-    return MenuView(Screen.STATUS, text, builder.as_markup(), revision)
+    return _view(S.STATUS, text, revision, [("↻ Обновить", A.STATUS_REFRESH), *_NAV], (1, 2))
 
 
-def _preset_button_spec(preset: Decimal) -> tuple[str, str, int] | None:
-    if not preset.is_finite() or preset <= 0 or preset >= 1:
+def _preset_button(preset: Decimal, rev: int) -> _Btn | None:
+    if not preset.is_finite() or not 0 < preset < 1:
         return None
     pct = preset * Decimal(100)
     if pct == pct.to_integral_value():
-        whole = int(pct)
-        return (f"Быстрый риск: {whole}%", "risk", whole)
-    label_pct = format(pct.normalize(), "f").rstrip("0").rstrip(".").replace(".", ",")
-    encoded = format(preset.normalize(), "f")
-    return (f"Быстрый риск: {label_pct}%", f"risk_{encoded}", 0)
+        lbl, key, page = str(int(pct)), "risk", int(pct)
+    else:
+        lbl = format(pct.normalize(), "f").rstrip("0").rstrip(".").replace(".", ",")
+        key, page = f"risk_{format(preset.normalize(), 'f')}", 0
+    return (f"Быстрый риск: {lbl}%", _cb(A.RISK_PRESET, rev, key=key, page=page))
 
 
-def render_risk(dto: RiskDTO, revision: int = 0) -> MenuView:
-    builder = _builder()
+def render_risk(dto: m.RiskDTO, revision: int = 0) -> MenuView:
     text = (
         "Риск\n\n"
         f"Риск на стоп: {_percent(dto.risk_percent)}\n"
         "Плечо: автоматически, максимум для актива\n"
         "Размер позиции рассчитывается по фактическому балансу и цене защитной стоп-заявки."
     )
-    builder.button(
-        text="Изменить риск", callback_data=_cb(MenuAction.RISK_EDIT, revision, key="risk")
-    )
     presets = dto.presets or (Decimal("0.01"), Decimal("0.02"), Decimal("0.03"), Decimal("0.05"))
-    preset_count = 0
-    for preset in presets:
-        spec = _preset_button_spec(preset)
-        if spec is None:
-            continue
-        label, key, page_value = spec
-        builder.button(
-            text=label,
-            callback_data=_cb(MenuAction.RISK_PRESET, revision, key=key, page=page_value),
-        )
-        preset_count += 1
-    builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    preset_rows: list[int] = []
-    if preset_count <= 3 and preset_count > 0:
-        preset_rows.append(preset_count)
-    else:
-        remaining = preset_count
-        while remaining > 0:
-            row_len = 2 if remaining >= 2 else 1
-            preset_rows.append(row_len)
-            remaining -= row_len
-    builder.adjust(1, *preset_rows, 2)
-    return MenuView(Screen.RISK, text, builder.as_markup(), revision)
+    pbtns = [b for p in presets if (b := _preset_button(p, revision)) is not None]
+    n = len(pbtns)
+    rows = [n] if 0 < n <= 3 else [2] * (n // 2) + [1] * (n % 2)
+    btns: list[_Btn] = [("Изменить риск", _cb(A.RISK_EDIT, revision, key="risk")), *pbtns, *_NAV]
+    return _view(S.RISK, text, revision, btns, (1, *rows, 2))
 
 
 def render_activity(
-    dto: ActivityFeedPage,
+    dto: m.ActivityFeedPage,
     revision: int = 0,
     *,
     page: int = 0,
     miniapp_public_url: str | None = None,
 ) -> MenuView:
-    builder = _builder()
     lines = ["Активность", ""]
     if dto.pending:
         lines.append("Операции уточняются; результат пока не подтверждён.")
-        for item in dto.pending[:3]:
-            state = "Проверяем результат" if item.state == "UNKNOWN" else "Выполняется"
-            lines.append(f"{item.symbol or 'Инструмент уточняется'} · {state}")
+        lines.extend(
+            f"{i.symbol or 'Инструмент уточняется'} · "
+            f"{'Проверяем результат' if i.state == 'UNKNOWN' else 'Выполняется'}"
+            for i in dto.pending[:3]
+        )
         lines.append("")
     if not dto.items:
         lines.append("Подтверждённых событий пока нет.")
-    linked: set[str] = set()
+    linked, web_apps = set(), []
     for item in dto.items:
         lines.append(f"{_when(item.occurred_at)}\n{item.text}\n")
         if item.trade_ref and item.trade_ref not in linked:
-            markup = trade_keyboard(item.trade_ref, "open_trade", miniapp_public_url)
-            if markup is not None:
-                button = markup.inline_keyboard[0][0]
-                builder.button(
-                    text=f"Сделка · {item.facts.get('symbol') or len(linked) + 1}",
-                    web_app=button.web_app,
-                )
+            mk = trade_keyboard(item.trade_ref, "open_trade", miniapp_public_url)
+            if mk is not None and (wa := mk.inline_keyboard[0][0].web_app) is not None:
+                web_apps.append((f"Сделка · {item.facts.get('symbol') or len(linked) + 1}", wa))
                 linked.add(item.trade_ref)
+    btns: list[_Btn] = []
     if page > 0:
-        builder.button(text="◀", callback_data=_cb(MenuAction.PAGE, revision, page=page - 1))
+        btns.append(("◀", _cb(A.PAGE, revision, page=page - 1)))
     if dto.next_cursor is not None and page < 99:
-        builder.button(text="▶", callback_data=_cb(MenuAction.PAGE, revision, page=page + 1))
-    builder.button(text="Обновить", callback_data=_cb(MenuAction.PAGE, revision, page=0))
-    builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    builder.adjust(2)
-    return MenuView(Screen.ACTIVITY, "\n".join(lines), builder.as_markup(), revision)
+        btns.append(("▶", _cb(A.PAGE, revision, page=page + 1)))
+    btns.extend([("Обновить", _cb(A.PAGE, revision, page=0)), *_NAV])
+    kb = _kb(btns, (2,), rev=revision, web_apps=web_apps)
+    return MenuView(S.ACTIVITY, "\n".join(lines), kb, revision)
 
 
-def render_notifications(dto: NotificationSettingsDTO, revision: int = 0) -> MenuView:
-    builder = _builder()
+def render_notifications(dto: m.NotificationSettingsDTO, revision: int = 0) -> MenuView:
     text = (
         "Уведомления\n\n"
         f"Состояние: {'включены' if dto.enabled else 'выключены'}\n"
         f"Последняя доставка: {_when(dto.last_delivery_at)}\n"
-        f"Ожидают доставки: {dto.pending}\n"
-        f"Неразрешённых ошибок: {dto.failed}"
+        f"Ожидают доставки: {dto.pending}\nНеразрешённых ошибок: {dto.failed}"
     )
-    label = "Выключить уведомления" if dto.enabled else "Включить уведомления"
-    builder.button(text=label, callback_data=_cb(MenuAction.NOTIFICATIONS_TOGGLE, revision))
-    builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    builder.adjust(1, 2)
-    return MenuView(Screen.NOTIFICATIONS, text, builder.as_markup(), revision)
+    lbl = "Выключить уведомления" if dto.enabled else "Включить уведомления"
+    return _view(S.NOTIFICATIONS, text, revision, [(lbl, A.NOTIFICATIONS_TOGGLE), *_NAV], (1, 2))
 
 
 def render_help(revision: int = 0, security: bool = False) -> MenuView:
-    builder = _builder()
-    if security:
-        text = (
-            "Безопасность\n\n"
-            "Подключение работает только с тестовой биржей Aster. Главный ключ "
-            "кошелька не нужен. private key, показанный под API wallet address, "
-            "вводится последним сообщением, не сохраняется в форме и удаляется после проверки. "
-            "Telegram не гарантирует "
-            "удаление из уведомлений, скриншотов и кэша."
-        )
-    else:
-        text = (
-            "Помощь\n\n"
-            "Копирование повторяет состояние счёта-источника. Пауза "
-            "останавливает новые входы, но закрытия и защитные действия "
-            "продолжаются. Аварийное закрытие доступно только администратору."
-        )
-    builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    builder.adjust(2)
-    return MenuView(
-        Screen.SECURITY if security else Screen.HELP, text, builder.as_markup(), revision
+    text = (
+        "Безопасность\n\n"
+        "Подключение работает только с тестовой биржей Aster. Главный ключ "
+        "кошелька не нужен. private key, показанный под API wallet address, "
+        "вводится последним сообщением, не сохраняется в форме и удаляется после проверки. "
+        "Telegram не гарантирует удаление из уведомлений, скриншотов и кэша."
+        if security
+        else "Помощь\n\n"
+        "Копирование повторяет состояние счёта-источника. Пауза "
+        "останавливает новые входы, но закрытия и защитные действия "
+        "продолжаются. Аварийное закрытие доступно только администратору."
     )
+    return _view(S.SECURITY if security else S.HELP, text, revision, _NAV, (2,))
 
 
 def render_account(
-    dto: DashboardDTO,
-    revision: int = 0,
-    *,
-    direct_onboarding_enabled: bool = True,
+    dto: m.DashboardDTO, revision: int = 0, *, direct_onboarding_enabled: bool = True
 ) -> MenuView:
-    builder = _builder()
     text = (
         "Учётная запись\n\n"
         f"Счёт Aster: {dto.account_masked or '—'}\n"
         f"Ключ подключения: {dto.signer_masked or '—'}\n"
         "Изменения учётных данных требуют отдельного подтверждения."
     )
+    btns: list[_Btn] = [("Отключить аккаунт", A.DISCONNECT), *_NAV]
     if direct_onboarding_enabled:
-        builder.button(
-            text="🔐 Заменить учётные данные", callback_data=_cb(MenuAction.REPLACE, revision)
-        )
-    builder.button(text="Отключить аккаунт", callback_data=_cb(MenuAction.DISCONNECT, revision))
-    builder.button(text="‹ Назад", callback_data=_cb(MenuAction.BACK, revision))
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    builder.adjust(1, 1, 2) if direct_onboarding_enabled else builder.adjust(1, 2)
-    return MenuView(Screen.ACCOUNT, text, builder.as_markup(), revision)
+        btns.insert(0, ("🔐 Заменить учётные данные", A.REPLACE))
+    return _view(
+        S.ACCOUNT, text, revision, btns, (1, 1, 2) if direct_onboarding_enabled else (1, 2)
+    )
 
 
 def render_error(message: str, revision: int = 0) -> MenuView:
-    builder = _builder()
-    builder.button(text="⌂ На главную", callback_data=_cb(MenuAction.HOME, revision))
-    return MenuView(Screen.HOME, f"Aster Copy\n\n{message}", builder.as_markup(), revision)
+    return _view(S.HOME, f"Aster Copy\n\n{message}", revision, [("⌂ На главную", A.HOME)])
 
 
-def render_confirmation(confirmation: Confirmation, revision: int = 0) -> MenuView:
-    """Render a generic, non-secret, single-use confirmation prompt."""
-    try:
-        confirmation_action = ConfirmationAction(confirmation.action)
-    except (TypeError, ValueError):
-        confirmation_action = None
-    if confirmation_action is ConfirmationAction.EMERGENCY:
-        return render_error("Аварийное закрытие доступно только администратору.", revision)
-    builder = _builder()
-    prompt, button_label = _CONFIRMATION_PROMPTS.get(
-        confirmation.action.value,
-        ("Подтвердить операцию?", "Подтвердить"),
+def render_confirmation(confirmation: m.Confirmation, revision: int = 0) -> MenuView:
+    with contextlib.suppress(TypeError, ValueError):
+        if m.ConfirmationAction(confirmation.action) is m.ConfirmationAction.EMERGENCY:
+            return render_error("Аварийное закрытие доступно только администратору.", revision)
+    prompt, lbl = _CONFIRMATION_PROMPTS.get(
+        confirmation.action.value, ("Подтвердить операцию?", "Подтвердить")
     )
-    builder.button(
-        text=button_label,
-        callback_data=_cb(
-            MenuAction.CONFIRM,
-            revision,
-            key=confirmation.action.value,
-            token=confirmation.token,
-        ),
-    )
-    builder.button(text="Отмена", callback_data=_cb(MenuAction.HOME, revision))
-    builder.adjust(1, 1)
-    return MenuView(
-        Screen.CONFIRM,
-        f"Подтверждение\n\n{prompt}\n\nПодтверждение одноразовое и имеет короткий срок действия.",
-        builder.as_markup(),
-        revision,
-    )
+    cb = _cb(A.CONFIRM, revision, key=confirmation.action.value, token=confirmation.token)
+    text = f"Подтверждение\n\n{prompt}\n\nПодтверждение одноразовое и имеет короткий срок действия."
+    return _view(S.CONFIRM, text, revision, [(lbl, cb), ("Отмена", A.HOME)], (1, 1))
 
 
-def render_prompt(text: str, revision: int = 0, *, screen: Screen = Screen.PROMPT) -> MenuView:
-    """Render a short FSM prompt with only a safe cancel/home action."""
-    builder = _builder()
-    builder.button(text="Отмена", callback_data=_cb(MenuAction.HOME, revision))
-    return MenuView(screen, text, builder.as_markup(), revision)
-
-
-__all__ = [
-    "_aster_label",
-    "_builder",
-    "_copy_label",
-    "_notice",
-    "_percent",
-    "_permissions_label",
-    "_status_label",
-    "_status_reason_notice",
-    "_status_remediation_notice",
-    "_system_icon",
-    "_system_label",
-    "_tri_state",
-    "_when",
-    "render_account",
-    "render_activity",
-    "render_confirmation",
-    "render_dashboard",
-    "render_error",
-    "render_help",
-    "render_notifications",
-    "render_prompt",
-    "render_risk",
-    "render_status",
-]
+def render_prompt(text: str, revision: int = 0, *, screen: S = S.PROMPT) -> MenuView:
+    return _view(screen, text, revision, [("Отмена", A.HOME)])

@@ -1,210 +1,110 @@
-"""Master stream ingest, generation-fenced delta dispatch, and boundary recovery.
-
-Extracted from ``app.py`` so the composition root stays focused on boot,
-dependency wiring, and teardown while all stream-boundary, dirty-recovery,
-and periodic-sweep invariants live in one dedicated trading module.
-"""
+"""Master stream ingest and generation-fenced boundary recovery."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 
 from copytradeaster.logging_utils import error_category, get_logger, safe_fragment
-from copytradeaster.master.projector import MasterDelta, MasterState, symbols_for_raw
+from copytradeaster.master.projector import symbols_for_raw
 from copytradeaster.notifications.models import NotificationSeverity
-from copytradeaster.trading.reconciler import build_snapshot_scope
-from copytradeaster.trading.snapshots import ACCOUNT_RESOURCES
+from copytradeaster.trading import delta_dispatcher as _dd
+from copytradeaster.trading import sweep as _sw
 
 log = get_logger(__name__)
+_h = _sw._h
+DeltaDispatcher, MasterIngestEnvelope = _dd.DeltaDispatcher, _dd.MasterIngestEnvelope
+periodic_sweep, record_sweep_failures = _sw.periodic_sweep, _sw.record_sweep_failures
+sweep_hold_reason, sync_shadow_marks = _sw.sweep_hold_reason, _sw.sync_shadow_marks
+UNSETTLED_DRAIN_TIMEOUT_S = 10.0
 
 
-@dataclass(frozen=True, slots=True)
-class MasterIngestEnvelope:
-    raw: dict
-    generation: int
-    received_at: float
-
-
-class DeltaDispatcher:
-    """Async generation-fenced coalescing dispatcher for master WS deltas.
-
-    Keeps ``ingest_loop`` draining WS frames in milliseconds while followers
-    fan out under bounded concurrency, coalescing pending symbols within one
-    generation and dropping stale generations across boundaries/pauses/stop.
-    """
-
-    def __init__(self, handler: Callable[[MasterDelta], Awaitable[None]]) -> None:
-        self._handler = handler
-        self._min_generation = 0
-        self._pending: tuple[int, set[str], MasterState] | None = None
-        self._worker: asyncio.Task[None] | None = None
-        self._closed = False
-
-    def enqueue(self, delta: MasterDelta) -> None:
-        if self._closed:
-            return
-        generation = int(getattr(delta.state, "generation", 0))
-        if generation < self._min_generation:
-            return
-        if self._pending is not None:
-            pending_gen, pending_symbols, _ = self._pending
-            if generation < pending_gen:
-                return
-            if generation == pending_gen:
-                pending_symbols.update(delta.changed_symbols)
-                self._pending = (generation, pending_symbols, delta.state)
-            else:
-                self._pending = (generation, set(delta.changed_symbols), delta.state)
-        else:
-            self._pending = (generation, set(delta.changed_symbols), delta.state)
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._run())
-
-    def fence_generation(self, min_generation: int) -> None:
-        self._min_generation = max(self._min_generation, int(min_generation))
-        if self._pending is not None and self._pending[0] < self._min_generation:
-            self._pending = None
-
-    async def drain_and_fence(
-        self,
-        *,
-        min_generation: int | None = None,
-        timeout_s: float = 10.0,
-        close: bool = False,
-    ) -> None:
-        if close:
-            self._closed = True
-        if min_generation is not None:
-            self._min_generation = max(self._min_generation, int(min_generation))
-        self._pending = None
-        worker = self._worker
-        if worker is None or worker.done():
-            return
-        try:
-            await asyncio.wait_for(asyncio.shield(worker), timeout=timeout_s)
-        except TimeoutError:
-            worker.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await worker
-
-    async def _run(self) -> None:
-        while self._pending is not None and not self._closed:
-            generation, symbols, state = self._pending
-            self._pending = None
-            if generation < self._min_generation:
-                continue
-            try:
-                await self._handler(MasterDelta(changed_symbols=frozenset(symbols), state=state))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - isolate background dispatch errors
-                log.error("master delta dispatch failed: %s", error_category(exc))
+async def _emit(app: Any, ek: str, kind: str, sev: NotificationSeverity, text: str) -> None:
+    await app._emit_notification(event_key=ek, kind=kind, severity=sev, text=text)
 
 
 def release_pending_generation(pending: dict[int, int], generation: Any) -> None:
-    """Decrement one queued envelope's generation count (overflow/consume)."""
     if generation is None:
         return
-    try:
+    with contextlib.suppress(TypeError, ValueError):
         key = int(generation)
-    except (TypeError, ValueError):
-        return
-    left = pending.get(key, 0) - 1
-    if left <= 0:
-        pending.pop(key, None)
-    else:
-        pending[key] = left
+        if (left := pending.get(key, 0) - 1) <= 0:
+            pending.pop(key, None)
+        else:
+            pending[key] = left
 
 
 async def consume_envelope(
-    app: Any,
-    envelope: MasterIngestEnvelope,
-    *,
-    now_monotonic: Callable[[], float],
-    max_age_s: float,
+    app: Any, env: MasterIngestEnvelope, now_fn: Callable[[], float], max_age_s: float
 ) -> None:
-    age_s = max(now_monotonic() - envelope.received_at, 0.0)
-    metrics = getattr(app, "metrics", None)
-    if metrics is not None:
-        metrics.observe_ingest_age(age_s)
-    if age_s > max_age_s:
-        app._mark_master_dirty(envelope.raw, "ingest-backlog-stale")
+    age = max(now_fn() - env.received_at, 0.0)
+    if (m := getattr(app, "metrics", None)) is not None:
+        m.observe_ingest_age(age)
+    if age > max_age_s:
+        _h(app, "_mark_master_dirty", mark_master_dirty)(env.raw, "ingest-backlog-stale")
         return
-    await app.projector.apply_raw(envelope.raw, generation=envelope.generation)
+    await app.projector.apply_raw(env.raw, generation=env.generation)
 
 
 def enqueue_master_event(
-    app: Any,
-    raw: dict,
-    *,
-    received_at: float | None,
-    now_monotonic: Callable[[], float],
+    app: Any, raw: dict, received_at: float | None, now_fn: Callable[[], float]
 ) -> None:
-    """Queue one frame with the current authoritative generation."""
-    q = app._ingest_queue
+    q, pend = app._ingest_queue, getattr(app, "_pending_generations", None)
     app._master_event_seq = getattr(app, "_master_event_seq", 0) + 1
     if q.full():
-        dropped: MasterIngestEnvelope | None = None
+        dropped = None
         with contextlib.suppress(asyncio.QueueEmpty):
             dropped = q.get_nowait()
             q.task_done()
         app._ingest_dropped += 1
         if dropped is not None:
-            pending_overflow = getattr(app, "_pending_generations", None)
-            if pending_overflow is not None:
-                release_pending_generation(pending_overflow, getattr(dropped, "generation", None))
-            app._mark_master_dirty(dropped.raw, "ingest-overflow")
-    generation = app.projector.generation
-    q.put_nowait(
-        MasterIngestEnvelope(
-            raw=raw,
-            generation=generation,
-            received_at=now_monotonic() if received_at is None else received_at,
-        )
-    )
-    pending = getattr(app, "_pending_generations", None)
-    if pending is not None:
-        pending[generation] = pending.get(generation, 0) + 1
-    metrics = getattr(app, "metrics", None)
-    if metrics is not None:
-        metrics.set_ingest(
-            q.qsize(),
-            len(pending) if pending is not None else 0,
-            getattr(app, "_ingest_dropped", 0),
-        )
+            if pend is not None:
+                release_pending_generation(pend, getattr(dropped, "generation", None))
+            _h(app, "_mark_master_dirty", mark_master_dirty)(dropped.raw, "ingest-overflow")
+    gen = app.projector.generation
+    q.put_nowait(MasterIngestEnvelope(raw, gen, now_fn() if received_at is None else received_at))
+    if pend is not None:
+        pend[gen] = pend.get(gen, 0) + 1
+    if (m := getattr(app, "metrics", None)) is not None:
+        m.set_ingest(q.qsize(), len(pend or ()), app._ingest_dropped)
     if getattr(app, "_master_boundary_active", False):
-        app._mark_master_dirty(raw, "event-during-master-boundary")
+        _h(app, "_mark_master_dirty", mark_master_dirty)(raw, "event-during-master-boundary")
+
+
+def _request_recovery(app: Any, syms: tuple[str, ...], reason: str, *, force: bool) -> None:
+    app.projector.mark_dirty(*syms)
+    app._entry_admission_ready = app._ready = False
+    if (sr := getattr(app, "_stream_ready", None)) is not None:
+        sr.clear()
+    if (req := getattr(app, "_master_recovery_requested", None)) is None:
+        req = app._master_recovery_requested = asyncio.Event()
+    cur = str(getattr(app, "_master_recovery_reason", "") or "")
+    keep = req.is_set() and cur.startswith("critical:") and not reason.startswith("critical:")
+    if force or not keep:
+        app._master_recovery_reason = reason
+    req.set()
+    if not getattr(app, "_master_boundary_active", False):
+        _h(app, "_ensure_master_recovery_task", ensure_master_recovery_task)()
 
 
 def mark_master_dirty(app: Any, raw: dict, reason: str) -> None:
-    app.projector.mark_dirty(*symbols_for_raw(raw))
-    app._entry_admission_ready = False
-    app._ready = False
-    app._stream_ready.clear()
-    existing_reason = str(getattr(app, "_master_recovery_reason", "") or "")
-    if not (
-        app._master_recovery_requested.is_set()
-        and existing_reason.startswith("critical:")
-        and not reason.startswith("critical:")
-    ):
-        app._master_recovery_reason = reason
-    app._master_recovery_requested.set()
-    if getattr(app, "_master_boundary_active", False):
-        return
-    app._ensure_master_recovery_task()
+    _request_recovery(app, tuple(symbols_for_raw(raw)), reason, force=False)
+
+
+async def on_master_critical(app: Any, reason: str) -> None:
+    """Fail closed immediately and schedule critical recovery off ingest_loop."""
+    crit = reason if reason.startswith("critical:") else f"critical:{reason}"
+    _request_recovery(app, ("*",), crit, force=True)
 
 
 def ensure_master_recovery_task(app: Any) -> None:
-    stop_event = getattr(app, "stop_event", None)
-    if stop_event is not None and stop_event.is_set():
+    if (se := getattr(app, "stop_event", None)) is not None and se.is_set():
         return
-    task = getattr(app, "_master_recovery_task", None)
-    if task is None or task.done():
-        app._master_recovery_task = asyncio.create_task(app._master_recovery_loop())
+    if (t := getattr(app, "_master_recovery_task", None)) is None or t.done():
+        fn = _h(app, "_master_recovery_loop", master_recovery_loop)
+        app._master_recovery_task = asyncio.create_task(fn())
 
 
 async def master_recovery_loop(app: Any) -> None:
@@ -213,246 +113,166 @@ async def master_recovery_loop(app: Any) -> None:
         reason = str(getattr(app, "_master_recovery_reason", "master-dirty") or "master-dirty")
         try:
             await app._establish_master_boundary(reason)
-        except Exception as exc:  # noqa: BLE001 - periodic/reconnect retries
-            category = error_category(exc)
-            if reason.startswith("critical:"):
-                raw_reason = reason.removeprefix("critical:")
-                safe_reason = safe_fragment(raw_reason)
-                log.error("critical master resnapshot failed (%s): %s", raw_reason, category)
-                await app._set_master_not_ready(f"critical-resnapshot:{safe_reason}:{category}")
-                await app._emit_notification(
-                    event_key=(
-                        f"critical:master-resnapshot:{app._notification_token}:"
-                        f"{safe_reason}:{category}"
-                    ),
-                    kind="engine.critical_recovery",
-                    severity=NotificationSeverity.CRITICAL,
-                    text=(
-                        "Критическое восстановление master не выполнено "
-                        f"(событие: {safe_reason}, категория: {category})."
-                    ),
-                )
-            else:
-                log.error("dirty master recovery failed (%s): %s", reason, category)
-                await app._set_master_not_ready(f"master-recovery:{reason}:{category}")
+        except Exception as exc:
+            cat, set_nr = (
+                error_category(exc),
+                _h(app, "_set_master_not_ready", set_master_not_ready),
+            )
+            if not reason.startswith("critical:"):
+                log.error("dirty master recovery failed (%s): %s", reason, cat)
+                await set_nr(f"master-recovery:{reason}:{cat}")
+                return
+            sr = safe_fragment(reason.removeprefix("critical:"))
+            log.error("critical master resnapshot failed (%s): %s", sr, cat)
+            await set_nr(f"critical-resnapshot:{sr}:{cat}")
+            ek = f"critical:master-resnapshot:{app._notification_token}:{sr}:{cat}"
+            msg = (
+                f"Критическое восстановление master не выполнено (событие: {sr}, категория: {cat})."
+            )
+            await _emit(app, ek, "engine.critical_recovery", NotificationSeverity.CRITICAL, msg)
             return
 
 
 async def set_master_not_ready(app: Any, reason: str) -> None:
-    app._entry_admission_ready = False
-    app._ready = False
+    app._entry_admission_ready = app._ready = False
     app._stream_ready.clear()
     await app.settings.set_flag("ready", "false")
     await app.settings.set_flag("degraded", reason)
 
 
-def publish_system_state_change(app: Any) -> None:
-    """Revalidate AccountState-backed DTOs without another Aster read."""
-    snapshots = getattr(app, "follower_snapshots", None)
-    registry = getattr(app, "follower_registry", None)
-    if snapshots is None or registry is None:
-        return
-    for runtime in registry.snapshot():
-        if runtime.execution_mode != "REAL":
-            continue
-        snapshots.republish(
-            runtime.account_id,
-            resources=ACCOUNT_RESOURCES,
-            source="system-state",
-        )
+def _drifted(app: Any, epoch: int, seq: int) -> bool:
+    return (
+        not app._stream_connected
+        or getattr(app, "_stream_epoch", 0) != epoch
+        or getattr(app, "_master_event_seq", 0) != seq
+        or bool(app.projector.dirty_symbols)
+    )
 
 
 async def publish_master_ready(
-    app: Any,
-    *,
-    was_ready: bool,
-    stream_epoch: int,
-    event_seq: int,
+    app: Any, was_ready: bool, stream_epoch: int, event_seq: int
 ) -> bool:
-    """Publish READY only if the proven boundary is still current."""
     await app.settings.set_flag("ready", "true")
-    if (
-        not app._stream_connected
-        or getattr(app, "_stream_epoch", 0) != stream_epoch
-        or getattr(app, "_master_event_seq", 0) != event_seq
-        or app.projector.dirty_symbols
-    ):
-        await app._set_master_not_ready("master-changed-before-ready")
+    if _drifted(app, stream_epoch, event_seq):
+        await _h(app, "_set_master_not_ready", set_master_not_ready)("master-changed-before-ready")
         return False
-    app._entry_admission_ready = True
-    app._ready = True
+    app._entry_admission_ready = app._ready = True
     app._stream_ready.set()
     if not was_ready:
-        await app._emit_notification(
-            event_key=f"app:{app._notification_token}:ready",
-            kind="engine.ready",
-            severity=NotificationSeverity.INFO,
-            text="Движок готов к работе.",
-        )
+        ek = f"app:{app._notification_token}:ready"
+        await _emit(app, ek, "engine.ready", NotificationSeverity.INFO, "Движок готов к работе.")
     log.info("READY master_generation=%d", app.projector.generation)
     return True
 
 
-def reachable_followers(report: Any) -> set[str]:
-    """Accounts whose sweep read+recompute succeeded (no -1, no failure)."""
-    per_account = getattr(report, "per_account", None) or {}
-    failures = getattr(report, "failures", None) or {}
-    return {aid for aid, n in per_account.items() if n >= 0 and aid not in failures}
+async def _has_unsettled(app: Any, aids: set[str]) -> bool:
+    async def _def(a: Any, ids: set[str]) -> list:
+        return (
+            [r for r in await a.commands.in_flight() if str(r["account_id"]) in ids] if ids else []
+        )
 
-
-UNSETTLED_DRAIN_TIMEOUT_S = 10.0
-
-
-async def unsettled_for(app: Any, account_ids: set[str]) -> list:
-    if not account_ids:
-        return []
-    return [row for row in await app.commands.in_flight() if str(row["account_id"]) in account_ids]
-
-
-async def _has_unsettled(app: Any, account_ids: set[str]) -> bool:
-    """Return True if any reachable account still has an unsettled command.
-
-    If a concurrent in-process mutation (e.g. a post-fill recompute or
-    overlapping delta fan-out) currently holds the executor lock for an
-    unsettled account, wait up to ``UNSETTLED_DRAIN_TIMEOUT_S`` for that
-    active mutation to finish before re-checking. Orphaned/unresolved rows
-    (no active lock, or still unsettled after draining) fail closed.
-    """
-    unsettled = await app._unsettled_for(account_ids)
-    if not unsettled:
+    get_u = _h(app, "_unsettled_for", _def)
+    if not (unsettled := await get_u(aids)):
         return False
-    executor = getattr(app, "executor", None) or getattr(
+    ex = getattr(app, "executor", None) or getattr(
         getattr(app, "coordinator", None), "_executor", None
     )
-    wait_until_idle = getattr(executor, "wait_until_idle", None)
-    if not callable(wait_until_idle):
+    if not callable(wait_idle := getattr(ex, "wait_until_idle", None)):
         return True
-    active_ids = sorted(
-        {str(row["account_id"]) for row in unsettled if row["account_id"] is not None}
+    active = sorted({str(r["account_id"]) for r in unsettled if r["account_id"] is not None})
+    locks = getattr(ex, "_locks", None)
+    busy = (
+        [a for a in active if (lk := locks.get(a)) and lk.locked()]
+        if isinstance(locks, dict)
+        else active
     )
-    if not active_ids:
-        return True
-    locks = getattr(executor, "_locks", None)
-    if isinstance(locks, dict):
-        busy_ids = [aid for aid in active_ids if (lk := locks.get(aid)) is not None and lk.locked()]
-    else:
-        busy_ids = active_ids
-    if not busy_ids:
+    if not busy:
         return True
     with contextlib.suppress(TimeoutError):
+        tasks = [wait_idle(a) for a in busy]
         await asyncio.wait_for(
-            asyncio.gather(*(wait_until_idle(aid) for aid in busy_ids), return_exceptions=True),
-            timeout=UNSETTLED_DRAIN_TIMEOUT_S,
+            asyncio.gather(*tasks, return_exceptions=True), UNSETTLED_DRAIN_TIMEOUT_S
         )
-    return bool(await app._unsettled_for(account_ids))
+    return bool(await get_u(aids))
 
 
-async def establish_master_boundary(app: Any, reason: str, *, max_passes: int) -> bool:
-    """Rebuild master and validate followers before admitting increases."""
-    lock = getattr(app, "_master_boundary_lock", None)
-    if lock is None:
-        lock = asyncio.Lock()
-        app._master_boundary_lock = lock
-    async with lock:
-        was_ready = app._ready
-        app._master_boundary_active = True
+async def establish_master_boundary(app: Any, reason: str, max_passes: int) -> bool:
+    """Rebuild master and validate followers before admitting new exposure."""
+    if (lock := getattr(app, "_master_boundary_lock", None)) is None:
+        lock = app._master_boundary_lock = asyncio.Lock()
+    set_nr = _h(app, "_set_master_not_ready", set_master_not_ready)
+
+    async def _rebuild(disp: Any) -> None:
+        await app.projector.rebuild_full(app.master_client, "main")
+        if disp is not None:
+            disp.fence_generation(app.projector.generation)
+        _sw.sync_shadow_marks(app)
+
+    async def _sweep(tag: str, *, admit: bool = False):
+        if admit:
+            app._entry_admission_ready = True
         try:
-            await app._set_master_not_ready(reason)
-            stream_epoch = getattr(app, "_stream_epoch", 0)
-            for attempt in range(1, max_passes + 1):
-                recovery_requested = getattr(app, "_master_recovery_requested", None)
-                if recovery_requested is not None:
-                    recovery_requested.clear()
-                await app.drain_master_deltas()
-                event_seq = getattr(app, "_master_event_seq", 0)
-                await app.projector.rebuild_full(app.master_client, "main")
-                dispatcher = getattr(app, "_delta_dispatcher", None)
-                if dispatcher is not None:
-                    dispatcher.fence_generation(app.projector.generation)
-                app._sync_shadow_marks()
-
-                close_only = await app.reconciler.reconcile(
-                    app.projector.state, reason="post-stream-close-only"
-                )
-                await app._record_sweep_failures(close_only)
-                reachable = reachable_followers(close_only)
-                faulted = set(getattr(close_only, "per_account", None) or {}) - reachable
-                if faulted:
-                    log.info(
-                        "boundary tolerating faulted followers: %s",
-                        ",".join(sorted(safe_fragment(a) for a in faulted)),
-                    )
-                if await _has_unsettled(app, reachable):
-                    raise RuntimeError("close-only follower reconciliation incomplete")
-                if not app._stream_connected or getattr(app, "_stream_epoch", 0) != stream_epoch:
-                    return False
-                if getattr(app, "_master_event_seq", 0) != event_seq or app.projector.dirty_symbols:
-                    log.info(
-                        "master boundary pass %d/%d was not quiescent; retrying",
-                        attempt,
-                        max_passes,
-                    )
-                    app.projector.mark_dirty("*")
-                    continue
-
-                await app.projector.rebuild_full(app.master_client, "main")
-                if dispatcher is not None:
-                    dispatcher.fence_generation(app.projector.generation)
-                app._sync_shadow_marks()
-                if (
-                    not app._stream_connected
-                    or getattr(app, "_stream_epoch", 0) != stream_epoch
-                    or getattr(app, "_master_event_seq", 0) != event_seq
-                    or app.projector.dirty_symbols
-                ):
-                    app.projector.mark_dirty("*")
-                    continue
-
-                app._entry_admission_ready = True
-                entry = await app.reconciler.reconcile(
-                    app.projector.state, reason="post-stream-entry"
-                )
+            rep = await app.reconciler.reconcile(app.projector.state, reason=tag)
+        finally:
+            if admit:
                 app._entry_admission_ready = False
-                await app._record_sweep_failures(entry)
-                if await _has_unsettled(app, reachable_followers(entry)):
-                    raise RuntimeError("entry follower reconciliation incomplete")
-                if (
-                    not app._stream_connected
-                    or getattr(app, "_stream_epoch", 0) != stream_epoch
-                    or getattr(app, "_master_event_seq", 0) != event_seq
-                    or app.projector.dirty_symbols
-                ):
+        await app._record_sweep_failures(rep)
+        per, fails = getattr(rep, "per_account", None) or {}, getattr(rep, "failures", None) or {}
+        if await _has_unsettled(app, {a for a, n in per.items() if n >= 0 and a not in fails}):
+            phase = "entry" if admit else "close-only"
+            raise RuntimeError(f"{phase} follower reconciliation incomplete")
+        return rep
+
+    async with lock:
+        was_ready, app._master_boundary_active = app._ready, True
+        try:
+            await set_nr(reason)
+            epoch, disp = getattr(app, "_stream_epoch", 0), getattr(app, "_delta_dispatcher", None)
+            pub_sys = _h(app, "_publish_system_state_change", _sw.publish_system_state_change)
+            for attempt in range(1, max_passes + 1):
+                if (req := getattr(app, "_master_recovery_requested", None)) is not None:
+                    req.clear()
+                await app.drain_master_deltas()
+                seq = getattr(app, "_master_event_seq", 0)
+                await _rebuild(disp)
+                await _sweep("post-stream-close-only")
+                if not app._stream_connected or getattr(app, "_stream_epoch", 0) != epoch:
+                    return False
+                if getattr(app, "_master_event_seq", 0) != seq or app.projector.dirty_symbols:
+                    log.info(
+                        "master boundary pass %d/%d not quiescent; retrying", attempt, max_passes
+                    )
                     app.projector.mark_dirty("*")
                     continue
-                published = await app._publish_master_ready(
-                    was_ready=was_ready,
-                    stream_epoch=stream_epoch,
-                    event_seq=event_seq,
-                )
-                if published and await app._sweep_hold_reason(entry) is None:
-                    await app.settings.clear_degraded()
-                    app._publish_system_state_change()
-                return published
-
+                await _rebuild(disp)
+                if not _drifted(app, epoch, seq):
+                    entry = await _sweep("post-stream-entry", admit=True)
+                    if not _drifted(app, epoch, seq):
+                        pub_fn = _h(app, "_publish_master_ready", publish_master_ready)
+                        pub = await pub_fn(was_ready=was_ready, stream_epoch=epoch, event_seq=seq)
+                        if pub and await app._sweep_hold_reason(entry) is None:
+                            await app.settings.clear_degraded()
+                            pub_sys()
+                        return pub
+                app.projector.mark_dirty("*")
             app.projector.mark_dirty("*")
-            await app._set_master_not_ready("master-boundary-not-quiescent")
+            await set_nr("master-boundary-not-quiescent")
             return False
         finally:
             app._master_boundary_active = False
-            recovery_requested = getattr(app, "_master_recovery_requested", None)
-            if recovery_requested is not None and recovery_requested.is_set():
-                app._ensure_master_recovery_task()
+            req = getattr(app, "_master_recovery_requested", None)
+            if req is not None and req.is_set():
+                _h(app, "_ensure_master_recovery_task", ensure_master_recovery_task)()
 
 
 async def ingest_loop(app: Any) -> None:
     while not app.stop_event.is_set():
-        envelope = await app._ingest_queue.get()
-        pending = getattr(app, "_pending_generations", None)
-        if pending is not None:
-            release_pending_generation(pending, getattr(envelope, "generation", None))
+        env = await app._ingest_queue.get()
+        if (pend := getattr(app, "_pending_generations", None)) is not None:
+            release_pending_generation(pend, getattr(env, "generation", None))
         try:
-            await app._consume(envelope)
-        except Exception as exc:  # noqa: BLE001 - one bad event must not kill ingest
+            await app._consume(env)
+        except Exception as exc:
             log.error("ingest processing failed: %s", error_category(exc))
         finally:
             app._ingest_queue.task_done()
@@ -461,200 +281,19 @@ async def ingest_loop(app: Any) -> None:
 async def on_delta(app: Any, delta: Any) -> None:
     try:
         await app.projector.refresh_mark_prices(
-            app.master_client,
-            "main",
-            delta.changed_symbols,
-            target_state=delta.state,
+            app.master_client, "main", delta.changed_symbols, target_state=delta.state
         )
-    except Exception as exc:  # noqa: BLE001 - safety gate around REST refresh
-        category = error_category(exc)
-        log.error("master mark refresh failed: %s", category)
-        await app.settings.set_flag("degraded", f"master-mark-refresh:{category}")
-        delta_stamp = safe_fragment(getattr(delta.state, "event_time", 0), "snapshot")
-        symbols = (
-            "-".join(
-                sorted(safe_fragment(symbol) for symbol in getattr(delta, "changed_symbols", ()))
-            )
-            or "all"
-        )
-        await app._emit_notification(
-            event_key=(
-                f"degraded:master-mark-refresh:{app._notification_token}:"
-                f"{delta_stamp}:{symbols}:{category}"
-            ),
-            kind="engine.degraded",
-            severity=NotificationSeverity.WARN,
-            text=f"Не удалось обновить mark price master (категория: {category}).",
-        )
+    except Exception as exc:
+        cat = error_category(exc)
+        log.error("master mark refresh failed: %s", cat)
+        await app.settings.set_flag("degraded", f"master-mark-refresh:{cat}")
+        stamp = safe_fragment(getattr(delta.state, "event_time", 0), "snapshot")
+        cs = getattr(delta, "changed_symbols", ())
+        syms = "-".join(sorted(safe_fragment(s) for s in cs)) or "all"
+        ek = f"degraded:master-mark-refresh:{app._notification_token}:{stamp}:{syms}:{cat}"
+        msg = f"Не удалось обновить mark price master (категория: {cat})."
+        await _emit(app, ek, "engine.degraded", NotificationSeverity.WARN, msg)
         return
-    for position in delta.state.positions.values():
-        app.shadow_exchange.set_market_price(position.mark_price)
+    for pos in delta.state.positions.values():
+        app.shadow_exchange.set_market_price(pos.mark_price)
     await app.coordinator.on_master_delta(delta)
-
-
-async def on_master_critical(app: Any, reason: str) -> None:
-    """Fail closed immediately and schedule critical recovery off ingest_loop."""
-    app.projector.mark_dirty("*")
-    app._entry_admission_ready = False
-    app._ready = False
-    stream_ready = getattr(app, "_stream_ready", None)
-    if stream_ready is not None:
-        stream_ready.clear()
-    critical_reason = reason if reason.startswith("critical:") else f"critical:{reason}"
-    app._master_recovery_reason = critical_reason
-    recovery_requested = getattr(app, "_master_recovery_requested", None)
-    if recovery_requested is None:
-        recovery_requested = asyncio.Event()
-        app._master_recovery_requested = recovery_requested
-    recovery_requested.set()
-    if getattr(app, "_master_boundary_active", False):
-        return
-    app._ensure_master_recovery_task()
-
-
-async def sweep_snapshot_scope(app: Any) -> set[str] | None:
-    try:
-        open_rows = await app.trades.all_open()
-    except Exception as exc:  # noqa: BLE001 - fail closed to authoritative
-        log.warning("sweep scope unreadable (%s); using all-symbol snapshot", error_category(exc))
-        return None
-    master_symbols = [str(key.symbol) for key in app.projector.state.positions]
-    episode_symbols = [str(row["symbol"]) for row in open_rows]
-    scope = build_snapshot_scope(
-        whitelist=app.cfg.symbol_whitelist,
-        master_symbols=master_symbols,
-        episode_symbols=episode_symbols,
-    )
-    return scope or None
-
-
-async def record_sweep_failures(app: Any, report: Any) -> list[str]:
-    failures = getattr(report, "failures", None) or {}
-    if not failures:
-        per_account = getattr(report, "per_account", None) or {}
-        failures = {aid: "error" for aid, n in per_account.items() if n < 0}
-    recorded: list[str] = []
-    for account_id in sorted(failures):
-        reason = (
-            f"follower:{safe_fragment(account_id)}"
-            f":sweep-failed:{safe_fragment(failures[account_id])}"
-        )
-        await app.settings.set_flag("degraded", reason)
-        recorded.append(reason)
-    return recorded
-
-
-async def sweep_hold_reason(app: Any, report: Any) -> str | None:
-    """Authoritative convergence proof required before clearing degraded."""
-    try:
-        failures = getattr(report, "failures", None) or {}
-        if not failures:
-            per_account = getattr(report, "per_account", None) or {}
-            failures = {aid: "error" for aid, n in per_account.items() if n < 0}
-        if failures:
-            shown = ",".join(
-                f"{safe_fragment(a)}:{safe_fragment(c)}" for a, c in sorted(failures.items())[:5]
-            )
-            return f"sweep-failed:{shown}"
-        if not app._ready:
-            return "not-ready"
-        if not getattr(report, "authoritative", False):
-            return "scoped-snapshot"
-        diverged = {
-            aid: n for aid, n in (getattr(report, "per_account", None) or {}).items() if n != 0
-        }
-        if diverged:
-            shown = ",".join(f"{safe_fragment(a)}={n}" for a, n in sorted(diverged.items())[:5])
-            return f"unconverged:{shown}"
-        evaluated = set(getattr(report, "per_account", None) or {})
-        if {fr.account_id for fr in app.followers} - evaluated:
-            return "incomplete-follower-report"
-        if app.projector.dirty_symbols:
-            shown = ",".join(sorted(safe_fragment(s) for s in app.projector.dirty_symbols)[:5])
-            return f"master-dirty:{shown}"
-        in_flight = await app.commands.in_flight()
-        if in_flight:
-            statuses = ",".join(sorted({str(row["status"]) for row in in_flight}))
-            return f"in-flight:{statuses}:{len(in_flight)}"
-        if len(app._real_follower_ids()) > app.cfg.max_followers:
-            return "real-follower-cap-exceeded"
-        if any(
-            not app.leverage.is_ready(aid, symbol)
-            for aid in app._real_follower_ids()
-            for symbol in app.cfg.symbol_whitelist
-        ):
-            return "leverage-not-ready"
-        pending = app.leverage.pending_count()
-        if pending:
-            return f"leverage-pending:{pending}"
-        return None
-    except Exception as exc:  # noqa: BLE001 - a broken gate holds degraded, never clears
-        return f"gate-error:{error_category(exc)}"
-
-
-async def periodic_sweep(app: Any, *, default_resnapshot_every: int) -> None:
-    sweep_count = 0
-    while not app.stop_event.is_set():
-        try:
-            await asyncio.wait_for(app.stop_event.wait(), timeout=app.cfg.reconcile_interval_s)
-            return
-        except TimeoutError:
-            pass
-        try:
-            sweep_count += 1
-            resnapshot_every = max(
-                1,
-                int(
-                    getattr(
-                        getattr(app, "cfg", None),
-                        "master_resnapshot_every_sweeps",
-                        default_resnapshot_every,
-                    )
-                ),
-            )
-            if (
-                not app._stream_connected
-                or app.projector.dirty_symbols
-                or sweep_count % resnapshot_every == 0
-            ):
-                await app._establish_master_boundary("periodic-snapshot")
-                continue
-            app._sync_shadow_marks()
-            scope = await app._sweep_snapshot_scope()
-            report = await app.reconciler.reconcile(
-                app.projector.state, reason="sweep", snapshot_scope=scope
-            )
-            await app._record_sweep_failures(report)
-            hold_reason = await app._sweep_hold_reason(report)
-            if hold_reason is None:
-                await app.settings.clear_degraded()
-                app._publish_system_state_change()
-            else:
-                log.info("sweep holds degraded (%s)", hold_reason)
-        except Exception as exc:  # noqa: BLE001
-            log.error("periodic sweep failed: %s", error_category(exc))
-
-
-__all__ = [
-    "DeltaDispatcher",
-    "MasterIngestEnvelope",
-    "consume_envelope",
-    "enqueue_master_event",
-    "ensure_master_recovery_task",
-    "establish_master_boundary",
-    "ingest_loop",
-    "mark_master_dirty",
-    "master_recovery_loop",
-    "on_delta",
-    "on_master_critical",
-    "periodic_sweep",
-    "publish_master_ready",
-    "publish_system_state_change",
-    "reachable_followers",
-    "record_sweep_failures",
-    "release_pending_generation",
-    "set_master_not_ready",
-    "sweep_hold_reason",
-    "sweep_snapshot_scope",
-    "unsettled_for",
-]

@@ -1,5 +1,4 @@
-"""Mini App transport (Stage 3 part 1): aiohttp server package."""
+"""Mini App aiohttp transport package."""
 
-from copytradeaster.miniapp.server import MiniAppServer, create_miniapp_app
-
-__all__ = ["MiniAppServer", "create_miniapp_app"]
+from copytradeaster.miniapp.server import MiniAppServer as MiniAppServer
+from copytradeaster.miniapp.server import create_miniapp_app as create_miniapp_app
