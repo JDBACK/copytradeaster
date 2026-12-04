@@ -277,6 +277,55 @@ async def test_gateway_timeout_code_zero_is_outcome_unknown(env):
     assert len(client.placed) == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "msg", "found", "expected"),
+    [
+        pytest.param(
+            502,
+            "non-json response (http 502): <html>Bad Gateway</html>",
+            False,
+            "UNKNOWN",
+            id="502-unknown",
+        ),
+        pytest.param(
+            502,
+            "non-json response (http 502): <html>Bad Gateway</html>",
+            True,
+            "CONFIRMED",
+            id="502-reconciled",
+        ),
+        pytest.param(
+            500,
+            "non-json response (http 500): <html>Error</html>",
+            False,
+            "UNKNOWN",
+            id="500-non-json",
+        ),
+    ],
+)
+async def test_non_json_502_and_500_move_to_unknown_and_reconcile(
+    env, status: int, msg: str, found: bool, expected: str
+):
+    ex, client, cmds, _, _ = env
+    client.place_error = AsterError(0, msg, http_status=status)
+    if found:
+        client.query_found = True
+    else:
+        client.query_error = AsterError(-1006, "query unavailable")
+        client.history_error = AsterError(-1006, "history unavailable")
+    res = await ex.submit(plan_of(open_action()))
+    assert res[0].status == expected and client.place_calls == 1
+    assert (await cmds.get(res[0].command_key))["status"] == expected
+
+
+async def test_known_aster_code_on_http_500_still_fails_immediately(env):
+    ex, client, cmds, _, _ = env
+    client.place_error = AsterError(-2019, "margin insufficient", http_status=500)
+    res = await ex.submit(plan_of(open_action()))
+    row = await cmds.get(res[0].command_key)
+    assert res[0].status == "FAILED" and row["attempts"] == 1 and "-2019" in row["last_error"]
+
+
 async def test_unknown_exhausts_attempts_failed_and_degraded(env):
     ex, client, cmds, _, settings = env
     client.place_order = _raiser(AsterError(-1000, "Unknown", http_status=503))

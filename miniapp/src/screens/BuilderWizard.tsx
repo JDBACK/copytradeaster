@@ -31,7 +31,7 @@ export function BuilderWizard({ auth, environment, onConnected, onAlreadyConnect
     const code = errorCodeOf(err, fallbackCode)
     const status = err instanceof ApiError ? err.status : 0
     void api.clientLog(auth, { level: 'error', event, code }).catch(() => {})
-    if (code === 'approval_status_unknown') setPendingVerification(true)
+    if (code === 'approval_status_unknown' || (failType === 'submit_failed' && (code === 'timeout_error' || code === 'network_error'))) setPendingVerification(true)
     else if (code === 'approval_expired' || code === 'approval_unknown' || code === 'approval_signature_required') setPendingVerification(false)
     if (failType === 'signing_failed') dispatch({ type: 'signing_failed', code })
     else dispatch({ type: failType, code, status })
@@ -97,7 +97,7 @@ export function BuilderWizard({ auth, environment, onConnected, onAlreadyConnect
     dispatch({ type: 'signed', signature })
     setBusyMessage('Проверяем Agent и Builder на Aster…')
     try {
-      const result = await api.builderSubmit(auth, state.prepare.pending_id, signature)
+      const result = await api.builderSubmit(auth, state.prepare.pending_id, signature, { timeoutMs: 45_000 })
       hapticNotify('success')
       void wallet?.disconnect?.().catch(() => {})
       onConnected(result)

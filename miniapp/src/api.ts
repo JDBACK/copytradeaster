@@ -169,7 +169,7 @@ export const api = {
   beginConfirmation: (auth: AuthContext, action: string) => endpoint('/miniapp/api/confirmation/begin', validators.confirmation)(auth, { action }),
   confirmConfirmation: (auth: AuthContext, confirmation: ConfirmationDTO) => endpoint('/miniapp/api/confirmation/confirm', validators.dashboard)(auth, { confirmation }),
   builderPrepare: (auth: AuthContext, userAddress: string) => endpoint('/miniapp/api/builder/prepare', validators.builderPrepare)(auth, { user_address: userAddress }),
-  builderSubmit: (auth: AuthContext, pendingId: string, signature: string) => endpoint('/miniapp/api/builder/submit', validators.builderOnboarded)(auth, { pending_id: pendingId, signature }),
+  builderSubmit: (auth: AuthContext, pendingId: string, signature: string, opt?: RequestOptions) => endpoint('/miniapp/api/builder/submit', validators.builderOnboarded)(auth, { pending_id: pendingId, signature }, opt),
   builderResumeAttempt: (auth: AuthContext, opt?: RequestOptions) => endpoint('/miniapp/api/builder/resume-attempt', validators.builderOnboarded)(auth, {}, opt),
   builderRecover: (auth: AuthContext, opt?: RequestOptions) => endpoint('/miniapp/api/builder/recover', validators.session)(auth, {}, opt),
   accountBuilder: (auth: AuthContext, refresh = false, opt?: RequestOptions) => endpoint('/miniapp/api/account-builder', validators.accountBuilder)(auth, { refresh }, opt),

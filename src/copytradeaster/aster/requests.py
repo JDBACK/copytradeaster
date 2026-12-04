@@ -14,7 +14,7 @@ from copytradeaster.aster.models import OrderDTO
 from copytradeaster.domain.coercion import validate_builder_fee_rate, validate_evm_address
 from copytradeaster.domain.models import PosSide, Side
 
-UNKNOWN_HTTP_STATUSES = frozenset({503, 504})
+UNKNOWN_HTTP_STATUSES = frozenset({502, 503, 504})
 UNKNOWN_ASTER_CODES = frozenset({-1000, -1006, -1007})
 UNKNOWN_CODES = UNKNOWN_ASTER_CODES
 CONDITIONAL_ORDER_TYPES = frozenset({"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"})
@@ -36,7 +36,11 @@ class RateLimitError(AsterError):
 
 def is_unknown_outcome(exc: AsterError) -> bool:
     """Return whether an AsterError leaves exchange mutation outcome ambiguous."""
-    if exc.code in UNKNOWN_ASTER_CODES or exc.http_status in UNKNOWN_HTTP_STATUSES:
+    if (
+        exc.code in UNKNOWN_ASTER_CODES
+        or exc.http_status in UNKNOWN_HTTP_STATUSES
+        or (exc.code == 0 and exc.http_status == 500)
+    ):
         return True
     msg = exc.msg.lower()
     return exc.code == 0 and ("timeout" in msg or "timed out" in msg)

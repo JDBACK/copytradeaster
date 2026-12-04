@@ -80,6 +80,37 @@ describe('BuilderWizard & BuilderAttemptRecovery contracts', () => {
     expect(signTypedData).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['timeout_error', 'network_error'] as const)(
+    'passes 45s timeout to builderSubmit and switches to Повторить проверку on %s without re-signing',
+    async (code) => {
+      const signTypedData = vi.fn(async () => '0xsig')
+      mockWalletAdapter(TEST_USER, { signTypedData })
+      vi.spyOn(api, 'builderPrepare').mockResolvedValue(makePrepare())
+      const submitSpy = vi.spyOn(api, 'builderSubmit').mockRejectedValueOnce(new ApiError(0, code, code))
+      const onboarded = {
+        account_id: 'tg-1', account_masked: '0x1111…1111', signer_masked: '0x2222…2222',
+        builder_name: 'copytradeaster', max_fee_rate: '0.0001', agent_expires_at_ms: 2_000_000_000_000,
+        paused: true, position_mode: 'one_way', available_usdt: '100',
+      }
+      const resumeSpy = vi.spyOn(api, 'builderResumeAttempt').mockResolvedValueOnce(onboarded)
+      const onConnected = vi.fn()
+
+      render(<BuilderWizard auth={AUTH} environment="testnet" onConnected={onConnected} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Подключить кошелёк' }))
+      fireEvent.click(await screen.findByRole('button', { name: 'Подписать авторизацию' }))
+
+      const retryBtn = await screen.findByRole('button', { name: 'Повторить проверку' })
+      expect(submitSpy).toHaveBeenCalledWith(AUTH, 'pid', '0xsig', { timeoutMs: 45_000 })
+      expect(screen.queryByRole('button', { name: 'Подписать авторизацию' })).toBeNull()
+      expect(signTypedData).toHaveBeenCalledTimes(1)
+
+      fireEvent.click(retryBtn)
+      await waitFor(() => expect(onConnected).toHaveBeenCalledWith(onboarded))
+      expect(resumeSpy).toHaveBeenCalledWith(AUTH, { timeoutMs: 45_000 })
+      expect(signTypedData).toHaveBeenCalledTimes(1)
+    },
+  )
+
   it('returns to wallet with Начать заново on approval_unknown and restores signing on approval_signature_required', async () => {
     for (const [code, expectedButton, forbiddenButton] of [
       ['approval_unknown', 'Начать заново', 'Подписать авторизацию'],

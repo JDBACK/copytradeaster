@@ -475,6 +475,17 @@ class TestRebuildFull:
         pos = state.positions[PositionKey("BTCUSDT", PosSide.LONG)]
         assert pos.stop is not None and pos.stop.client_order_id == "hedge-stop"
 
+    async def test_missing_event_time_after_snapshot_marks_dirty_and_critical(self, deps):
+        proj, deltas, _ = deps
+        reasons = _attach_critical(proj)
+        await proj.rebuild_full(_snap_client([]), "main")
+        raw = order_trade(E=0, x="TRADE", l="0.002", ap="65000")
+        raw.pop("E", None)
+        await proj.apply_raw(raw)
+        assert "BTCUSDT" in proj.dirty_symbols
+        assert reasons == ["stale-event-after-snapshot"]
+        assert deltas == []
+
 
 class TestHedgeLegFills:
     async def test_long_leg_sell_fill_closes_not_reopens(self, deps):

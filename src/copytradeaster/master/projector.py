@@ -119,7 +119,11 @@ class MasterProjector:
             if self._dirty_symbols:
                 await self._events.mark_processed(event_id)
                 crit = "dirty-master-event"
-            elif et in _BOUNDARY_SENSITIVE and 0 < ts <= self._authoritative_cutoff_ms:
+            elif (
+                et in _BOUNDARY_SENSITIVE
+                and self._authoritative_cutoff_ms > 0
+                and ts <= self._authoritative_cutoff_ms
+            ):
                 self.mark_dirty(*symbols_for_raw(raw))
                 await self._events.mark_processed(event_id)
                 crit = "stale-event-after-snapshot"
