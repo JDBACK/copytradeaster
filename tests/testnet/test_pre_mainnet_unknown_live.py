@@ -35,7 +35,12 @@ from copytradeaster.storage.repositories import (
     SettingsRepo,
 )
 from copytradeaster.trading.executor import Executor, command_key_of, resolve_boot_unknowns
-from tests.testnet.support import live_matrix as _lm
+
+try:
+    from tests.testnet.support import live_matrix as _lm
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tests.testnet.support import live_matrix as _lm
 
 pytestmark = [
     pytest.mark.testnet,
@@ -429,11 +434,15 @@ async def test_sigkill_in_unknown_window_boot_resolves_without_second_order(
     await _lm.flatten_account(real, "main")
     journal_path = tmp_path / "a5-unknown-sigkill.sqlite3"
     try:
+        root = str(Path(__file__).resolve().parents[2])
+        prev = os.environ.get("PYTHONPATH", "")
+        sub_env = {**os.environ, "PYTHONPATH": f"{root}{os.pathsep}{prev}" if prev else root}
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             __file__,
             "--a5-sigkill-worker",
             str(journal_path),
+            env=sub_env,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )

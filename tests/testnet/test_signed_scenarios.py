@@ -25,17 +25,32 @@ from copytradeaster.domain.models import ActionKind, ExecutionAction, ExecutionP
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import CommandRepo, NonceStore, OrderLinkRepo, SettingsRepo
 from copytradeaster.trading.executor import Executor, resolve_boot_unknowns
-from tests.testnet.support.live_acceptance import leg_qtys
-from tests.testnet.support.live_matrix import (
-    assert_flat,
-    close_master_long,
-    flatten_account,
-    follower_stops,
-    open_master_long,
-    position_side,
-    ready_flag,
-    wait_for,
-)
+
+try:
+    from tests.testnet.support.live_acceptance import leg_qtys
+    from tests.testnet.support.live_matrix import (
+        assert_flat,
+        close_master_long,
+        flatten_account,
+        follower_stops,
+        open_master_long,
+        position_side,
+        ready_flag,
+        wait_for,
+    )
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tests.testnet.support.live_acceptance import leg_qtys
+    from tests.testnet.support.live_matrix import (
+        assert_flat,
+        close_master_long,
+        flatten_account,
+        follower_stops,
+        open_master_long,
+        position_side,
+        ready_flag,
+        wait_for,
+    )
 
 pytestmark = pytest.mark.testnet
 
@@ -358,6 +373,12 @@ async def test_market_response_lost_recovers_from_real_all_orders_once(clients, 
         await journal.close()
 
 
+def _sub_env() -> dict[str, str]:
+    root = str(Path(__file__).resolve().parents[2])
+    prev = os.environ.get("PYTHONPATH", "")
+    return {**os.environ, "PYTHONPATH": f"{root}{os.pathsep}{prev}" if prev else root}
+
+
 async def test_market_sigkill_sending_recovers_without_second_order(clients, creds, tmp_path):
     if "main" not in creds.account_ids():
         pytest.skip("main credentials are required for signed SIGKILL recovery")
@@ -370,6 +391,7 @@ async def test_market_sigkill_sending_recovers_without_second_order(clients, cre
             __file__,
             "--pm-b1-sigkill-worker",
             str(journal_path),
+            env=_sub_env(),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -554,8 +576,10 @@ async def test_real_app_ws_ready_reconnect_and_cleanup(clients, creds, settings)
 
         async def everybody_flat() -> bool:
             return all(
-                not any(leg_qtys(await client.position_risk(aid, SYMBOL)).values())
-                for aid in ["main", *real_followers]
+                [
+                    not any(leg_qtys(await client.position_risk(aid, SYMBOL)).values())
+                    for aid in ["main", *real_followers]
+                ]
             )
 
         await wait_for(everybody_flat, 60, "App-driven follower cleanup")

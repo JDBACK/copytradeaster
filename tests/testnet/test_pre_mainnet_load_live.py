@@ -47,8 +47,14 @@ from copytradeaster.trading.executor import (
     _resolve_exchange_outcome,
     resolve_boot_unknowns,
 )
-from tests.testnet.support import live_acceptance as _la
-from tests.testnet.support import live_matrix as _lm
+
+try:
+    from tests.testnet.support import live_acceptance as _la
+    from tests.testnet.support import live_matrix as _lm
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tests.testnet.support import live_acceptance as _la
+    from tests.testnet.support import live_matrix as _lm
 
 pytestmark = [
     pytest.mark.testnet,
@@ -825,11 +831,15 @@ async def test_hybrid_load_real_plus_shadow(tmp_path: Path) -> None:
             keys_before = await _cmd_keys(app)
             fills_before = len(await app.master_client.all_orders("main", SYMBOL, limit=1000))
             await app.stop()
+            root = str(Path(__file__).resolve().parents[2])
+            prev = os.environ.get("PYTHONPATH", "")
+            sub_env = {**os.environ, "PYTHONPATH": f"{root}{os.pathsep}{prev}" if prev else root}
             worker = await asyncio.create_subprocess_exec(
                 sys.executable,
                 str(Path(__file__).resolve()),
                 "--load-app-process",
                 db_path_str,
+                env=sub_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -872,12 +882,16 @@ async def test_hybrid_load_real_plus_shadow(tmp_path: Path) -> None:
             kill_coid = f"hl-kill-{time.time_ns() % 10**12:012d}"[:36]
             kill_t0_ms = time.time_ns() // 1_000_000 - 60_000
             await app.stop()
+            root = str(Path(__file__).resolve().parents[2])
+            prev = os.environ.get("PYTHONPATH", "")
+            sub_env = {**os.environ, "PYTHONPATH": f"{root}{os.pathsep}{prev}" if prev else root}
             killer = await asyncio.create_subprocess_exec(
                 sys.executable,
                 str(Path(__file__).resolve()),
                 "--load-kill-worker",
                 db_path_str,
                 kill_coid,
+                env=sub_env,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
