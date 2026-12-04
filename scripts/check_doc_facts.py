@@ -91,10 +91,10 @@ def p_pkg() -> None:
         fail(f"src/copytradeaster:1: [P-PKG] {len(pkgs)} packages != pinned {EXPECTED_PKG}")
         return
     atext = ARCH.read_text(encoding="utf-8")
-    claim_line = next((n for n, line in enumerate(atext.splitlines(), 1) if "пакетов" in line), 1)
+    claim_line = next((n for n, line in enumerate(atext.splitlines(), 1) if "packages" in line), 1)
     for path in (ARCH, DOC_AGENTS, ROOT_AGENTS):
         for n, line in enumerate(lines_of(path), 1):
-            mch = re.search(r"(\d+)\s+(?:пакетов|packages)\b", line)
+            mch = re.search(r"(\d+)\s+packages\b", line)
             if mch and int(mch.group(1)) != len(pkgs):
                 fail(f"{rel(path)}:{n}: [P-PKG] claims {mch.group(1)} packages, fs has {len(pkgs)}")
     for pkg in pkgs:
@@ -204,7 +204,7 @@ def p_migr() -> None:
         if not path.is_file():
             continue
         for n, line in enumerate(lines_of(path), 1):
-            for mch in re.finditer(r"0\.\.(\d+)|(\d+)\s+(?:migrations?|миграц[а-я]+)", line):
+            for mch in re.finditer(r"0\.\.(\d+)|(\d+)\s+migrations?\b", line):
                 num = next(g for g in mch.groups() if g is not None)
                 if int(num) != actual and not (mch.group(1) and int(num) == actual - 1):
                     fail(
@@ -269,6 +269,25 @@ def p_almanac() -> None:
             fail(f"{rel(path)}:1: [P-ALMANAC] missing pointer to {ALMANAC.name}")
 
 
+def p_lang() -> None:
+    cyrillic = re.compile(r"[\u0400-\u04FF]")
+    inline_code = re.compile(r"`[^`]*`")
+    for path in standing_docs():
+        in_fence = False
+        for n, line in enumerate(lines_of(path), 1):
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            prose = inline_code.sub("", line)
+            if cyrillic.search(prose):
+                fail(
+                    f"{rel(path)}:{n}: [P-LANG] non-English prose outside backticks"
+                    " (keep docs in English; quote UI strings in backticks)"
+                )
+
+
 PROBES = (
     ("P-POST", p_post),
     ("P-PKG", p_pkg),
@@ -284,6 +303,7 @@ PROBES = (
     ("P-CLI", p_cli),
     ("P-TABS", p_tabs),
     ("P-ALMANAC", p_almanac),
+    ("P-LANG", p_lang),
 )
 
 

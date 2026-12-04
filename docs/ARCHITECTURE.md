@@ -1,33 +1,33 @@
-# Архитектура copytradeaster
+# CopyTradeAster Architecture
 
-Архитектура покрывает торговое ядро, Telegram-бота, Builder onboarding и Telegram Mini App в одном процессе. Торговое ядро едино для всех интерфейсов; Strategy OCO/OTOCO намеренно исключены из исполнения фолловеров (§10). Текущий статус верификации и счётчики сьютов хранятся только в [ENGINE_TEST_STATUS_2026-08.md](ENGINE_TEST_STATUS_2026-08.md).
+This architecture covers the trading core, Telegram bot, Builder onboarding, and Telegram Mini App in a single process. All interfaces share one trading core; Strategy OCO/OTOCO orders are deliberately excluded from follower execution (§10). Live verification status and test suite counters live exclusively in [ENGINE_TEST_STATUS_2026-08.md](ENGINE_TEST_STATUS_2026-08.md).
 
-Исходные условия системы:
+System baseline:
 
-- один master account;
-- действующий fail-closed launch-cap: 10 REAL followers (`CT_MAX_FOLLOWERS=10`); целевой масштаб архитектуры 30 до 100 followers требует отдельных нагрузочных замеров;
+- one master account;
+- active fail-closed launch cap: 10 REAL followers (`CT_MAX_FOLLOWERS=10`); scaling to 30 through 100 followers requires separate load qualification;
 - Python 3.12, async-first (`asyncio`, `httpx`, `aiosqlite`, `aiohttp`, `aiogram 3.30`);
-- надёжность финансовых операций важнее максимальной пропускной способности;
-- без микросервисов и лишней инфраструктуры на текущем масштабе.
+- financial correctness takes priority over peak throughput;
+- no microservices or extra infrastructure at current scale.
 
-## 1. Архитектурный стиль
+## 1. Architectural style
 
-**Modular monolith, state reconciliation и durable execution journal.**
+**Modular monolith, state reconciliation, and durable execution journal.**
 
-Один Python-процесс и одна БД SQLite WAL с явными границами пакетов. Микросервисы, Kafka, RabbitMQ, Celery, Redis, Kubernetes и CQRS-фреймворки не используются без измеримой потребности. Telegram, CLI и Mini App являются внешними интерфейсами вокруг одного торгового ядра.
+One Python process and one SQLite WAL database with explicit package boundaries. Microservices, Kafka, RabbitMQ, Celery, Redis, Kubernetes, and CQRS frameworks are omitted until measurable scale demands them. Telegram, CLI, and Mini App act as outer interfaces around one trading core.
 
-## 2. Главный принцип копирования
+## 2. Core replication principle
 
-Система копирует целевое **состояние**, а не команды мастера.
+The system replicates target **state**, not master commands.
 
 ```text
 master event -> master state changed -> calculate follower target state
   -> compare actual vs target -> execute minimal diff -> verify / reconcile
 ```
 
-WebSocket служит быстрым триггером, а authoritative REST snapshots, durable execution journal и периодический reconciliation восстанавливают точное состояние после повторов, partial fill, сбоев сети и рестартов.
+WebSocket streams act as fast triggers, while authoritative REST snapshots, the durable execution journal, and periodic reconciliation restore exact state across duplicates, partial fills, network faults, and restarts.
 
-## 3. Основной runtime flow
+## 3. Runtime flow
 
 ```text
 ASTER MASTER -> UserStream (aster/user_stream.py) -> MasterProjector (master/)
@@ -36,157 +36,157 @@ ASTER MASTER -> UserStream (aster/user_stream.py) -> MasterProjector (master/)
   -> AsterClient / ShadowExchange -> Reconciler (periodic REST sweep)
 ```
 
-Рядом с торговым потоком работает presentation-слой Mini App (§20): `App` публикует каждый собранный follower snapshot в process-local `FollowerSnapshotStore` (revision и UTC `captured_at`), а `MiniAppLiveRuntime` рассылает браузерным сессиям безопасные инвалидации по authenticated WebSocket. Приватные стримы фолловеров служат лишь сигналом переснять REST-снимок, а mark-price котировки обновляют только presentation PnL; ни то, ни другое не участвует в admission, planner или sizing.
+Alongside the trading pipeline runs the Mini App presentation layer (§20): `App` publishes each collected follower snapshot into process-local `FollowerSnapshotStore` (revision and UTC `captured_at`), and `MiniAppLiveRuntime` pushes safe invalidations to browser sessions over authenticated WebSocket. Follower private streams only trigger REST re-snapshots, and mark-price quotes update presentation PnL only; neither participates in admission, planning, or sizing.
 
-## 4. Границы модулей
+## 4. Module boundaries
 
 ### `domain/`
 
-Канонические модели (`models.py`, `_DecimalStrict`) и общие хелперы коэрции и кэширования (`coercion.py`: `parse_strict_decimal`, `decimal_or_none`, `as_utc_datetime`, `maybe_await`, `BoundedTTLMap`). `float` запрещён для цен, объёмов, комиссий и маржи. Общие форматирующие утилиты (`format_money`, `parse_bool_flag`) живут в `models.py`.
+Canonical models (`models.py`, `_DecimalStrict`) and shared coercion/caching helpers (`coercion.py`: `parse_strict_decimal`, `decimal_or_none`, `as_utc_datetime`, `maybe_await`, `BoundedTTLMap`). Never use `float` for prices, quantities, commissions, or margin. Shared formatting utilities (`format_money`, `parse_bool_flag`) live in `models.py`.
 
 ### `aster/`
 
-Адаптер к Aster Futures V3 без copytrade- и risk-логики:
+Aster Futures V3 exchange adapter with zero copytrade or risk logic:
 
-- `trading_api.py`, `requests.py` и `models.py`: подписанные торговые REST-запросы, разбор ответов и классификация ошибок;
-- `management_api.py`: `approveAgent` и legacy CLI `approveBuilder`, классификация неизвестных исходов;
-- `user_stream.py`: listenKey lifecycle, keepalive, backoff reconnect;
-- `signing.py`: EIP-712 подписи двух контекстов: trading (`chainId=1666` mainnet / `714` testnet) и registration (`chainId=56` BSC EVM, валидатор отклоняет любые другие значения);
-- `network_profile.py`: неизменяемый профиль сети (`AsterNetworkProfile` с `aster_chain` `"Mainnet"`/`"Testnet"`, fail-closed проверка несовместимых комбинаций);
-- `rate_limits.py`: FIFO-сериализованный `SlidingWindowLimiter` с весами Aster;
-- `shadow.py`: in-memory `ShadowExchange` с O(1) индексацией ордеров и поддержкой `margin_type` для opt-in testnet load-тестов;
-- `ports.py`: явные `typing.Protocol` границы.
+- `trading_api.py`, `requests.py`, and `models.py`: signed trading REST calls, response parsing, and error classification;
+- `management_api.py`: `approveAgent` and legacy CLI `approveBuilder`, unknown-outcome classification;
+- `user_stream.py`: listenKey lifecycle, keepalive, and backoff reconnect;
+- `signing.py`: EIP-712 signing for two isolated contexts: trading (`chainId=1666` mainnet / `714` testnet) and registration (`chainId=56` BSC EVM; validator rejects all other values);
+- `network_profile.py`: immutable network profile (`AsterNetworkProfile` with `aster_chain` `"Mainnet"`/`"Testnet"`, fail-closed check against mismatched URL/chain combinations);
+- `rate_limits.py`: FIFO-serialized `SlidingWindowLimiter` weighted by Aster costs;
+- `shadow.py`: in-memory `ShadowExchange` with O(1) order indexing and `margin_type` support for opt-in testnet load tests;
+- `ports.py`: explicit `typing.Protocol` boundaries.
 
-Nonce signer-ключа персистится в SQLite (`NonceStore.next_nonce`) ДО отправки подписи и восстанавливается после рестарта. При retry после `502`/`503`/`504`, non-JSON `500` или timeout (`MAX_ATTEMPTS=3`) сначала проверяется биржевое состояние по `clientOrderId`: `query_order`, затем до 3 чтений `allOrders` плюс дельта `positionRisk` для MARKET (`open_orders` подтверждает только условные `PLACE_STOP`/`PLACE_TP`).
+The signer nonce is persisted in SQLite (`NonceStore.next_nonce`) BEFORE sending a signed request and survives restarts. On retry after `502`/`503`/`504`, non-JSON `500`, or timeout (`MAX_ATTEMPTS=3`), exchange state is checked first by `clientOrderId`: `query_order`, then up to 3 `allOrders` reads plus `positionRisk` delta for MARKET (`open_orders` confirms only conditional `PLACE_STOP`/`PLACE_TP`).
 
 ### `master/`
 
-`master/projector.py` (`MasterProjector`) и `master/events.py` нормализуют события `UserStream`, ведут эпизоды `copy_trades` и эмитят дельты в `DeltaDispatcher`. На реальном Aster `ACCOUNT_UPDATE` может прийти на ~7 мс раньше `ORDER_TRADE_UPDATE(x=TRADE)` с тем же `E`: такое опережение изолируется в `_au_drift` с авто-исцелением в `_apply_fill` без потери `dirty_symbols` при brownout.
+`master/projector.py` (`MasterProjector`) and `master/events.py` normalize `UserStream` events, manage `copy_trades` episodes, and emit deltas to `DeltaDispatcher`. On live Aster, `ACCOUNT_UPDATE` can arrive ~7 ms before `ORDER_TRADE_UPDATE(x=TRADE)` with the same `E`; this lead is isolated in `_au_drift` and self-heals in `_apply_fill` without losing `dirty_symbols` during brownouts.
 
 ### `risk/`
 
-Чистый без-I/O расчёт риска (`engine.py`, `account_budget.py`):
+Pure I/O-free risk math (`engine.py`, `account_budget.py`):
 
 ```text
 risk_budget = available_balance * risk_percent
 quantity = floor_to_step(risk_budget / (abs(entry - stop) + fee_and_slippage_per_unit))
 ```
 
-Плечо влияет на маржу и ликвидацию, но не задаёт денежный риск до Stop.
+Leverage governs margin and liquidation distance but does not change monetary risk to Stop.
 
-- **Account budget (`risk/account_budget.py`)**: резервирует суммарный mark-to-stop риск всех увеличений аккаунта (`CT_MAX_TOTAL_RISK_PCT`, по умолчанию `0.10` от USDT equity) и ограничивает margin на уровне `80%` available (`MARGIN_SAFETY=0.8`). Ноги не неттируются, неподтверждённые закрытия не освобождают резерв, отсутствие наблюдаемого стопа блокирует рост.
-- **Liquidation guard**: оценивается относительно текущего mark (для LONG опасна `liq <= mark` с нарушением `liq >= stop * (1 - 0.005)`, для SHORT опасна `liq >= mark` с нарушением `liq <= stop * (1 + 0.005)`, равенство опасно; входной гейт держит MMR-запас `0.01`).
-- **Margin mode и `ISOLATED` collateral**: режим `CROSSED`/`ISOLATED` читается из authoritative master/follower `positionRisk` (включая flat-строки). Неизвестный или конфликтный HEDGE-режим мастера блокирует новый риск. Перед входом planner строит `SET_MARGIN_TYPE` затем `SET_LEVERAGE` затем `MARKET_OPEN`. Занятый символ запрещает смену режима, но рост в уже совпадающем подтверждённом режиме разрешён; сокращения и защита выполняются при любом расхождении. Для `ISOLATED` вход и рост ограничивают плечо формулой `floor(entry / (2 * |entry - stop| * (1 + fee_buffer)))` (начальный залог не менее `2x` fee-buffered риска до Stop; если даже `1x` не хватает, вход запрещён), а post-fill сверка проверяет фактические `isolatedMargin` и `liquidationPrice` с защитным flatten при нарушении. Account-wide Multi-Assets ядро не переключает: биржевой отказ `-4168` оставляет вход заблокированным.
+- **Account budget (`risk/account_budget.py`)**: reserves aggregate mark-to-stop risk across all increases on the account (`CT_MAX_TOTAL_RISK_PCT`, default `0.10` of USDT equity) and caps margin at `80%` of available balance (`MARGIN_SAFETY=0.8`). Legs do not net, unconfirmed closes do not free reserve, and missing observable stops block growth.
+- **Liquidation guard**: evaluated relative to current mark price (for LONG, dangerous when `liq <= mark` and `liq >= stop * (1 - 0.005)`; for SHORT, dangerous when `liq >= mark` and `liq <= stop * (1 + 0.005)`; equality is unsafe; entry gate enforces MMR buffer `0.01`).
+- **Margin mode and `ISOLATED` collateral**: `CROSSED`/`ISOLATED` mode is read from authoritative master/follower `positionRisk` (including flat rows). Unknown or conflicting HEDGE master modes block new risk. Before entry, planner orders `SET_MARGIN_TYPE` -> `SET_LEVERAGE` -> `MARKET_OPEN`. An occupied symbol forbids mode switching, while growth in an already matching confirmed mode is allowed; reductions and protection run regardless of mismatch. For `ISOLATED`, entry and growth cap leverage at `floor(entry / (2 * |entry - stop| * (1 + fee_buffer)))` (initial collateral at least `2x` fee-buffered Stop risk; if even `1x` fails, entry is blocked), and post-fill verification checks actual `isolatedMargin` and `liquidationPrice` with protective flatten on violation. The core never switches account-wide Multi-Assets mode; exchange rejection `-4168` leaves entry blocked.
 
 ### `trading/`
 
-Прикладное ядро исполнения:
+Execution core:
 
-- `coordinator.py`, `coordinator_gates.py`, `coordinator_notify.py`, `snapshot_reader.py`, `target_builder.py`, `target_guards.py`, `external_close.py`, `post_execution.py`: пересчёт затронутых фолловеров; снимок сначала читает `positionRisk`, затем scoped `openOrders` (снижение веса с 50w до 11-14w), `degraded` снимается только полным sweep;
-- `planner.py`: чистый diff actual против target в минимальный DAG (`ExecutionPlan`);
-- `executor.py`, `executor_orders.py`, `recovery.py`, `recovery_boot.py`: durable journal execution, диспетчеризация действий и единый resolver `UNKNOWN` для runtime и boot;
-- `reconciler.py`, `sweep.py`: полная периодическая сверка;
-- `leverage.py` (`LeverageManager`): RAM control-plane с глобальным каталогом `leverageBracket` и account-confirmed плечами (любое подтверждённое плечо `<=` ceilings считается готовым; read-before-write не откатывает stop-driven downshift обратно к максимуму; один `SET_LEVERAGE` на символ по минимуму целевых плеч HEDGE-ног);
-- `registry.py` (`FollowerRegistry`): copy-on-write реестр с lock-free чтением;
-- `master_boundary.py`, `delta_dispatcher.py`, `follower_lifecycle.py`, `bootstrap.py`: границы мастера (генерации, асинхронный `on_master_critical`, `DeltaDispatcher` коалесит дельты по генерациям и держит `drain_and_fence`, а fan-out ограничен семафором `DELTA_FANOUT_CONCURRENCY = 12` в `coordinator.py`), жизненный цикл фолловеров и boot;
-- `builder_attribution.py`, `snapshots.py` (`FollowerSnapshotStore`): атрибуция Builder и локальный read-store презентации.
+- `coordinator.py`, `coordinator_gates.py`, `coordinator_notify.py`, `snapshot_reader.py`, `target_builder.py`, `target_guards.py`, `external_close.py`, `post_execution.py`: recomputes affected followers; snapshots read `positionRisk` first and then scoped `openOrders` (cutting weight from 50w to 11-14w), and `degraded` clears only on a full sweep;
+- `planner.py`: pure diff of actual vs target into a minimal DAG (`ExecutionPlan`);
+- `executor.py`, `executor_orders.py`, `recovery.py`, `recovery_boot.py`: durable journal execution, action dispatch, and unified `UNKNOWN` resolver for runtime and boot;
+- `reconciler.py`, `sweep.py`: full periodic reconciliation sweep;
+- `leverage.py` (`LeverageManager`): RAM control plane with global `leverageBracket` catalog and account-confirmed leverages (any confirmed leverage `<=` ceilings is ready; read-before-write avoids reverting stop-driven downshifts back to max; one `SET_LEVERAGE` per symbol using the minimum target across HEDGE legs);
+- `registry.py` (`FollowerRegistry`): copy-on-write registry with lock-free reads;
+- `master_boundary.py`, `delta_dispatcher.py`, `follower_lifecycle.py`, `bootstrap.py`: master boundaries (generations, async `on_master_critical`, `DeltaDispatcher` generation coalescing and `drain_and_fence`, fan-out semaphore `DELTA_FANOUT_CONCURRENCY = 12` in `coordinator.py`), follower lifecycle, and startup;
+- `builder_attribution.py`, `snapshots.py` (`FollowerSnapshotStore`): Builder attribution and local presentation read store.
 
 ### `history/`
 
-Durable импорт и проекция собственной истории фолловера (`reader.py`, `sync.py`, `backfill.py`, `capture.py`, `projector.py`, `projection.py`, `replay.py`, `reconcile.py`, `snapshot.py`, `protection.py`, `accounting.py`, `builder_fee_proof.py`, `event_builder.py`, `models.py`, `composition.py`, `worker.py`).
+Durable import and projection of each follower's own history (`reader.py`, `sync.py`, `backfill.py`, `capture.py`, `projector.py`, `projection.py`, `replay.py`, `reconcile.py`, `snapshot.py`, `protection.py`, `accounting.py`, `builder_fee_proof.py`, `event_builder.py`, `models.py`, `composition.py`, `worker.py`).
 
-Импорт fills и обновление coverage в одной транзакции повышают `facts_revision` и двигают `dirty_from_ms`. Публикация episodes/events/boundary выполняется CAS-транзакцией; `public_ref` стабилен через continuation, рестарты и backfill. `HistoryWorker` соблюдает приоритет `fills (0)`, затем `income (1)`, затем `capture (2)`, чтобы закрытые карточки не уходили до импорта комиссий.
+Fill imports and coverage updates run in one transaction, incrementing `facts_revision` and advancing `dirty_from_ms`. Episode/event/boundary publication uses CAS transactions; `public_ref` stays stable across continuations, restarts, and backfills. `HistoryWorker` runs `fills (0)` -> `income (1)` -> `capture (2)` so closed trade cards wait for commission imports.
 
 ### `storage/`
 
-SQLite WAL (`busy_timeout=30000`, `PRAGMA synchronous=FULL`, `0700`/`0600` права, кросс-процессная синхронизация кэша `sync_basis` через `PRAGMA data_version`).
+SQLite WAL (`busy_timeout=30000`, `PRAGMA synchronous=FULL`, `0700`/`0600` permissions, cross-process `sync_basis` cache invalidation via `PRAGMA data_version`).
 
-- `migrations.py`: 65 миграций (0-based индексы `0..64`) и allowlist `ALLOWED_PRAGMA_TABLES` (реэкспортирован как `_ALLOWED_PRAGMA_TABLES` в `database.py`);
-- `database.py`: async context manager `Database` и `Database.write_lock`;
-- `repositories.py` (фасад) поверх `accounts.py`, `trading_repos.py`, `sync_basis_repo.py`, `telegram_users_repo.py`, `outbox_repo.py`, `onboarding_repos.py`, `telegram_repos.py`, `history.py`, `history_coverage.py`, `episodes.py`, `episode_allocations.py`, `events.py`, `sql_helpers.py`.
+- `migrations.py`: 65 migrations (0-based indices `0..64`) and allowlist `ALLOWED_PRAGMA_TABLES` (re-exported as `_ALLOWED_PRAGMA_TABLES` in `database.py`);
+- `database.py`: async context manager `Database` and `Database.write_lock`;
+- `repositories.py` (facade) over `accounts.py`, `trading_repos.py`, `sync_basis_repo.py`, `telegram_users_repo.py`, `outbox_repo.py`, `onboarding_repos.py`, `telegram_repos.py`, `history.py`, `history_coverage.py`, `episodes.py`, `episode_allocations.py`, `events.py`, `sql_helpers.py`.
 
 ### `credentials/`
 
-Шифрование и кэш signer (`crypto.py`, `service.py`, `store.py`). Credentials и `builder_onboarding_attempts` шифруются `AESGCM-v2` с AAD (`copytradeaster:credentials:v2:<account_id>` и `copytradeaster:builder_attempt:v2:<uid>:<pending_id>`; сохранено чтение `AESGCM-v1` fallback). `signer_address` кэшируется в памяти (0 per-request ECDSA).
+Encryption and signer cache (`crypto.py`, `service.py`, `store.py`). Credentials and `builder_onboarding_attempts` use `AESGCM-v2` with AAD (`copytradeaster:credentials:v2:<account_id>` and `copytradeaster:builder_attempt:v2:<uid>:<pending_id>`; `AESGCM-v1` read fallback preserved). `signer_address` is cached in memory (0 per-request ECDSA).
 
-Builder-онбординг использует 4 состояния (`PREPARED`, `APPROVAL_SENT`, `APPROVED`, `COMMITTED`) в `builder_onboarding_attempts`: `APPROVAL_SENT` fail-closed при transport/5xx/unknown и восстанавливается через signed `GET /agent` без повторной подписи кошелька (истёкший `approval_deadline_ms` без Agent откатывает в `PREPARED`). Commit Builder-атомарен (`credentials`, `agent_validations`, `identity_source=builder`, snapshot) с защитой от гонок через `account_version`; disconnect локальный (remote revoke не заявляется); reauthorization переиспользует того же signer и оставляет аккаунт в паузе.
+Builder onboarding uses 4 states (`PREPARED`, `APPROVAL_SENT`, `APPROVED`, `COMMITTED`) in `builder_onboarding_attempts`: `APPROVAL_SENT` fails closed on transport/5xx/unknown and recovers via signed `GET /agent` without a second wallet signature (expired `approval_deadline_ms` with no Agent rolls back to `PREPARED`). Builder commit is atomic (`credentials`, `agent_validations`, `identity_source=builder`, snapshot) with `account_version` race protection; disconnect is local (no remote revoke claimed); reauthorization reuses the same signer and leaves the account paused.
 
 ### `onboarding/`
 
-Два адаптера получения `TradingIdentity` (`direct.py`, `builder.py`, `builder_reauth.py`, `common.py`, `preflight.py`, `submission.py`, `validation.py`, `errors.py`, `models.py`, `providers.py`). Direct onboarding разрешён только на testnet, двухфазен (signed preflight строго до commit, публикация всегда paused) и пробрасывает наружу только typed `OnboardingErrorCode` без сырых payload биржи. Mini App Builder onboarding использует единый комбинированный `POST /fapi/v3/approveAgent` (`signature_plan=combined_approve_agent`, chainId 56).
+Two adapters for acquiring `TradingIdentity` (`direct.py`, `builder.py`, `builder_reauth.py`, `common.py`, `preflight.py`, `submission.py`, `validation.py`, `errors.py`, `models.py`, `providers.py`). Direct onboarding is Testnet-only, two-phase (signed preflight strictly before commit, always published paused), and surfaces only typed `OnboardingErrorCode` values without raw exchange payloads. Mini App Builder onboarding uses one combined `POST /fapi/v3/approveAgent` (`signature_plan=combined_approve_agent`, chainId 56).
 
 ### `notifications/`
 
-`NotificationRouter` (`router.py`) идемпотентно пишет строки в SQLite outbox (`delivery.py`), а `TelegramOutboxWorker` (`worker.py`) доставляет их независимо с lease/retry/backoff, фильтрацией `access_enabled=1` и изоляцией 403 (`console.py`, `formatter.py`, `trade_cards.py`, `money.py`, `models.py`, `protocol.py`). Durable user-event consumer с per-scope cursor и rollout floor переводит события истории в уведомления и карточки (`format_user_event` скрывает неизвестные коды движка и переводит `SkipReason` на русский). Закрытые карточки перерендериваются перед отправкой с доказанным net PnL через `SqliteEpisodeMoneyReader`.
+`NotificationRouter` (`router.py`) writes idempotently to the SQLite outbox (`delivery.py`), and `TelegramOutboxWorker` (`worker.py`) delivers independently with lease/retry/backoff, `access_enabled=1` filtering, and 403 isolation (`console.py`, `formatter.py`, `trade_cards.py`, `money.py`, `models.py`, `protocol.py`). A durable user-event consumer with per-scope cursor and rollout floor turns history events into notifications and cards (`format_user_event` hides internal engine codes and translates `SkipReason` into Russian UI copy). Closed cards rerender at send time with proven net PnL via `SqliteEpisodeMoneyReader`.
 
 ### `miniapp/`
 
-aiohttp-транспорт под `/miniapp/` (`server.py` регистрирует 27 POST `/miniapp/api/*` и `GET /miniapp/api/live`; вынесены `transport.py`, `security.py`, `handlers_read.py`, `handlers_write.py`, `ws.py`, `live.py`, `live_hub.py`, `live_quotes.py`). Обеспечивает строгий HMAC `initData`, loopback/no-proxy dev-сессию (`CT_MINIAPP_DEV_UNSIGNED`, fail-closed), CSP `frame-ancestors`, HSTS, `Permissions-Policy`, `CORP`, `no-store` на API (включая `HTTPException`), `Host`-allowlist, dotfile `404` и многоуровневый HTTP rate-limit. Хендлеры обращаются только к `UserApplicationService`.
+aiohttp transport mounted at `/miniapp/` (`server.py` registers 27 POST `/miniapp/api/*` routes and `GET /miniapp/api/live`; split across `transport.py`, `security.py`, `handlers_read.py`, `handlers_write.py`, `ws.py`, `live.py`, `live_hub.py`, `live_quotes.py`). Enforces strict HMAC `initData`, loopback/no-proxy dev session (`CT_MINIAPP_DEV_UNSIGNED`, fail-closed), CSP `frame-ancestors`, HSTS, `Permissions-Policy`, `CORP`, `no-store` on API responses (including `HTTPException`), `Host` allowlist, dotfile `404`, and multi-tier HTTP rate limiting. Handlers call only `UserApplicationService`.
 
-### `application/` и `telegram/`
+### `application/` and `telegram/`
 
-`UserApplicationService` (`service.py` и модули `access`, `admin`, `audit`, `builder_attestation`, `confirmations`, `control`, `controls`, `dashboard`, `history_views`, `onboarding_flows`, `permissions`, `status`, `trade_views`, `dto/{history,protocol,status}.py`, `models.py`, `adapters.py`, `adapters_onboarding.py`, `adapters_runtime.py`, `engine.py`) представляет собой единую бизнес-границу для Telegram, Mini App и CLI. Фолловер меняет только `risk_percent`; `GLOBAL_EMERGENCY` доступен только администратору.
+`UserApplicationService` (`service.py` plus `access`, `admin`, `audit`, `builder_attestation`, `confirmations`, `control`, `controls`, `dashboard`, `history_views`, `onboarding_flows`, `permissions`, `status`, `trade_views`, `dto/{history,protocol,status}.py`, `models.py`, `adapters.py`, `adapters_onboarding.py`, `adapters_runtime.py`, `engine.py`) is the single business boundary for Telegram, Mini App, and CLI. Followers can change only `risk_percent`; `GLOBAL_EMERGENCY` is admin-only.
 
-Пакет `telegram/` (`runtime.py`, `middleware.py`, `access.py`, `confirmations.py`, `flow.py`, `menu/{callbacks,engine,sessions,views_user,views_admin,views_onboarding}.py`, `routers/{access,common,settings,admin}.py`) зависит только от `ApplicationProtocol`. Проектные решения aiogram 3.30: один редактируемый inline dashboard с typed `CallbackData` (лимит 64 байта, лимит текста 4096 символов), короткие `StatesGroup` без экспериментальных `Scenes Wizard`, строгий порядок роутеров (`access`, `common`, `flow`, `settings`, `admin`, `fallback`), чтобы `/start`, `/menu`, `/cancel`, `/help` гарантированно сбрасывали FSM и очищали секреты в `finally`. Первичный доступ проходит через inline-капчу и `telegram_access_requests` с доставкой карточки env-админам.
+The `telegram/` package (`runtime.py`, `middleware.py`, `access.py`, `confirmations.py`, `flow.py`, `menu/{callbacks,engine,sessions,views_user,views_admin,views_onboarding}.py`, `routers/{access,common,settings,admin}.py`) depends only on `ApplicationProtocol`. aiogram 3.30 conventions: one editable inline dashboard using typed `CallbackData` (64-byte callback limit, 4096-char text limit), short `StatesGroup` flows without experimental `Scenes Wizard`, and strict router order (`access`, `common`, `flow`, `settings`, `admin`, `fallback`) so `/start`, `/menu`, `/cancel`, and `/help` always preempt FSM state and clear secrets in `finally`. First-time access passes inline captcha and `telegram_access_requests` with admin approval cards.
 
 ### `cli/`
 
-`cli/main.py` (`COMMAND_DISPATCH` на 13 подкоманд), `cli/wallet.py` и `cli/telegram_users.py`. Все команды открывают БД через `async with Database`.
+`cli/main.py` (`COMMAND_DISPATCH` with 13 subcommands), `cli/wallet.py`, and `cli/telegram_users.py`. Every command opens SQLite via `async with Database`.
 
-## 5. Минимальные внутренние модели
+## 5. Minimal internal models
 
-Базовый набор dataclass/Pydantic-моделей (`domain/models.py`): `PositionKey` (различает `LONG`/`SHORT` в HEDGE), `ProtectiveOrder`, `PositionState`, `AccountState`, `RiskPolicy`, `TargetPosition`, `TargetState`, `ExecutionAction`, `ExecutionPlan`, `TradingIdentity`, `SymbolFilters`, `QtyDecision`. Торговые эпизоды `copy_trades` (`trade_id`, `direction = +/-1`) живут в storage и связывают планы, journal и `order_links`.
+Core dataclass/Pydantic models (`domain/models.py`): `PositionKey` (distinguishes `LONG`/`SHORT` in HEDGE), `ProtectiveOrder`, `PositionState`, `AccountState`, `RiskPolicy`, `TargetPosition`, `TargetState`, `ExecutionAction`, `ExecutionPlan`, `TradingIdentity`, `SymbolFilters`, `QtyDecision`. Trading episodes `copy_trades` (`trade_id`, `direction = +/-1`) live in storage and link plans, journal rows, and `order_links`.
 
-## 6. Planner и reconciliation
+## 6. Planner and reconciliation
 
-`Planner` (`trading/planner.py`) строит минимальный план из `(actual, target)`.
+`Planner` (`trading/planner.py`) builds the minimal plan from `(actual, target)`.
 
-- **Идемпотентность**: повторный `reconcile()` при `actual == target` порождает 0 оценённых действий. Неоценённая генерация даёт `-1`. Scope снапшота локален вызову через ContextVar. `degraded` снимается только полным authoritative отчётом в `READY` для всех фолловеров без failures, с 0 действиями, чистым мастером, пустым in-flight, готовым leverage и в пределах cap.
-- **Правило 9 (конвергенция защиты)**: на одной follower-leg остаётся ровно один bot-owned Stop и один TP; дубликаты (`extra_stops`/`extra_tps`) отменяются независимыми `CANCEL_ORDER` с приоритетом 1, включая flat-ногу.
-- **Правило 1 (DAG зависимостей, баг #25)**: `SET_MARGIN_TYPE` затем `SET_LEVERAGE` затем `MARKET_OPEN` связаны через `action_id` и `depends_on_action_id`. Неуспех или `UNKNOWN` предшественника переводит зависимый вход в `BLOCKED`; закрытия и отмены независимы.
-- **Семантика нулевого таргета**: `TargetPosition.hold_flat_until_episode_end=True` означает sticky dust-flat (`sync_basis.zero_target`, миграция `12`) или внешний close latch (`#60` до `#62`); `False` означает транзитный ноль flip'а (старый эпизод закрывается, новый открывается с противоположным `direction`, миграция `13`, снимая sticky-маркеры).
-- **Внешнее закрытие follower**: полный authoritative переход `non-zero` во `flat` без нового `CONFIRMED` `MARKET_CLOSE` с достаточным `executed_qty` (`61`) и без `own_protective_filled` (`61`) ставит episode-bound latch (`60`, карантин апгрейда `62`); детали в [EXTERNAL_FOLLOWER_CLOSE_POLICY.md](EXTERNAL_FOLLOWER_CLOSE_POLICY.md).
-- **Запуск reconciliation**: startup, master event, завершение команды фолловера, reconnect/boundary, периодический sweep (`reconcile_interval_s=15s`), ручной admin/CLI триггер.
+- **Idempotency**: repeated `reconcile()` when `actual == target` emits 0 evaluated actions. Unevaluated generations report `-1`. Snapshot scope stays call-local via `ContextVar`. `degraded` clears only on a full authoritative report in `READY` across all followers with 0 failures, 0 actions, clean master, empty in-flight, ready leverage, and follower count within cap.
+- **Rule 9 (protection convergence)**: each follower leg keeps at most one bot-owned Stop and one TP; duplicates (`extra_stops`/`extra_tps`) cancel via independent `CANCEL_ORDER` actions at priority 1, including on flat legs.
+- **Rule 1 (DAG dependencies, bug #25)**: `SET_MARGIN_TYPE` -> `SET_LEVERAGE` -> `MARKET_OPEN` link through `action_id` and `depends_on_action_id`. Any predecessor failure or `UNKNOWN` marks dependent entries `BLOCKED`; closes and cancels stay independent.
+- **Zero-target semantics**: `TargetPosition.hold_flat_until_episode_end=True` marks sticky dust-flat (`sync_basis.zero_target`, migration `12`) or external-close latch (`#60` to `#62`); `False` marks a transient flip-zero (old episode closes, new episode opens with opposite `direction`, migration `13`, clearing sticky markers).
+- **External follower close**: an authoritative `non-zero` -> `flat` transition without a covering `CONFIRMED` `MARKET_CLOSE` (`executed_qty`, migration `61`) or `own_protective_filled` (`61`) latches an episode-bound block (`60`, upgrade quarantine `62`); details in [EXTERNAL_FOLLOWER_CLOSE_POLICY.md](EXTERNAL_FOLLOWER_CLOSE_POLICY.md).
+- **Reconciliation triggers**: startup, master event, follower command completion, reconnect/boundary, periodic sweep (`reconcile_interval_s=15s`), and manual admin/CLI trigger.
 
 ## 7. Execution journal
 
-Таблица `execution_commands`: `command_key` (PK), `account_id`, `trade_id`, `kind`, `payload`, `recovery_context`, `priority`, `status`, `attempts`, `last_error`, `client_order_id`, `operation_id`, `executed_qty`, `created_at`, `updated_at`.
+Table `execution_commands`: `command_key` (PK), `account_id`, `trade_id`, `kind`, `payload`, `recovery_context`, `priority`, `status`, `attempts`, `last_error`, `client_order_id`, `operation_id`, `executed_qty`, `created_at`, `updated_at`.
 
-Статусы (полный CHECK): `PENDING`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `UNKNOWN`, `FAILED`. Эфемерный `BLOCKED` в журнал не пишется.
+Statuses (full CHECK): `PENDING`, `SENDING`, `SUBMITTED`, `CONFIRMED`, `UNKNOWN`, `FAILED`. Ephemeral `BLOCKED` is never persisted.
 
-Ошибки `502`/`503`/`504`, non-JSON `500` (`code == 0`), timeout и коды `-1000`/`-1006`/`-1007` переводят команду в `UNKNOWN`. Для MARKET до перехода `PENDING` в `SENDING` сохраняется `recovery_context` (symbol, leg, pre-mutation Decimal позиция, ожидаемый signed delta). Runtime, retry и boot используют единый resolver:
+HTTP `502`/`503`/`504`, non-JSON `500` (`code == 0`), timeouts, and error codes `-1000`/`-1006`/`-1007` transition the command to `UNKNOWN`. Before transitioning a `MARKET` command from `PENDING` to `SENDING`, `recovery_context` is persisted (symbol, leg, pre-mutation Decimal position, expected signed delta). Runtime, retry, and boot share one resolver:
 
-- `FOUND`: исходный COID имеет терминальный результат либо `positionRisk` показывает полный ожидаемый delta;
-- `PROVEN_NOT_EXECUTED`: COID отсутствует в трёх полных чтениях `allOrders` и позиция не менялась; только этот исход разрешает новый COID;
-- `UNRESOLVED`: недоступны reads, `allOrders` насыщен 1000 строками, повреждён `recovery_context` или противоречива дельта; ставит `degraded` и блокирует новые economic mutations, оставляя сокращения и защиту доступными.
+- `FOUND`: original COID reached a terminal state or `positionRisk` reflects the full expected delta;
+- `PROVEN_NOT_EXECUTED`: COID is absent across three unsaturated `allOrders` reads and position did not move; only this outcome authorizes a fresh COID;
+- `UNRESOLVED`: reads failed, `allOrders` saturated at 1000 rows, `recovery_context` is corrupt, or delta is contradictory; latches `degraded` and blocks new economic mutations while keeping reductions and protection open.
 
 ### Builder attribution (`builder + feeRate`)
 
-Атрибуция применяется после формирования `command_key` при сборке `PlaceOrderRequest` (`builder`, `feeRate`, hard cap `0.001`). `BuilderAttributionProvider` возвращает `DIRECT`, `BUILDER_VALID` или `BUILDER_UNAVAILABLE` по durable proof, текущему signer, строгим tri-state правам Agent (`read=True`, `perp=True`, `withdraw=False`) и совпадению конфига. При `UNAVAILABLE` вход падает fail-closed до HTTP, а close/Stop/TP идут fallback без полей. Только код `-5026` инвалидирует атрибуцию в runtime (вход fail-closed, сокращение получает один `DIRECT` retry).
+Attribution is attached after `command_key` derivation when building `PlaceOrderRequest` (`builder`, `feeRate`, hard cap `0.001`). `BuilderAttributionProvider` returns `DIRECT`, `BUILDER_VALID`, or `BUILDER_UNAVAILABLE` from durable proof, active signer, strict tri-state Agent permissions (`read=True`, `perp=True`, `withdraw=False`), and config parity. On `UNAVAILABLE`, entries fail closed before HTTP while close/Stop/TP fall back without Builder fields. Only `-5026` invalidates attribution at runtime (entry fails closed; reduction gets one `DIRECT` retry).
 
-## 8. Конкурентность и масштаб (v1 launch cap: 10 followers)
+## 8. Concurrency and scale (v1 launch cap: 10 followers)
 
-Один asyncio-процесс: разные фолловеры выполняются параллельно (fan-out ограничен семафором `DELTA_FANOUT_CONCURRENCY = 12` в `trading/coordinator.py`, коалесинг дельт держит `DeltaDispatcher`), внутри одного фолловера мутации, nonce и recovery сериализуются per-account `asyncio.Lock`. Все записи SQLite и атомарный `INSERT ... RETURNING` nonce сериализует `Database.write_lock` в explicit autocommit с немедленным закрытием курсоров. Общий `SlidingWindowLimiter` защищает IP-лимит Aster (`2,400 weight/min`).
+Single asyncio process: distinct followers run concurrently (fan-out bounded by `DELTA_FANOUT_CONCURRENCY = 12` in `trading/coordinator.py`, delta coalescing owned by `DeltaDispatcher`), while mutations, nonces, and recovery for a single follower serialize on a per-account `asyncio.Lock`. All SQLite writes and atomic `INSERT ... RETURNING` nonce allocation serialize on `Database.write_lock` in explicit autocommit with immediate cursor closure. A shared `SlidingWindowLimiter` guards Aster's IP budget (`2,400 weight/min`).
 
-## 9. Master и follower streams
+## 9. Master and follower streams
 
-Master `UserStream` обязателен: socket receive запускается до post-connect callback, disconnect прерывает медленный post-connect callback. Authoritative master boundary имеет process-local generation; события с `E <= cutoff` отбрасываются с пометкой `dirty`. Переполнение очереди или возраст envelope `> 5s` закрывают admission и запускают coalesced REST recovery (не более 3 проходов подряд). `on_master_critical()` планирует boundary асинхронно, не замораживая `ingest_loop()`.
+Master `UserStream` is mandatory: socket receive starts before the post-connect callback, and disconnect cancels any slow post-connect callback. Each authoritative master boundary increments a process-local generation; events with `E <= cutoff` are dropped and mark affected symbols `dirty`. Queue overflow or envelope age `> 5s` closes admission and triggers coalesced REST recovery (at most 3 consecutive passes). `on_master_critical()` schedules boundary recovery asynchronously without blocking `ingest_loop()`.
 
-Торговая корректность фолловеров опирается только на REST confirmation и reconciliation. Для live presentation Mini App процесс поднимает **on-demand** приватные `UserStream` только для REAL-фолловеров с активными WS-подписчиками и отключает их по idle TTL (§20, нулевой вес для headless фолловеров; SHADOW сокеты не открывает). События приватного стрима служат лишь сигналом для coalesced REST snapshot; на reconnect статус `live` публикуется только после успешного REST boundary.
+Follower trading correctness relies strictly on REST confirmation and reconciliation. For Mini App live presentation, the process opens **on-demand** private `UserStream` connections only for REAL followers with active WS subscribers and closes them after an idle TTL (§20, zero weight for headless followers; SHADOW never opens sockets). Private stream events only trigger coalesced REST snapshots; after reconnect, `live` status publishes only after a successful REST boundary.
 
-## 10. Stop / TP и Strategy Orders
+## 10. Stop / TP and Strategy Orders
 
-Нормализованное состояние не зависит от способа расстановки защит мастером (ручной UI или условные ордера). Фолловеры используют стандартные `MARKET`, `STOP_MARKET`, `TAKE_PROFIT_MARKET` (и лимитные `STOP`/`TAKE_PROFIT` при копировании лимитных защит). Strategy OCO/OTOCO ордера намеренно не применяются из-за веса 50, сложного recovery и отсутствия документированного WS-события изменения.
+Normalized state is independent of how the master placed protections (UI or conditional orders). Followers use standard `MARKET`, `STOP_MARKET`, `TAKE_PROFIT_MARKET` (plus limit `STOP`/`TAKE_PROFIT` when mirroring limit protections). Strategy OCO/OTOCO orders are intentionally excluded due to weight 50, complex recovery, and lack of a documented update WS event.
 
-## 11. Базовые risk policies
+## 11. Core risk policies
 
-- Новая позиция фолловера требует известного Stop мастера;
-- при превышении `max_entry_deviation` сделка пропускается (внутренний gate ядра, не пользовательская настройка);
-- после фактического fill фолловера риск пересчитывается по реальной цене; при превышении риска уменьшается quantity, Stop мастера не двигается;
-- расширение Stop мастером сокращает позицию фолловера; сужение Stop не наращивает позицию автоматически;
-- единственный пользовательский параметр риска в Bot и Mini App представляет собой `risk_percent`.
+- New follower entries require an observable master Stop;
+- exceeding `max_entry_deviation` skips the entry (internal engine gate, not user-configurable);
+- after an actual follower fill, risk recalculates against fill price; excess risk trims quantity while leaving master Stop price untouched;
+- master Stop widening reduces follower quantity; Stop tightening never auto-scales up;
+- `risk_percent` is the sole user-configurable risk parameter in Bot and Mini App.
 
-## 12. Recovery при запуске
+## 12. Startup recovery
 
 ```text
 BOOT -> migrate & 0700/0600 perms -> shadow-boot validation -> credentials & registry load
@@ -198,87 +198,88 @@ BOOT -> migrate & 0700/0600 perms -> shadow-boot validation -> credentials & reg
   -> open process-local entry admission + entry reconcile -> READY
 ```
 
-Новые входы разрешены только при одновременных `READY`, живом master WS, чистом проекторе и соблюдении `len(real_followers) <= max_followers`. `Stage2Process` (`application/engine.py`) запускает `App`, `HistoryWorker` и user-event sweep, `MiniAppLiveRuntime`, Mini App aiohttp, `TelegramOutboxWorker` и Telegram polling; остановка идёт в обратном порядке (закрыть Telegram admission, остановить user-event sweep, осушить outbox, остановить Mini App HTTP, остановить `MiniAppLiveRuntime`, остановить `HistoryWorker`, `App.stop()`, закрыть Bot session).
+New entries open only when `READY`, master WS is alive, projector is clean, and `len(real_followers) <= max_followers`. `Stage2Process` (`application/engine.py`) boots `App`, `HistoryWorker` and user-event sweep, `MiniAppLiveRuntime`, Mini App aiohttp, `TelegramOutboxWorker`, and Telegram polling; shutdown reverses the order (close Telegram admission, stop user-event sweep, drain outbox, stop Mini App HTTP, stop `MiniAppLiveRuntime`, stop `HistoryWorker`, `App.stop()`, close Bot session).
 
-Операционный лог (`logging_utils.py`, `audit_log.py`): console + `RotatingFileHandler` (`data/logs/copytradeaster.log`, 10 MiB, 5 backups, `0600`). `_SecretSafeFormatter` редактирует секреты во всех полях записи; `httpx`/`httpcore` подняты до `WARNING`. `log_onboarding_audit` пишет только `user_id`, opaque `account_id`, `mode`, `event`, `result`, `paused` и typed classification без адресов, ключей и сырых ответов.
+Operational logging (`logging_utils.py`, `audit_log.py`): console + `RotatingFileHandler` (`data/logs/copytradeaster.log`, 10 MiB, 5 backups, `0600`). `_SecretSafeFormatter` redacts secrets across all record fields; `httpx`/`httpcore` log at `WARNING`. `log_onboarding_audit` records only `user_id`, opaque `account_id`, `mode`, `event`, `result`, `paused`, and typed classification without addresses, keys, or raw responses.
 
-## 13. Минимальное хранение
+## 13. Minimal storage
 
-Группы таблиц SQLite (`storage/migrations.py`, 65 миграций `0..64`):
+SQLite table groups (`storage/migrations.py`, 65 migrations `0..64`):
 
 - `accounts`, `credentials`, `copy_settings`, `agent_validations`, `builder_onboarding_attempts`;
-- `master_events`, `copy_trades` (`direction = +/-1`, миграция `13`), `order_links`, `execution_commands` (`recovery_context` `59`, `executed_qty` `61`), `sync_basis` (`zero_target` `12`, external-close latch `60`, `own_protective_filled` `61`, upgrade quarantine `62`), `app_state`, `nonce_store`;
-- `telegram_users` (`access_enabled` отзывает UI-доступ, не останавливая runtime), `telegram_access_requests`, `notification_outbox`;
+- `master_events`, `copy_trades` (`direction = +/-1`, migration `13`), `order_links`, `execution_commands` (`recovery_context` `59`, `executed_qty` `61`), `sync_basis` (`zero_target` `12`, external-close latch `60`, `own_protective_filled` `61`, upgrade quarantine `62`), `app_state`, `nonce_store`;
+- `telegram_users` (`access_enabled` revokes UI access without halting trading runtime), `telegram_access_requests`, `notification_outbox`;
 - `follower_fills`, `follower_cash_flows`, `history_sync_state`, `follower_episode_*`, `history_scope_state`, `history_projection_boundaries`, `user_activity_events`, `user_event_delivery_state`.
 
-Учёт результата закрытых сделок: единое число `net = gross + COMMISSION + FUNDING_FEE` публикуется только при доказанном покрытии; при неполном окне или не-USDT комиссиях (`ASTER`) сохраняется честный gross (`non_usdt_cost`). Политику Builder fee (комиссия Builder входит в `COMMISSION`) открывает durable-штамп `accounts.builder_fee_policy` (миграция `63`), привязанный к среде. Поскольку биржа штампует `COMMISSION` на 500 до 850 мс раньше филла, `load_episode_money` ограничивает чтение объединением интервала эпизода и интервала совпавших начислений (индекс `idx_follower_cash_trade`, миграция `64`). Replay истории публикует только книгу position mode (`BOTH` или `LONG`/`SHORT`), соответствующую текущему authoritative boundary.
+Closed-trade PnL accounting: a single `net = gross + COMMISSION + FUNDING_FEE` figure publishes only under proven coverage; incomplete windows or non-USDT fees (`ASTER`) stay honest gross (`non_usdt_cost`). Builder fee policy (Builder fee settles inside `COMMISSION`) unlocks via environment-bound `accounts.builder_fee_policy` (migration `63`). Because the exchange timestamps `COMMISSION` 500 to 850 ms before the fill, `load_episode_money` bounds reads by the union of the episode span and matched cash-flow timestamps (`idx_follower_cash_trade`, migration `64`). History replay publishes only the position-mode book (`BOTH` or `LONG`/`SHORT`) matching the current authoritative boundary.
 
-## 14. Ошибки и safety state
+## 14. Failures and safety states
 
-Ошибка одного фолловера изолирована от остальных. Состояния: `SystemState` (`READY`, `STALE`, `DEGRADED`, `UNKNOWN`), `CopyState` (`ACTIVE`, `PAUSED`, `DEGRADED`, `BLOCKED`, `EMPTY`). `Pause` запрещает новые входы и рост (`allow_new_entries=false`), сохраняя защиту и закрытия; `GLOBAL_EMERGENCY` представляет собой отдельное подтверждаемое admin-действие с двумя flat-проверками. Сериализация control-plane использует per-account lock и global mutation lock; глобальная пауза сначала персистит `false`, затем закрывает и осушает `DeltaDispatcher` через `drain_and_fence()`.
+One follower's failure is isolated from all others. States: `SystemState` (`READY`, `STALE`, `DEGRADED`, `UNKNOWN`), `CopyState` (`ACTIVE`, `PAUSED`, `DEGRADED`, `BLOCKED`, `EMPTY`). `Pause` blocks new entries and growth (`allow_new_entries=false`) while keeping protection and closes active; `GLOBAL_EMERGENCY` is a separate confirmed admin action verified by two flat snapshots. Control-plane serialization uses per-account locks and a global mutation lock; global pause persists `false` first, then closes and drains `DeltaDispatcher` via `drain_and_fence()`.
 
-## 15. Тестовая стратегия
+## 15. Testing strategy
 
-Приоритет тестов: pure unit (`risk/`, `planner/`), replay реальных WS payloads (`tests/replay/`), integration поверх `FakeAster` (`tests/integration/`), signed live Aster Testnet (`tests/testnet/`), frontend Vitest (`miniapp/`). Ключевой инвариант: трёхкратный `reconcile()` в steady state эмитит 0 команд (`test_reconciler_idempotent.py`). Подробности в [tests/AGENTS.md](../tests/AGENTS.md).
+Test priority: pure unit (`risk/`, `planner/`), real WS payload replay (`tests/replay/`), `FakeAster` integration (`tests/integration/`), signed live Aster Testnet (`tests/testnet/`), and frontend Vitest (`miniapp/`). Core invariant: three consecutive steady-state `reconcile()` sweeps emit 0 commands (`test_reconciler_idempotent.py`). Details in [tests/AGENTS.md](../tests/AGENTS.md).
 
-## 16. Композиция контуров системы
+## 16. System contour composition
 
-Все контуры работают поверх одного ядра без смены архитектуры:
+All contours share one core without changing architecture:
 
-- **Торговое ядро и CLI**: `domain`, `aster`, `master`, `risk`, `trading`, `storage`, `credentials`, `cli`;
+- **Trading core and CLI**: `domain`, `aster`, `master`, `risk`, `trading`, `storage`, `credentials`, `cli`;
 - **Telegram control plane**: `application`, `onboarding` (`direct`), `notifications`, `telegram` (captcha + admin approval, inline UI, outbox);
-- **Builder и Mini App**: `onboarding` (`builder`), `history`, `miniapp` (27 POST `/miniapp/api/*`, live WS, 4-табовый SPA `miniapp/`, account-owned история и `BuilderAttributionProvider`).
+- **Builder and Mini App**: `onboarding` (`builder`), `history`, `miniapp` (27 POST `/miniapp/api/*`, live WS, 4-tab SPA `miniapp/`, account-owned history, and `BuilderAttributionProvider`).
 
 ## 17. Filesystem tree
 
 ```text
 copytradeaster/
 ├── pyproject.toml                  # Python 3.12 strict, uv.lock, ruff, pytest
-├── AGENTS.md                       # корневые правила и указатели контекста
-├── PRODUCT.md                      # продуктовая правда и принципы UI
-├── miniapp/                        # Vite 8 + React 19 SPA (карта: miniapp/AGENTS.md)
-├── scripts/                        # операционные скрипты и doc-гейты (карта: scripts/AGENTS.md)
-├── docs/                           # живая документация (карта: docs/AGENTS.md)
+├── AGENTS.md                       # root agent guardrails and context pointers
+├── PRODUCT.md                      # product scope and UI principles
+├── .agents/skills/                 # workspace runbook skills (testnet-verify, live-miniapp-verify)
+├── miniapp/                        # Vite 8 + React 19 SPA (map: miniapp/AGENTS.md)
+├── scripts/                        # operational scripts and doc gates (map: scripts/AGENTS.md)
+├── docs/                           # living docs (index: docs/AGENTS.md)
 ├── src/copytradeaster/             # backend: app.py, config.py, logging_utils.py, audit_log.py,
-│                                   # metrics.py + 14 пакетов (application, aster, cli, credentials,
+│                                   # metrics.py + 14 packages (application, aster, cli, credentials,
 │                                   # domain, history, master, miniapp, notifications, onboarding,
 │                                   # risk, storage, telegram, trading)
 ├── tests/                          # unit/, integration/, replay/, testnet/, support/
-└── data/                           # локальные SQLite БД и логи (git-ignored, 0700/0600)
+└── data/                           # local SQLite DBs and logs (git-ignored, 0700/0600)
 ```
 
-## 18. Архитектурные правила проекта
+## 18. Architectural rules
 
-1. Trading core не зависит от Telegram или Mini App.
-2. Сырые Aster payloads нормализуются на границе `aster/` и `master/`.
-3. `risk/` не выполняет I/O; `planner/` не вызывает Aster API; `executor/` не считает размер позиции.
-4. Финансовые write-команды проходят через durable journal и `command_key`.
-5. Reconciliation является штатным рабочим циклом, а не только аварийным восстановлением.
-6. Ошибка одного фолловера изолирована от остальных.
-7. Новая абстракция вводится только при наличии минимум двух реальных реализаций или причин.
-8. Один процесс и SQLite WAL сохраняются до измеримой причины усложнять инфраструктуру.
+1. Trading core never depends on Telegram or Mini App.
+2. Raw Aster payloads normalize at the `aster/` and `master/` boundaries.
+3. `risk/` does no I/O; `planner/` never calls Aster API; `executor/` never computes position size.
+4. Financial write commands pass through the durable journal and `command_key`.
+5. Reconciliation is a normal steady-state loop, not just emergency recovery.
+6. One follower's failure is isolated from all others.
+7. Introduce a new abstraction only with at least two real implementations or callers.
+8. Keep one process and SQLite WAL until measured scale justifies extra infrastructure.
 
-## 19. Куда класть новую возможность (Footprint Ladder)
+## 19. Where to place a new capability (Footprint Ladder)
 
-Выбирайте первую сверху ступень, корректно решающую задачу:
+Pick the first rung from the top that solves the task cleanly:
 
-1. Расширить существующий модуль без новых границ и протоколов.
-2. Добавить скрипт в `scripts/` для процедурной операции.
-3. Добавить сфокусированный модуль в существующий пакет (§4).
-4. Добавить новый пакет `src/copytradeaster/<name>/` с явным протоколом и обновлением `docs/ARCHITECTURE.md` и `scripts/check_doc_facts.py` в том же коммите.
-5. Добавить новый процесс или внешнюю БД только при измеренной нагрузке (§1, §8).
+1. Extend an existing module without new boundaries or protocols.
+2. Add a script under `scripts/` for a procedural operation.
+3. Add a focused module inside an existing package (§4).
+4. Add a new package `src/copytradeaster/<name>/` with an explicit protocol and update `docs/ARCHITECTURE.md` and `scripts/check_doc_facts.py` in the same commit.
+5. Add a separate process or external DB only after measured load requires it (§1, §8).
 
-## 20. Live presentation Mini App
+## 20. Mini App live presentation
 
-Live-презентация работает в том же asyncio-процессе и состоит из четырёх границ:
+Live presentation runs in the same asyncio process across four boundaries:
 
-1. process-local `FollowerSnapshotStore` хранит последний `AccountState`, UTC `captured_at` и монотонный `revision`;
-2. **on-demand** приватные стримы фолловеров открываются при первом активном WS-подписчике аккаунта и отключаются по idle TTL (нулевой вес для headless фолловеров), переснимая REST без мутации trading target;
-3. `MiniAppLiveHub` рассылает authenticated клиентам только ключи ресурсов, `revision`, `epoch`, `captured_at` и `health` через bounded latest-wins очереди с немедленной эвикцией `4003` (`evict_user`/`evict_account`);
-4. клиент `miniapp/src/live.ts` перечитывает DTO слабым запросом (`refresh=false`) и сохраняет last-good данные при разрыве.
+1. process-local `FollowerSnapshotStore` holds the latest `AccountState`, UTC `captured_at`, and monotonic `revision`;
+2. **on-demand** follower private streams open on the first active WS subscriber for an account and close after an idle TTL (zero weight for headless followers), triggering REST re-snapshots without mutating trading targets;
+3. `MiniAppLiveHub` fans out only resource keys, `revision`, `epoch`, `captured_at`, and `health` over bounded latest-wins queues with immediate `4003` eviction (`evict_user`/`evict_account`);
+4. `miniapp/src/live.ts` refetches DTOs with weak reads (`refresh=false`) and keeps last-good data visible during disconnects.
 
-**Протокол WS (`SEC-06`)**: `POST /miniapp/api/live-ticket` выдаёт single-use opaque ticket (до `8` на пользователя), затем клиент открывает `GET /miniapp/api/live` без `?ticket=` (`?ticket=` отвергается HTTP `400`, чужой `Origin` возвращает `403`) и отправляет first-frame `{"type":"auth","ticket":"..."}` (таймаут `5 с`, `max_msg_size=1024`, send timeout `5 с`, лимиты `4/user` с эвикцией `4009`, `64` глобально, `16` pre-auth). Коды закрытия: `4001` (auth fail/replay/timeout), `4003` (revoked/disconnected), `4009` (evicted by newer tab), `1008` (post-auth клиентский фрейм).
+**WS protocol (`SEC-06`)**: `POST /miniapp/api/live-ticket` mints a single-use opaque ticket (max `8` per user), the client connects to `GET /miniapp/api/live` without `?ticket=` (`?ticket=` rejects `400`, foreign `Origin` rejects `403`), and sends first-frame `{"type":"auth","ticket":"..."}` (`5s` auth timeout, `max_msg_size=1024`, `5s` send timeout, caps `4/user` with `4009` eviction, `64` global, `16` pre-auth). Close codes: `4001` (auth fail/replay/timeout), `4003` (revoked/disconnected), `4009` (evicted by newer tab), `1008` (post-auth client frame).
 
-**Freshness и liveness**: `hello` задаёт baseline `revision` и `epoch`; смена `epoch` после рестарта backend или пропуск `revision` запускают полную ревалидацию live DTO. Серверный heartbeat идёт каждые 10 с; видимый WebView считает канал потерянным после 30 с тишины, скрытый WebView таймер не включает. Public mark-price стрим (`live_quotes.py`) один на процесс: liveness объявляется по первому реальному кадру с ценой (не по SUBSCRIBE-ack), отслеживается **по символу**, коалесится не чаще `MARK_RENDER_CADENCE_S` (1 с) и добирает молчащие символы через unsigned `GET /fapi/v3/premiumIndex` (weight 10, не меняет `captured_at`). `apply_mark_prices` пропускает flat-строки (`qty == 0`, включая пустые HEDGE-ноги), а клиентский `quoteStale` держит quote-перечитки в слабом режиме без фенса уже летящего чтения.
+**Freshness and liveness**: `hello` sets baseline `revision` and `epoch`; backend restart (`epoch` change) or `revision` gap triggers full live DTO revalidation. Server heartbeats every 10s; a visible WebView marks the channel silent after 30s, while hidden WebViews pause the deadline timer. One process-wide public mark-price stream (`live_quotes.py`) declares liveness on the first real price frame (not SUBSCRIBE-ack), tracks coverage **per symbol**, coalesces at `MARK_RENDER_CADENCE_S` (1s), and fills silent symbols via unsigned `GET /fapi/v3/premiumIndex` (weight 10, never mutates `captured_at`). `apply_mark_prices` skips flat rows (`qty == 0`, including empty HEDGE legs), and client `quoteStale` keeps quote re-reads weak without fencing in-flight reads.
 
-**UX-правила live-режима**: штатных кнопок обновления нет. Верхний `LiveStatus` rail рендерится только при тишине канала дольше deadline (`Нет связи · N сек назад`); короткие реконнекты невидимы. При активном rail экраны не дублируют ошибку транспорта (`railSpeaks`), но всегда показывают ошибки мутаций и пустое состояние. Единственный ручной жест представляет собой `PullToRefresh` сверху скролла (перехватывает вертикальный свайп Telegram через Bot API 7.7+ `disableVerticalSwipes`/`enableVerticalSwipes`, запускает сильное чтение и сразу возвращает жест). Служебные короткие fail-closed окна (periodic master boundary) скрываются от UI в пределах `ROUTINE_DEGRADED_GRACE_MS`; `useAgeSeconds` обновляет возраст проверок локально; `SystemStatusScreen` сам перепроверяет устаревшие доказательства Agent/Builder один раз при открытии. Предполётный гейт публичного потока: `scripts/check_mark_stream.py`.
+**Live UX rules**: no manual refresh button exists. The top `LiveStatus` rail renders only when channel silence exceeds deadline (`Нет связи · N сек назад`); brief reconnects stay invisible. While the rail speaks, screens suppress duplicate transport banners (`railSpeaks`) without hiding mutation failures or empty states. `PullToRefresh` at scroll top is the sole manual refresh gesture (disables Telegram vertical swipe via Bot API 7.7+ `disableVerticalSwipes`/`enableVerticalSwipes`, triggers a strong read, and restores swipe). Brief internal fail-closed windows (periodic master boundary) stay hidden inside `ROUTINE_DEGRADED_GRACE_MS`; `useAgeSeconds` ticks verdict age locally; `SystemStatusScreen` re-checks stale Agent/Builder proof once on open. Public mark-stream preflight gate: `scripts/check_mark_stream.py`.

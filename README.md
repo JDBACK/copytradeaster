@@ -1,39 +1,39 @@
 # CopyTradeAster
 
-Асинхронный copy-trade bot для AsterDex Futures V3: один master и до 10 REAL follower аккаунтов в текущем fail-closed launch-cap (`CT_MAX_FOLLOWERS=10`). Торговое ядро, Telegram-бот, Builder onboarding и 4-табовый Telegram Mini App работают как один modular monolith на Python 3.12, asyncio, aiogram 3.30, aiohttp, SQLite WAL и Vite 8 + React 19.
+Async copy-trading bot for AsterDex Futures V3: one master account and up to 10 REAL follower accounts under the fail-closed v1 launch cap (`CT_MAX_FOLLOWERS=10`). The trading core, Telegram bot, Builder onboarding, and 4-tab Telegram Mini App run as a single modular monolith on Python 3.12, asyncio, aiogram 3.30, aiohttp, SQLite WAL, and Vite 8 + React 19.
 
-Позиции, PnL, история сделок и системный статус в Mini App обновляются автоматически по authenticated WebSocket без штатной кнопки обновления. Единственный ручной жест обновления представляет собой pull-to-refresh сверху оболочки.
+Positions, PnL, trade history, and runtime status update automatically in the Mini App over an authenticated WebSocket with no manual refresh button. Pull-to-refresh at the top of the shell is the sole manual refresh gesture.
 
-> Текущий запуск и приёмка выполняются на Aster Futures Testnet. Доступ к Mainnet заблокирован fail-closed флагом `CT_ALLOW_MAINNET=false`.
+> Current runs and acceptance target Aster Futures Testnet. Mainnet access stays locked behind fail-closed `CT_ALLOW_MAINNET=false`.
 
-## Быстрый старт для разработки
+## Developer quickstart
 
 ```bash
-uv sync                                      # .venv + dev-группа; Python 3.12 uv ставит сам
+uv sync                                      # .venv + dev deps; uv manages Python 3.12
 cd miniapp && pnpm install && pnpm build && cd ..
 uv run pytest -q -m "not testnet"
-uv run ruff check . && uv run ruff format --check .
+uv run ruff check --extend-select RUF100 . && uv run ruff format --check .
 ```
 
-Полный стек разработки (сборка бандла, `cloudflared` туннель, автообновление `CT_MINIAPP_PUBLIC_URL` и запуск бота):
+Full local dev stack (bundle build, `cloudflared` tunnel, automatic `CT_MINIAPP_PUBLIC_URL` update, and bot startup):
 
 ```bash
-./scripts/dev-up.sh                          # остановка: ./scripts/dev-up.sh stop
+./scripts/dev-up.sh                          # stop: ./scripts/dev-up.sh stop
 ```
 
-Прямой запуск процесса без туннеля:
+Direct process startup without a tunnel:
 
 ```bash
 uv run copytradeaster init-db
 uv run copytradeaster run-bot
 ```
 
-`uv.lock` зафиксирован в репозитории и воспроизводит точные версии зависимостей. Signed testnet тесты требуют локального `wallet.txt` и `CT_TESTNET=1`; секреты, `.env`, `.botkey`, `wallet.txt` и рабочие SQLite БД не коммитятся.
+`uv.lock` pins exact Python dependencies. Signed Testnet suites require a local `wallet.txt` and `CT_TESTNET=1`; keep secrets, `.env`, `.botkey`, `wallet*.txt`, and local SQLite DBs out of git.
 
-## Документация
+## Documentation
 
-- [docs/AGENTS.md](docs/AGENTS.md) содержит карту всех живых документов.
-- [PRODUCT.md](PRODUCT.md) описывает продуктовую модель и границы интерфейса.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) описывает архитектуру, модули и safety-инварианты.
-- [docs/ENGINE_TEST_STATUS_2026-08.md](docs/ENGINE_TEST_STATUS_2026-08.md) хранит актуальные счётчики тестов, статус проверок и реестр багов.
-- [docs/SIMPLIFICATION_ALMANAC.md](docs/SIMPLIFICATION_ALMANAC.md) описывает стандарты упрощённой архитектуры и руководство синхронизации для параллельных платформ.
+- [docs/AGENTS.md](docs/AGENTS.md) — index of all living documentation and workspace skills.
+- [PRODUCT.md](PRODUCT.md) — product model, UI boundaries, and design principles.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture, modules, and safety invariants.
+- [docs/ENGINE_TEST_STATUS_2026-08.md](docs/ENGINE_TEST_STATUS_2026-08.md) — single home for test counters, live E2E status, and closed bug registry.
+- [docs/SIMPLIFICATION_ALMANAC.md](docs/SIMPLIFICATION_ALMANAC.md) — post-simplification conventions, module map, and downstream fork sync playbook.
