@@ -359,6 +359,60 @@ class TargetBuildContext:
     margin_sync_only: bool = False
 
 
+def _occupied_symbol_notional(actual: AccountState, symbol: str, price: Decimal) -> Decimal:
+    """Sum of open leg notionals on ``symbol`` valued at ``price``."""
+    if price <= 0:
+        return Decimal(0)
+    return sum(
+        (
+            abs(p.qty) * price
+            for p in actual.positions.values()
+            if p.qty != 0 and p.key.symbol == symbol
+        ),
+        Decimal(0),
+    )
+
+
+async def _cap_qty_to_isolated_bracket(
+    ctx: TargetBuildContext,
+    symbol: str,
+    master_pos: PositionState,
+    *,
+    occupied_lev: int,
+    existing_notional: Decimal,
+    wanted_qty: Decimal,
+    price: Decimal,
+    filters: SymbolFilters,
+) -> Decimal:
+    """Cap added qty so total symbol notional stays within the occupied ISOLATED bracket."""
+    if wanted_qty <= 0 or price <= 0 or filters.step_size <= 0:
+        return Decimal(0)
+    max_notional_fn = getattr(ctx.leverage, "max_notional_for_leverage", None)
+    if callable(max_notional_fn):
+        cap_notional = max_notional_fn(symbol, occupied_lev)
+        if cap_notional is not None:
+            remaining = max(Decimal(0), cap_notional - existing_notional)
+            max_qty = floor_to_step(remaining / price, filters.step_size)
+            return min(wanted_qty, max_qty)
+    step = filters.step_size
+    wanted_steps = int(wanted_qty // step)
+    if wanted_steps <= 0:
+        return Decimal(0)
+    lo = 0
+    hi = wanted_steps
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand_notional = existing_notional + (Decimal(mid) * step * price)
+        _, cand_vmax = await _resolve_deposit_share_leverage(
+            ctx, symbol, master_pos, notional=cand_notional
+        )
+        if cand_vmax is None or cand_vmax >= occupied_lev:
+            lo = mid
+        else:
+            hi = mid - 1
+    return Decimal(lo) * step
+
+
 def _occupied_symbol_leverage(
     actual: AccountState, symbol: str
 ) -> tuple[int | None, str | None, bool]:
@@ -506,7 +560,9 @@ def _build_master_closed_targets(ctx: TargetBuildContext) -> list[TargetPosition
         if mpos is None or mpos.qty == 0:
             if ctx.master.is_scrolled:
                 visible = ctx.master.visible_keys
-                if visible is None or key not in visible:
+                open_episodes = ctx.master.open_episode_keys
+                episode_still_open = open_episodes is None or key in open_episodes
+                if episode_still_open and (visible is None or key not in visible):
                     continue
             targets.append(
                 TargetPosition(
@@ -758,20 +814,62 @@ async def _compute_fresh_entry_target(
                 req_margin_per_unit,
             )
 
+        occupied_lev, occupied_mode, has_open = _occupied_symbol_leverage(ctx.actual, key.symbol)
+        is_isolated_occupied = (
+            has_open
+            and occupied_lev is not None
+            and occupied_lev > 0
+            and (
+                occupied_mode == "ISOLATED"
+                or (occupied_mode is None and master_margin_type == "ISOLATED")
+            )
+        )
         decision, required_margin_per_unit = _size_entry(actual_leverage, venue_max)
         if decision.qty is not None and expected > 0:
-            est_notional = decision.qty * expected
+            existing_notional = _occupied_symbol_notional(ctx.actual, key.symbol, expected)
+            est_notional = existing_notional + decision.qty * expected
             notional_lev, notional_vmax = await _resolve_deposit_share_leverage(
                 ctx, key.symbol, master_pos, notional=est_notional
             )
             if notional_lev is not None:
-                notional_lev = _effective_deposit_share_symbol_leverage(
+                eff_notional_lev = _effective_deposit_share_symbol_leverage(
                     ctx, key, notional_lev, master_margin_type=master_margin_type
                 )
-            if notional_lev is not None and notional_lev < actual_leverage:
-                actual_leverage = notional_lev
-                venue_max = notional_vmax
-                decision, required_margin_per_unit = _size_entry(actual_leverage, venue_max)
+                if eff_notional_lev < actual_leverage:
+                    actual_leverage = eff_notional_lev
+                    venue_max = (
+                        eff_notional_lev
+                        if is_isolated_occupied
+                        and notional_vmax is not None
+                        and notional_vmax < eff_notional_lev
+                        else notional_vmax
+                    )
+                    decision, required_margin_per_unit = _size_entry(actual_leverage, venue_max)
+                    if decision.qty is not None:
+                        est_notional = existing_notional + decision.qty * expected
+                        _, notional_vmax = await _resolve_deposit_share_leverage(
+                            ctx, key.symbol, master_pos, notional=est_notional
+                        )
+            if (
+                decision.qty is not None
+                and is_isolated_occupied
+                and notional_vmax is not None
+                and notional_vmax < actual_leverage
+            ):
+                capped_qty = await _cap_qty_to_isolated_bracket(
+                    ctx,
+                    key.symbol,
+                    master_pos,
+                    occupied_lev=actual_leverage,
+                    existing_notional=existing_notional,
+                    wanted_qty=decision.qty,
+                    price=expected,
+                    filters=filters,
+                )
+                if capped_qty < filters.min_qty or capped_qty * expected < filters.min_notional:
+                    decision = QtyDecision(None, SkipReason.INSUFFICIENT_MARGIN)
+                else:
+                    decision = QtyDecision(capped_qty, None)
 
         if decision.reason is not None:
             log.debug(
@@ -839,9 +937,21 @@ async def _compute_fresh_entry_target(
     else:
         leverage = await _resolve_legacy_leverage(ctx, key.symbol, master_pos)
 
-    occupied_lev, _, has_open = _occupied_symbol_leverage(ctx.actual, key.symbol)
-    if has_open and occupied_lev is not None and occupied_lev > 0 and leverage is not None:
-        leverage = min(leverage, occupied_lev)
+    occupied_lev, occupied_mode, has_open = _occupied_symbol_leverage(ctx.actual, key.symbol)
+    is_isolated_occupied = (
+        has_open
+        and occupied_lev is not None
+        and occupied_lev > 0
+        and (
+            occupied_mode == "ISOLATED"
+            or (occupied_mode is None and master_margin_type == "ISOLATED")
+        )
+    )
+    if has_open and occupied_lev is not None and occupied_lev > 0:
+        if leverage is not None:
+            leverage = min(leverage, occupied_lev)
+        elif is_isolated_occupied:
+            leverage = occupied_lev
 
     if master_margin_type == "ISOLATED" and expected < (
         Decimal(2) * abs(expected - master_stop) * (1 + ctx.fee_buffer)
@@ -858,6 +968,23 @@ async def _compute_fresh_entry_target(
         fee_buffer=ctx.fee_buffer,
         margin_type=master_margin_type,
     )
+    if is_isolated_occupied and occupied_lev is not None:
+        # AsterDex rejects leverage downshifts on occupied ISOLATED symbols (-4161).
+        # Never emit a SET_LEVERAGE downshift prerequisite: keep occupied_lev when
+        # safe under stop/liquidation/collateral/operator ceilings, else fail closed.
+        safe_occupied = entry_leverage_for_stop(
+            expected,
+            master_stop,
+            ctx.policy,
+            occupied_lev,
+            liquidation_buffer_pct=ctx.liquidation_buffer_pct,
+            operator_max_leverage=ctx.operator_max_leverage,
+            fee_buffer=ctx.fee_buffer,
+            margin_type="ISOLATED",
+        )
+        if safe_occupied is None or safe_occupied < occupied_lev:
+            return None, await ctx.skip_record(key, SkipReason.INSUFFICIENT_MARGIN)
+        leverage = occupied_lev
     decision = entry_quantity(
         ctx.policy,
         ctx.actual.available_usdt,
@@ -1321,20 +1448,67 @@ async def _compute_existing_leg_deposit_share(
                         req_per_unit,
                     )
 
+                occupied_lev, occupied_mode, has_open = _occupied_symbol_leverage(
+                    ctx.actual, key.symbol
+                )
+                is_isolated_occupied = (
+                    has_open
+                    and occupied_lev is not None
+                    and occupied_lev > 0
+                    and (
+                        occupied_mode == "ISOLATED"
+                        or (occupied_mode is None and master_margin_type == "ISOLATED")
+                    )
+                )
                 decision, req_margin_per_unit = _size_scale_in(actual_lev, venue_max)
                 if decision.qty is not None and ref_price > 0:
-                    total_notional = (current_abs + decision.qty) * ref_price
+                    existing_notional = _occupied_symbol_notional(ctx.actual, key.symbol, ref_price)
+                    total_notional = existing_notional + decision.qty * ref_price
                     notional_lev, notional_vmax = await _resolve_deposit_share_leverage(
                         ctx, key.symbol, master_pos, notional=total_notional
                     )
                     if notional_lev is not None:
-                        notional_lev = _effective_deposit_share_symbol_leverage(
+                        eff_notional_lev = _effective_deposit_share_symbol_leverage(
                             ctx, key, notional_lev, master_margin_type=master_margin_type
                         )
-                    if notional_lev is not None and notional_lev < actual_lev:
-                        actual_lev = notional_lev
-                        venue_max = notional_vmax
-                        decision, req_margin_per_unit = _size_scale_in(actual_lev, venue_max)
+                        if eff_notional_lev < actual_lev:
+                            actual_lev = eff_notional_lev
+                            venue_max = (
+                                eff_notional_lev
+                                if is_isolated_occupied
+                                and notional_vmax is not None
+                                and notional_vmax < eff_notional_lev
+                                else notional_vmax
+                            )
+                            decision, req_margin_per_unit = _size_scale_in(actual_lev, venue_max)
+                            if decision.qty is not None:
+                                total_notional = existing_notional + decision.qty * ref_price
+                                _, notional_vmax = await _resolve_deposit_share_leverage(
+                                    ctx, key.symbol, master_pos, notional=total_notional
+                                )
+                    if (
+                        decision.qty is not None
+                        and is_isolated_occupied
+                        and notional_vmax is not None
+                        and notional_vmax < actual_lev
+                    ):
+                        capped_qty = await _cap_qty_to_isolated_bracket(
+                            ctx,
+                            key.symbol,
+                            master_pos,
+                            occupied_lev=actual_lev,
+                            existing_notional=existing_notional,
+                            wanted_qty=decision.qty,
+                            price=ref_price,
+                            filters=filters,
+                        )
+                        if (
+                            capped_qty < filters.min_qty
+                            or capped_qty * ref_price < filters.min_notional
+                        ):
+                            decision = QtyDecision(None, SkipReason.INSUFFICIENT_MARGIN)
+                        else:
+                            decision = QtyDecision(capped_qty, None)
                 if decision.qty is not None:
                     target_abs = current_abs + decision.qty
                     leverage = actual_lev

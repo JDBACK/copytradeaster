@@ -1081,6 +1081,7 @@ class Executor:
         if not conditional:
             resolution = resolution_from_order(order, "result", market=True)
             if resolution.outcome == ResolutionOutcome.UNRESOLVED:
+                await self._record_link(plan, action, coid)
                 return await self._mark_unresolved(plan, key, "SUBMITTED", resolution.reason)
             if resolution.outcome == ResolutionOutcome.PROVEN_NOT_EXECUTED:
                 await self._commands.set_status(key, "FAILED", last_error=resolution.reason)
@@ -1095,16 +1096,24 @@ class Executor:
             await self._notify_confirmed(plan.account_id, action, key)
             return CommandResult(key, "CONFIRMED", None)
 
-        open_orders = await self._client_for(plan, client).open_orders(
-            plan.account_id, symbol=symbol
-        )
+        # Record order_links provenance as soon as place_order succeeds (before
+        # the optional open_orders confirmation read) so a transient read error
+        # never drops protective provenance or aborts the rest of the plan.
+        await self._record_link(plan, action, coid)
+        try:
+            open_orders = await self._client_for(plan, client).open_orders(
+                plan.account_id, symbol=symbol
+            )
+        except Exception as exc:  # noqa: BLE001 - keep SUBMITTED for in-flight recovery
+            reason = f"confirm-open-orders-failed:{safe_error_category(exc)}"
+            log.warning("command %s confirm open_orders failed (%s): %s", key, coid, reason)
+            await self._commands.set_status(key, "SUBMITTED", last_error=reason)
+            return CommandResult(key, "SUBMITTED", reason)
         if any(o.client_order_id == coid for o in open_orders):
             await self._commands.set_status(key, "CONFIRMED", client_order_id=coid)
-            await self._record_link(plan, action, coid)
             await self._notify_confirmed(plan.account_id, action, key)
             return CommandResult(key, "CONFIRMED", None)
         await self._commands.set_status(key, "SUBMITTED", last_error="not seen in openOrders")
-        await self._record_link(plan, action, coid)
         return CommandResult(key, "SUBMITTED", None)
 
     async def _complete_resolved_order(

@@ -284,6 +284,9 @@ class SignalBridgeSource:
         self._stream_is_live: bool = False
         self._resync_required: bool = False
         self._resync_expected_epoch: str | None = None
+        self._resync_expected_seq: int | None = None
+        self._resync_allow_same_seq: bool = False
+        self._resync_expected_active: int | None = None
         self._pending_hb_ahead: tuple[str, int, float] | None = None
         self._scrolled_closed_keys: set[PositionKey] = set()
 
@@ -545,9 +548,10 @@ class SignalBridgeSource:
             was_initial = self._has_initial_state
 
             # Same-epoch duplicate/out-of-order: idempotent no-op. Never roll
-            # state backward or clear a pending resync on seq <= self._last_seq,
-            # and never accept a stale old-epoch frame once a heartbeat announced
-            # a newer publisher epoch.
+            # state backward on seq < self._last_seq, never accept a stale
+            # old-epoch frame once a heartbeat announced a newer publisher epoch,
+            # and allow exact-seq (payload.seq == self._last_seq) only when
+            # count_mismatch explicitly requested a same-seq resync.
             stale_old_epoch = (
                 self._resync_required
                 and self._resync_expected_epoch is not None
@@ -555,10 +559,20 @@ class SignalBridgeSource:
                 and payload.epoch == self._epoch
                 and payload.epoch != self._resync_expected_epoch
             )
+            same_epoch = self._epoch is not None and payload.epoch == self._epoch
+            same_seq_resync = (
+                same_epoch
+                and self._resync_required
+                and self._resync_allow_same_seq
+                and payload.seq == self._last_seq
+                and (self._resync_expected_seq is None or payload.seq >= self._resync_expected_seq)
+            )
             if stale_old_epoch or (
-                self._epoch is not None
-                and payload.epoch == self._epoch
-                and payload.seq <= self._last_seq
+                same_epoch
+                and (
+                    payload.seq < self._last_seq
+                    or (payload.seq == self._last_seq and not same_seq_resync)
+                )
             ):
                 if not self._resync_required and self._pending_hb_ahead is None:
                     self._last_contact_monotonic = now_mono
@@ -695,6 +709,16 @@ class SignalBridgeSource:
                     reset_keys=reset_keys,
                     close_keys=explicit_close_keys,
                 )
+                if payload.stream_is_live:
+                    open_rows = await self._trades.all_open()
+                    next_state.open_episode_keys = frozenset(
+                        PositionKey(str(row["symbol"]), PosSide(str(row["pos_side"])))
+                        for row in open_rows
+                    )
+                elif was_initial:
+                    next_state.open_episode_keys = prev_state.open_episode_keys
+                else:
+                    next_state.open_episode_keys = None
 
                 if close_missing_episodes:
                     next_ratios = {
@@ -711,6 +735,29 @@ class SignalBridgeSource:
                 if next_ratios != self._episode_alias_ratios:
                     await self._persist_alias_ratios(next_ratios)
 
+                next_active_count = sum(1 for pos in next_positions.values() if pos.qty != 0)
+                still_needs_resync = False
+                if self._resync_required:
+                    epoch_satisfied = (
+                        self._resync_expected_epoch is None
+                        or payload.epoch == self._resync_expected_epoch
+                    )
+                    seq_satisfied = (
+                        self._resync_expected_seq is None
+                        or payload.seq >= self._resync_expected_seq
+                    )
+                    active_satisfied = (
+                        self._resync_expected_active is None
+                        or (
+                            self._resync_expected_seq is not None
+                            and payload.seq > self._resync_expected_seq
+                        )
+                        or next_active_count == self._resync_expected_active
+                    )
+                    still_needs_resync = not (
+                        epoch_satisfied and seq_satisfied and active_satisfied
+                    )
+
                 # Commit watermark, contact, and projected state atomically ONLY after
                 # durable episode sync and ratio persistence succeed.
                 self._epoch = payload.epoch
@@ -718,8 +765,12 @@ class SignalBridgeSource:
                 self._generation = next_generation
                 self._last_contact_monotonic = now_mono
                 self._stream_is_live = payload.stream_is_live
-                self._resync_required = False
-                self._resync_expected_epoch = None
+                self._resync_required = still_needs_resync
+                if not still_needs_resync:
+                    self._resync_expected_epoch = None
+                    self._resync_expected_seq = None
+                    self._resync_allow_same_seq = False
+                    self._resync_expected_active = None
                 self._pending_hb_ahead = None
                 self._scrolled_closed_keys = next_scrolled_closed
                 self._episode_alias_ratios = next_ratios
@@ -818,7 +869,28 @@ class SignalBridgeSource:
 
             if epoch_mismatch or count_mismatch or seq_ahead:
                 self._resync_required = True
-                self._resync_expected_epoch = payload.epoch if epoch_mismatch else None
+                if epoch_mismatch:
+                    same_expected = self._resync_expected_epoch == payload.epoch
+                    self._resync_expected_epoch = payload.epoch
+                    if payload.seq > 0:
+                        prev_exp = self._resync_expected_seq if same_expected else None
+                        self._resync_expected_seq = max(prev_exp or 0, payload.seq)
+                        if prev_exp is None or payload.seq >= prev_exp:
+                            self._resync_expected_active = payload.active_positions
+                    elif not same_expected:
+                        self._resync_expected_seq = None
+                        self._resync_expected_active = None
+                    self._resync_allow_same_seq = False
+                else:
+                    prev_expected = self._resync_expected_seq
+                    next_expected = max(prev_expected or 0, payload.seq)
+                    self._resync_expected_seq = next_expected
+                    if count_mismatch and not seq_ahead and payload.seq == self._last_seq:
+                        self._resync_allow_same_seq = True
+                    elif seq_ahead:
+                        self._resync_allow_same_seq = False
+                    if prev_expected is None or payload.seq >= prev_expected:
+                        self._resync_expected_active = payload.active_positions
                 self._pending_hb_ahead = None
                 self._stream_is_live = payload.stream_is_live
                 if self._has_initial_state:

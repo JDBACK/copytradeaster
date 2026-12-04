@@ -389,7 +389,8 @@ class CommandRepo:
                 return value
             token = cache.token(cache_key)
         rows = await self.db.fetchall(
-            "SELECT rowid AS cmd_rowid, command_key, payload, executed_qty FROM execution_commands"
+            "SELECT rowid AS cmd_rowid, command_key, client_order_id, payload, executed_qty"
+            " FROM execution_commands"
             " WHERE account_id=? AND trade_id=? AND kind='MARKET_CLOSE'"
             " AND status='CONFIRMED' ORDER BY rowid DESC",
             (account_id, trade_id),

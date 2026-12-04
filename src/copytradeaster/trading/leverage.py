@@ -139,6 +139,28 @@ def _max_leverage_for_notional(brackets: Iterable[Any], notional: Decimal) -> in
     return min(b.initial_leverage for b in ordered)
 
 
+def _max_notional_for_leverage(brackets: Iterable[Any], leverage: int) -> Decimal | None:
+    """Return the highest bracket notional cap supporting at least ``leverage``."""
+    if leverage <= 0:
+        return None
+    items = [
+        b
+        for b in brackets
+        if isinstance(b.initial_leverage, int)
+        and not isinstance(b.initial_leverage, bool)
+        and b.initial_leverage > 0
+    ]
+    if not items:
+        return None
+    matching = [b for b in items if b.initial_leverage >= leverage]
+    if not matching:
+        return Decimal(0)
+    if any(b.notional_cap is None for b in matching):
+        return None
+    caps = [b.notional_cap for b in matching if b.notional_cap is not None and b.notional_cap > 0]
+    return max(caps) if caps else Decimal(0)
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateLeverage:
     """Desired provisioned leverage for one symbol in the current generation."""
@@ -228,6 +250,14 @@ class LeverageManager:
                 return tier_max
         candidate = self._candidate.get(normalized)
         return candidate.leverage if candidate is not None else None
+
+    def max_notional_for_leverage(self, symbol: str, leverage: int) -> Decimal | None:
+        """Cached exchange maximum notional supporting ``leverage`` (None if unknown/uncapped)."""
+        normalized = symbol.strip().upper()
+        brackets = self._brackets.get(normalized)
+        if not brackets:
+            return None
+        return _max_notional_for_leverage(brackets, leverage)
 
     def register_symbol(self, symbol: str) -> None:
         """Track a dynamically discovered symbol for catalog refresh & maintenance."""

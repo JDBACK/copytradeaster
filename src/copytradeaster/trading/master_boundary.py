@@ -60,6 +60,7 @@ class DeltaDispatcher:
                 merged_state = delta.state
                 if delta.state.is_scrolled and delta.state.visible_keys is not None:
                     extra_closed: set[PositionKey] = set()
+                    inferred_open_episodes = delta.state.open_episode_keys
                     if pending_state.is_scrolled and pending_state.visible_keys is not None:
                         extra_closed.update(
                             k
@@ -67,6 +68,10 @@ class DeltaDispatcher:
                             if k not in delta.state.positions and k not in delta.state.visible_keys
                         )
                     elif not pending_state.is_scrolled:
+                        if "*" in pending_symbols and inferred_open_episodes is None:
+                            inferred_open_episodes = frozenset(pending_state.positions) | frozenset(
+                                delta.state.positions
+                            )
                         for sym in pending_symbols:
                             if not sym or sym == "*":
                                 continue
@@ -78,11 +83,14 @@ class DeltaDispatcher:
                                     and candidate not in delta.state.visible_keys
                                 ):
                                     extra_closed.add(candidate)
-                    if extra_closed:
+                    if extra_closed or inferred_open_episodes != delta.state.open_episode_keys:
                         merged_state = delta.state.snapshot_copy()
-                        merged_state.visible_keys = delta.state.visible_keys | frozenset(
-                            extra_closed
-                        )
+                        if extra_closed:
+                            merged_state.visible_keys = delta.state.visible_keys | frozenset(
+                                extra_closed
+                            )
+                        if inferred_open_episodes != delta.state.open_episode_keys:
+                            merged_state.open_episode_keys = inferred_open_episodes
                 self._pending = (generation, pending_symbols, merged_state)
             else:
                 self._pending = (generation, set(delta.changed_symbols), delta.state)
@@ -504,6 +512,12 @@ async def ingest_loop(app: Any) -> None:
 
 
 async def on_delta(app: Any, delta: Any) -> None:
+    maybe_refresh = getattr(app, "_maybe_refresh_filters_for_symbols", None)
+    if callable(maybe_refresh):
+        delta_symbols = {pos.key.symbol for pos in delta.state.positions.values()}
+        delta_symbols.update(s for s in getattr(delta, "changed_symbols", ()) if s and s != "*")
+        if delta_symbols:
+            await maybe_refresh(delta_symbols)
     is_bridge = getattr(app, "_is_signal_bridge_mode", None)
     if callable(is_bridge) and is_bridge():
         shadow = getattr(app, "shadow_exchange", None)
@@ -688,6 +702,10 @@ async def periodic_sweep(app: Any, *, default_resnapshot_every: int) -> None:
                 bridge_source = getattr(app, "bridge_source", None)
                 if bridge_source is None or not bridge_source.has_initial_state:
                     continue
+                if sweep_count % resnapshot_every == 0:
+                    refresh_filters = getattr(app, "_refresh_filters_cache", None)
+                    if callable(refresh_filters):
+                        await refresh_filters()
                 app._sync_shadow_marks()
                 scope = (
                     None
@@ -710,6 +728,10 @@ async def periodic_sweep(app: Any, *, default_resnapshot_every: int) -> None:
                 or app.projector.dirty_symbols
                 or sweep_count % resnapshot_every == 0
             ):
+                if sweep_count % resnapshot_every == 0:
+                    refresh_filters = getattr(app, "_refresh_filters_cache", None)
+                    if callable(refresh_filters):
+                        await refresh_filters()
                 await app._establish_master_boundary("periodic-snapshot")
                 continue
             app._sync_shadow_marks()

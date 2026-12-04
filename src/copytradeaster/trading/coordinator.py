@@ -1048,10 +1048,15 @@ class Coordinator:
                 latest_prompt = await self._reentry_prompts.latest_for_leg(
                     account_id, key.symbol, key.pos_side.value, trade_id
                 )
-                if latest_prompt is not None and latest_prompt.status == "SKIPPED":
+                if (
+                    latest_prompt is not None
+                    and latest_prompt.status == "SKIPPED"
+                    and latest_prompt.generation >= generation
+                ):
                     log.info(
-                        "auto-reentry suppressed (operator skipped episode)"
+                        "auto-reentry suppressed (operator skipped generation=%d)"
                         " account_id=%s symbol=%s side=%s trade_id=%s",
+                        generation,
                         safe_fragment(account_id),
                         safe_fragment(key.symbol),
                         key.pos_side.value,
@@ -1262,7 +1267,7 @@ class Coordinator:
             latest = await self._reentry_prompts.latest_for_leg(
                 account_id, key.symbol, key.pos_side.value, trade_id
             )
-            if latest is None or (latest.status != "SKIPPED" and generation > latest.generation):
+            if latest is None or generation > latest.generation:
                 prompt, created = await self._reentry_prompts.create_if_absent(
                     account_id=account_id,
                     symbol=key.symbol,

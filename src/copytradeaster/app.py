@@ -7,7 +7,7 @@ import contextlib
 import json
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Any
@@ -103,6 +103,7 @@ CLOCK_DRIFT_MAX_MS = 2000
 STOP_STEP_TIMEOUT_S = 5.0
 STOP_TOTAL_TIMEOUT_S = 30.0
 MASTER_RESNAPSHOT_EVERY_SWEEPS = 4
+UNKNOWN_SYMBOL_FILTER_REFRESH_COOLDOWN_S = 60.0
 MASTER_BOUNDARY_MAX_PASSES = 3
 MASTER_INGEST_MAX_AGE_S = 5.0
 INGEST_QUEUE_MAX = 1000
@@ -320,6 +321,8 @@ class App:
         self._bridge_watchdog_interval_s = min(max(cfg.bridge_stale_seconds / 3.0, 0.2), 5.0)
         self._bridge_stale_notified = False
         self._filters_cache: dict = {}
+        self._filters_refresh_lock = asyncio.Lock()
+        self._unknown_symbol_filter_refresh_at = 0.0
         self._ready = False
         self._stream_connect_count = 0
         self._stream_reconnect_count = 0
@@ -370,6 +373,49 @@ class App:
 
     def _filters(self) -> dict:
         return self._filters_cache
+
+    async def _refresh_filters_cache(self, *, force: bool = False) -> bool:
+        """Refresh cached exchangeInfo symbol filters best-effort without clobbering on error."""
+        exchange_info_fn = getattr(self.master_client, "exchange_info", None)
+        if not callable(exchange_info_fn):
+            return False
+        async with self._filters_refresh_lock:
+            try:
+                try:
+                    info = await exchange_info_fn(force=force)
+                except TypeError:
+                    info = await exchange_info_fn()
+                tradable = info.tradable_filters()
+            except Exception as exc:  # noqa: BLE001 - preserve last good cache on transient error
+                log.warning("exchangeInfo filter refresh failed: %s", error_category(exc))
+                return False
+            if tradable:
+                self._filters_cache = tradable
+                return True
+            return False
+
+    async def _maybe_refresh_filters_for_symbols(self, symbols: Iterable[str]) -> bool:
+        """Rate-limited on-demand exchangeInfo refresh when dynamic mode sees an unlisted symbol."""
+        if not (self.cfg.allow_dynamic_symbols or "*" in self.cfg.symbol_whitelist):
+            return False
+        missing = [
+            sym
+            for raw in symbols
+            if (sym := str(raw or "").strip().upper())
+            and sym != "*"
+            and sym not in self._filters_cache
+        ]
+        if not missing:
+            return False
+        now = time.monotonic()
+        if (
+            self._unknown_symbol_filter_refresh_at > 0.0
+            and now - self._unknown_symbol_filter_refresh_at
+            < UNKNOWN_SYMBOL_FILTER_REFRESH_COOLDOWN_S
+        ):
+            return False
+        self._unknown_symbol_filter_refresh_at = now
+        return await self._refresh_filters_cache(force=True)
 
     async def _fetch_bridge_alias_mark(self, symbol: str) -> Decimal | None:
         sym = symbol.strip().upper()
