@@ -31,9 +31,9 @@ Map of `scripts/`: operational launchers, testnet operators, load/soak runners, 
 
 | Script | Purpose | Command |
 |---|---|---|
-| `check_doc_links.py` | Validates relative `.md` links (and `#fragment` anchors with `--strict`) across all standing docs including `miniapp/README.md`. | `uv run python scripts/check_doc_links.py --strict` |
+| `check_doc_links.py` | Validates relative `.md` links (and `#fragment` anchors with `--strict`) across all standing docs including `miniapp/README.md` and `.agents/skills/`. | `uv run python scripts/check_doc_links.py --strict` |
 | `check_doc_budgets.py` | Compares mapped standing docs against line ceilings in `scripts/doc-budgets.json`. | `uv run python scripts/check_doc_budgets.py` |
-| `check_doc_facts.py` | Static facts gate pinning routes, packages, migrations, CLI commands, tabs, architecture sections, visual assets, single-home counters, and code references. | `uv run python scripts/check_doc_facts.py` |
+| `check_doc_facts.py` | Static facts gate pinning routes, packages, migrations, CLI commands, tabs, architecture sections, visual assets, single-home counters, English-only prose, and code references. | `uv run python scripts/check_doc_facts.py` |
 | `check_mark_stream.py` | Public unsigned mark-price stream gate (per-symbol coverage: exit 0 `STREAMING`, 3 `PARTIAL`, 1 `SILENT`, 2 error). | `uv run python scripts/check_mark_stream.py --network testnet --symbols SOLUSDT,ETHUSDT` |
 | `benchmark_history.py` | Offline synthetic SQLite history capacity probe. | `uv run python scripts/benchmark_history.py` |
 | `benchmark_episode_money.py` | Read-only DB backup cost probe for `load_episode_money` batch SQL calls and rows. | `uv run python scripts/benchmark_episode_money.py --account copyc1` |

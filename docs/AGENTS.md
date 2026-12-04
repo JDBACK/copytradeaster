@@ -1,38 +1,45 @@
-# Карта документации
+# Documentation map
 
-Центральный индекс живых документов репозитория. Все исторические планы, журналы закрытых кампаний и старые ревью удалены из рабочего дерева и сохранены в истории git.
+Central index of the repository's living documentation. Historical plans, closed campaign journals, and archived reviews are removed from the working tree and preserved in git history.
 
-## Живые документы
+## Living documents
 
-| Файл | Назначение | Когда читать или обновлять |
+| File | Purpose | When to read or update |
 |---|---|---|
-| [AGENTS.md](../AGENTS.md) | Корневые правила для агентов, инварианты и указатели контекста | Всегда загружен; менять только при изменении глобальных правил или указателей |
-| [PRODUCT.md](../PRODUCT.md) | Продуктовая модель, границы Telegram/Mini App, принципы UI | Перед изменением пользовательских сценариев или копирайта |
-| [README.md](../README.md) | Краткое описание проекта и быстрый старт | При изменении команд установки или запуска |
-| [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Архитектура системы (`§§1-20`): модули, planner, journal, recovery, live mode | Перед изменением бэкенда; путь и номера `§§1-20` сохранять (ссылки из докстрингов `src/`) |
-| [docs/ASTER_API_RESEARCH_2026-08.md](ASTER_API_RESEARCH_2026-08.md) | Проверенный справочник Aster Futures V3 API, кодов ошибок и комиссий | При работе с `src/copytradeaster/aster/`, подписями или учётом комиссий |
-| [docs/EXTERNAL_FOLLOWER_CLOSE_POLICY.md](EXTERNAL_FOLLOWER_CLOSE_POLICY.md) | Политика внешнего закрытия фолловера и durable latch (`#60` до `#62`) | Перед изменением `external_close.py`, `coordinator.py` или `reconciler.py` |
-| [docs/ENGINE_TEST_STATUS_2026-08.md](ENGINE_TEST_STATUS_2026-08.md) | Единый дом текущих счётчиков тестов, статуса E2E и реестра багов (`#1` до `#27`) | Обновлять после значимых прогонов; счётчики не дублировать в других файлах |
-| [docs/SIMPLIFICATION_ALMANAC.md](SIMPLIFICATION_ALMANAC.md) | Альманах упрощённой архитектуры, карта миграции модулей и гайд синхронизации для внешних веток | При рефакторинге, добавлении модулей или синхронизации downstream-веток с `main` |
-| [docs/reports/PRE_MAINNET_AUDIT_REFACTOR_E2E_2026-11.md](reports/PRE_MAINNET_AUDIT_REFACTOR_E2E_2026-11.md) | Отчёт предмайнетной кампании 2026-11: `SEC-01..18`, `B1..B8`, `S1..S6`, `phase3-fix1..5`, 34/34 `FLAT-ALL` | Справка по закрытому предмайнетному hardening и оценке Bend 2.0.40 |
-| [miniapp/AGENTS.md](../miniapp/AGENTS.md) | Карта фронтенда, live-клиент, кэш ресурсов и контракты тестов | Перед правками в `miniapp/` |
-| [miniapp/README.md](../miniapp/README.md) | Локальный запуск Mini App и настройка WalletConnect | При изменении dev-запуска или переменных сборки Mini App |
-| [tests/AGENTS.md](../tests/AGENTS.md) | Контракты тестовых сьютов, фейки, формат `wallet.txt` и live-протокол | Перед добавлением или запуском тестов |
-| [scripts/AGENTS.md](../scripts/AGENTS.md) | Операционные скрипты, гейты безопасности, DNS/DoH и рецепт продления агентов | Перед запуском или изменением скриптов в `scripts/` |
+| [AGENTS.md](../AGENTS.md) | Root agent guardrails, context pointers, and verification toolbox | Always loaded; edit only when global rules or context pointers change |
+| [PRODUCT.md](../PRODUCT.md) | Product model, Telegram/Mini App boundaries, UI principles | Before changing user flows or user-facing copy |
+| [README.md](../README.md) | Project overview and developer quickstart | When install or startup commands change |
+| [docs/ARCHITECTURE.md](ARCHITECTURE.md) | System architecture (`§§1-20`): modules, planner, journal, recovery, live mode | Before backend changes; keep path and `§§1-20` numbering (referenced by `src/` docstrings) |
+| [docs/ASTER_API_RESEARCH_2026-08.md](ASTER_API_RESEARCH_2026-08.md) | Verified Aster Futures V3 API wire contracts, error codes, and fee accounting | When changing `src/copytradeaster/aster/`, EIP-712 signing, or fee math |
+| [docs/EXTERNAL_FOLLOWER_CLOSE_POLICY.md](EXTERNAL_FOLLOWER_CLOSE_POLICY.md) | External follower close policy and durable latch (`#60` to `#62`) | Before editing `external_close.py`, `coordinator.py`, or `reconciler.py` |
+| [docs/ENGINE_TEST_STATUS_2026-08.md](ENGINE_TEST_STATUS_2026-08.md) | Single home for current test counters, live E2E status, and bug registry (`#1` to `#27`) | Update after major runs; keep test counters exclusively here |
+| [docs/SIMPLIFICATION_ALMANAC.md](SIMPLIFICATION_ALMANAC.md) | Post-simplification architecture guide, module migration map, and downstream fork sync playbook | When refactoring, adding modules, or syncing downstream forks from `main` |
+| [docs/reports/PRE_MAINNET_AUDIT_REFACTOR_E2E_2026-11.md](reports/PRE_MAINNET_AUDIT_REFACTOR_E2E_2026-11.md) | Pre-mainnet hardening campaign report (`SEC-01..18`, `B1..B8`, `S1..S6`, `phase3-fix1..5`, 34/34 `FLAT-ALL`, Bend `2.0.40` audit) | Historical reference for closed pre-mainnet hardening |
+| [miniapp/AGENTS.md](../miniapp/AGENTS.md) | Mini App architecture, live WS client, resource cache, and Vitest contracts | Before editing `miniapp/` |
+| [miniapp/README.md](../miniapp/README.md) | Local Mini App dev server and WalletConnect build setup | When changing Mini App dev commands or build env vars |
+| [tests/AGENTS.md](../tests/AGENTS.md) | Backend suite contracts, fakes, `wallet.txt` format, and signed Testnet protocol | Before adding or running tests |
+| [scripts/AGENTS.md](../scripts/AGENTS.md) | Operational scripts, safety gates, DNS/DoH, and agent renewal recipe | Before running or editing scripts under `scripts/` |
 
-## Визуальные эталоны Mini App (бинарные артефакты)
+## Workspace skills
 
-| Каталог | Содержимое |
+| Skill | Trigger | Purpose |
+|---|---|---|
+| [.agents/skills/testnet-verify/SKILL.md](../.agents/skills/testnet-verify/SKILL.md) | Model-invoked | Signed Aster Testnet E2E, `SOLUSDT` soak, 30-day agent renewal, and mandatory `FLAT-ALL` audit |
+| [.agents/skills/live-miniapp-verify/SKILL.md](../.agents/skills/live-miniapp-verify/SKILL.md) | User-invoked (`/live-miniapp-verify`) | Pre-release live stack, HTTP/WS security probes, Chromium CDP, Chrome visual QA, and silent Telegram check |
+
+## Mini App visual baselines (binary artifacts)
+
+| Directory | Contents |
 |---|---|
-| `docs/reports/acceptance-p27/` | 12 PNG скриншотов ручной приёмки в Telegram WebView (все вкладки, Settings, Pause/Resume) |
-| `docs/reports/acceptance-s3/` | 20 PNG скриншотов production bundle (390x844, история сделок, alias/split/partial, вложенные экраны) |
-| `docs/reports/assets/stage3-mini-app/` | 18 файлов: 8 эталонных шаблонов экранов `01` до `08` с промптами и 2 контрольных скриншота |
+| `docs/reports/acceptance-p27/` | 12 manual Telegram WebView acceptance PNGs (all tabs, Settings, Pause/Resume) |
+| `docs/reports/acceptance-s3/` | 20 production-bundle acceptance PNGs (390x844, trade history, alias/split/partial, nested screens) |
+| `docs/reports/assets/stage3-mini-app/` | 18 files: 8 screen reference templates (`01` to `08`) with prompts plus 2 verification screenshots |
 
-## Конвенции поддержки документации
+## Documentation maintenance rules
 
-- Один дом на каждый факт: актуальные счётчики тестов хранятся только в [docs/ENGINE_TEST_STATUS_2026-08.md](ENGINE_TEST_STATUS_2026-08.md), карта документации только в этом файле.
-- Язык: корневой `AGENTS.md`, вложенные `miniapp|tests|scripts/AGENTS.md` и `docs/SIMPLIFICATION_ALMANAC.md` ведутся на английском; продуктовые и архитектурные документы в `docs/` и `README.md` ведутся на русском.
-- Перед коммитом документации проверяйте все три гейта:
+- **Single home per fact**: live test counters belong solely in [docs/ENGINE_TEST_STATUS_2026-08.md](ENGINE_TEST_STATUS_2026-08.md); the doc index belongs solely in this file.
+- **English-only prose**: all standing docs and workspace skills are written in English (`P-LANG` enforced by `scripts/check_doc_facts.py`); quote literal Russian UI strings in backticks only when documenting user-facing copy.
+- Run all three doc gates before committing doc changes:
 
 ```bash
 uv run python scripts/check_doc_links.py --strict

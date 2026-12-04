@@ -384,7 +384,7 @@ uv run python scripts/check_doc_facts.py
 
 | Document | Budget ceiling (LOC) | Purpose |
 |---|---:|---|
-| `AGENTS.md` | 150 | Root agent rules, invariants, and context pointers |
+| `AGENTS.md` | 80 | Root agent rules, invariants, and context pointers |
 | `PRODUCT.md` | 110 | Product model, Telegram/Mini App split, UI principles |
 | `docs/AGENTS.md` | 90 | Living documentation index and visual asset table |
 | `docs/ARCHITECTURE.md` | 750 | Backend architecture (`§§1-20`, referenced by `src/` docstrings) |
@@ -413,6 +413,7 @@ uv run python scripts/check_doc_facts.py
 | `P-CLI` | Top-level `sub.add_parser(` calls in `src/copytradeaster/cli/main.py` (`13`) | Subcommand count differs from `EXPECTED_CLI` or `AGENTS.md` count drifts |
 | `P-TABS` | Root tab literals in `miniapp/src/navigation.ts` (`4`) | Tab count differs from `EXPECTED_TABS` or `AGENTS.md` / `miniapp/AGENTS.md` drifts |
 | `P-ALMANAC` | `docs/SIMPLIFICATION_ALMANAC.md` divider line + pointers in `AGENTS.md` and `docs/AGENTS.md` | Human summary reaches `>= 50` lines above `---` or index pointer is removed |
+| `P-LANG` | All standing docs and `.agents/skills/*/SKILL.md` outside fenced/inline code spans | Any Cyrillic prose outside backtick-quoted UI strings |
 
 ### 6.3 Checklist when adding new artifacts
 

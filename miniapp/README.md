@@ -1,42 +1,42 @@
 # ASTER COPY Mini App
 
-Telegram Mini App для Builder-авторизации, управления follower аккаунтом и просмотра позиций, истории сделок и активности поверх общего `UserApplicationService`. Стек: Vite 8, React 19, TypeScript и кастомные CSS-токены (`src/index.css` и `src/styles/`).
+Telegram Mini App for Builder authorization, follower account management, and live viewing of positions, trade history, and activity over the shared `UserApplicationService`. Stack: Vite 8, React 19, TypeScript, and vanilla CSS tokens (`src/index.css` and `src/styles/`).
 
-## Экраны и live-режим
+## Screens and live mode
 
-1. **Session gate**: server-derived доступ (`loading`, `pending`, `rejected`, `invalid`, `recovery_required`).
-2. **Builder wizard**: trust rail `Кошелёк`, `Agent`, `Builder`, `Сверка`, проверка разрешений и комиссии до подписи, одна комбинированная подпись EIP-712 `approveAgent` (chainId 56).
-3. **Success**: подтверждение подключения в состоянии паузы и срока действия авторизации.
-4. **AppShell**: 4 корневые вкладки (`Главная`, `Позиции`, `Активность`, `Настройки`) и вложенные экраны (Risk, Notifications, System Status, Account Builder, Security, Help, Trade List, Trade Detail).
+1. **Session gate**: server-derived access states (`loading`, `pending`, `rejected`, `invalid`, `recovery_required`).
+2. **Builder wizard**: trust rail (`Кошелёк`, `Agent`, `Builder`, `Сверка`), pre-signature permission and fee inspection, and one combined EIP-712 `approveAgent` signature (chainId 56).
+3. **Success**: paused-connection confirmation and authorization expiry summary.
+4. **AppShell**: 4 root tabs (`Главная`, `Позиции`, `Активность`, `Настройки`) plus nested screens (Risk, Notifications, System Status, Account Builder, Security, Help, Trade List, Trade Detail).
 
-Данные обновляются через authenticated single-use-ticket WebSocket с first-frame авторизацией (`{"type":"auth","ticket":"..."}`). При разрыве на экране сохраняется последний подтверждённый снимок и отображается stale-rail; штатной кнопки обновления нет, единственный ручной путь представляет собой pull-to-refresh сверху оболочки.
+Live updates arrive over an authenticated single-use-ticket WebSocket using first-frame auth (`{"type":"auth","ticket":"..."}`). On disconnect, the last confirmed snapshot stays on screen behind the stale rail; no manual refresh button exists, and pull-to-refresh at the top of the shell is the sole manual refresh path.
 
-## Локальная разработка
+## Local development
 
 ```bash
 pnpm install
-pnpm build                                   # собирает dist/ для раздачи бэкендом на /miniapp/
-VITE_DEV_USER_ID=<telegram_id> pnpm dev      # HMR с прокси /miniapp/api на 127.0.0.1:8080
+pnpm build                                   # builds dist/ served by the backend at /miniapp/
+VITE_DEV_USER_ID=<telegram_id> pnpm dev      # HMR with /miniapp/api proxy to 127.0.0.1:8080
 ```
 
-Полный стек с туннелем и автонастройкой кнопки меню запускается из корня репозитория командой `./scripts/dev-up.sh`. Для работы в браузере без Telegram включите в `.env` `CT_MINIAPP_DEV_UNSIGNED=true` и `CT_MINIAPP_DEV_USER_ID=<telegram_id>` (только loopback и testnet; `vite build` fail-closed запрещает сборку с `VITE_DEV_USER_ID`).
+Launch the full stack with tunnel and Telegram menu-button convergence from the repo root via `./scripts/dev-up.sh`. For browser testing outside Telegram, set `CT_MINIAPP_DEV_UNSIGNED=true` and `CT_MINIAPP_DEV_USER_ID=<telegram_id>` in `.env` (loopback and Testnet only; `vite build` fails closed if `VITE_DEV_USER_ID` is set).
 
-## WalletConnect для Telegram WebView
+## WalletConnect in Telegram WebView
 
-Telegram WebView не предоставляет `window.ethereum`, поэтому подключение кошелька работает через ленивый чанк `@walletconnect/ethereum-provider`. Для его включения передайте project ID из Reown Cloud на этапе сборки:
+Telegram WebView does not inject `window.ethereum`, so wallet connection falls back to a lazy `@walletconnect/ethereum-provider` chunk. Provide a Reown Cloud project ID at build time to enable it:
 
 ```bash
 VITE_WC_PROJECT_ID=<project_id> pnpm build
 ```
 
-Без `VITE_WC_PROJECT_ID` доступен только injected EIP-1193 провайдер.
+Without `VITE_WC_PROJECT_ID`, only injected EIP-1193 providers are available.
 
-## Проверки
+## Checks
 
 ```bash
 pnpm lint       # oxlint
 pnpm test       # vitest run
-pnpm build      # tsc -b && vite build (0 .map файлов в dist/)
+pnpm build      # tsc -b && vite build (0 .map files in dist/)
 ```
 
-Подробная карта фронтенда и контракты live/cache описаны в [miniapp/AGENTS.md](AGENTS.md) и [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
+Detailed frontend architecture and cache/live contracts live in [miniapp/AGENTS.md](AGENTS.md) and [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).
