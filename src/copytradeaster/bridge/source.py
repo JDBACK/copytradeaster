@@ -867,7 +867,38 @@ class SignalBridgeSource:
             now_ms = self._wall_clock_ms()
             was_fresh = self.is_fresh(now_mono)
 
-            if payload.epoch in self._retired_epochs:
+            stale_same_epoch = (
+                self._epoch is not None
+                and payload.epoch == self._epoch
+                and payload.seq < self._last_seq
+            )
+            stale_pending_resync = (
+                self._resync_required
+                and self._resync_expected_seq is not None
+                and (
+                    (
+                        self._resync_expected_epoch is not None
+                        and payload.epoch == self._resync_expected_epoch
+                    )
+                    or (
+                        self._resync_expected_epoch is None
+                        and self._epoch is not None
+                        and payload.epoch == self._epoch
+                    )
+                )
+                and payload.seq < self._resync_expected_seq
+            )
+            stale_pending_ahead = (
+                self._pending_hb_ahead is not None
+                and payload.epoch == self._pending_hb_ahead[0]
+                and payload.seq < self._pending_hb_ahead[1]
+            )
+            if (
+                payload.epoch in self._retired_epochs
+                or stale_same_epoch
+                or stale_pending_resync
+                or stale_pending_ahead
+            ):
                 return BridgeHeartbeatResult(
                     epoch=payload.epoch,
                     seq=payload.seq,
