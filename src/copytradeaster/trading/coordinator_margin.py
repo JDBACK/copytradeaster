@@ -234,3 +234,77 @@ async def sync_post_open_isolated_margin(
     margin_results = await coord._executor.submit(margin_plan, client=fr.client)
     await _cn.notify_command_results(coord, fr.account_id, margin_results)
     return margin_results
+
+
+async def finalize_recompute_plan(
+    coord: Coordinator,
+    fr: FollowerRuntime,
+    master: MasterState,
+    policy: dm.RiskPolicy,
+    actual: dm.AccountState,
+    targets: list[dm.TargetPosition],
+    plan: dm.ExecutionPlan,
+    *,
+    eff_fresh: bool,
+    cache: dict[dm.PositionKey, int | None],
+) -> int:
+    """Execute plan, run post-fill convergence, persist refs, and apply deposit-share parity."""
+    aid = fr.account_id
+    plan = await _pe.bind_plan(coord, aid, targets, plan, actual, cache)
+    plan_results = await coord._executor.submit(plan, client=fr.client)
+    results = list(plan_results)
+    safety_flattened: dict[dm.PositionKey, dm.ZeroReason] = {}
+    converge_snaps: list[dm.AccountState] = []
+    fill_kinds = (dm.ActionKind.MARKET_OPEN, dm.ActionKind.MARKET_CLOSE)
+    if any(
+        a.kind in fill_kinds and r.status == "CONFIRMED"
+        for a, r in zip(plan.actions, plan_results, strict=True)
+    ):
+        syms = {s for a in plan.actions if (s := str(a.symbol or "").strip().upper())}
+        cur = coord._snapshot_scope.get()
+        tok = coord._snapshot_scope.set((set(cur) | syms) if cur else (syms or None))
+        try:
+            more = await coord._post_execution_converge(
+                fr,
+                master,
+                targets,
+                plan,
+                plan_results,
+                active_trade_cache=cache,
+                flattened_reasons=safety_flattened,
+                out_snapshot=converge_snaps,
+            )
+            results.extend(more)
+        finally:
+            coord._snapshot_scope.reset(tok)
+    await _cn.notify_command_results(coord, aid, results)
+    failed_keys = collect_failed_ref_keys(plan, plan_results, targets, safety_flattened)
+    await _pe.persist_refs(
+        aid,
+        targets,
+        failed=bool(failed_keys),
+        failed_keys=failed_keys,
+        master=master,
+        basis=coord._basis,
+    )
+    opened = collect_confirmed_open_keys(plan, plan_results, safety_flattened)
+    if coord._sizing_mode == "deposit_share" and opened:
+        post_snap = converge_snaps[-1] if (converge_snaps and not safety_flattened) else None
+        margin_results = await coord._sync_post_open_isolated_margin(
+            fr,
+            master,
+            policy,
+            master_fresh=eff_fresh,
+            active_trade_cache=cache,
+            actual=post_snap,
+        )
+        results.extend(margin_results)
+        verified_liq = post_snap if (not margin_results and post_snap is not None) else None
+        await coord._report_post_open_deposit_share_liquidation(
+            fr, master, opened, active_trade_cache=cache, verified=verified_liq
+        )
+    if safety_flattened:
+        await coord._record_unsafe_entry_latches(
+            aid, master, safety_flattened, active_trade_cache=cache
+        )
+    return len(results)

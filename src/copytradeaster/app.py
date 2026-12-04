@@ -11,7 +11,6 @@ from typing import Any
 
 import httpx
 
-from copytradeaster.aster.models import OrderDTO
 from copytradeaster.aster.rate_limits import RateLimits
 from copytradeaster.aster.shadow import ShadowExchange
 from copytradeaster.aster.trading_api import AsterClient
@@ -20,18 +19,17 @@ from copytradeaster.bridge.server import SignalBridgeServer
 from copytradeaster.bridge.source import SignalBridgeSource
 from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
-from copytradeaster.logging_utils import get_logger, safe_fragment
+from copytradeaster.logging_utils import get_logger
 from copytradeaster.master.projector import MasterDelta, MasterProjector, MasterState
 from copytradeaster.metrics import EngineMetrics
 from copytradeaster.notifications.console import ConsoleNotifier
-from copytradeaster.notifications.formatter import format_confirmed_action
-from copytradeaster.notifications.models import NotificationEvent, NotificationSeverity
+from copytradeaster.notifications.models import NotificationEvent
 from copytradeaster.notifications.protocol import NotificationCallback, Notifier, as_notifier
 from copytradeaster.storage import repositories as sr
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.episodes import EpisodeRepository
 from copytradeaster.storage.events import EventRepository
-from copytradeaster.storage.history import HistoryRepository, HistoryScope
+from copytradeaster.storage.history import HistoryRepository
 from copytradeaster.trading import bootstrap as _boot
 from copytradeaster.trading import follower_lifecycle as _fl
 from copytradeaster.trading import master_boundary as _mb
@@ -172,9 +170,8 @@ class App:
         s._bridge_watchdog_interval_s = min(max(c.bridge_stale_seconds / 3.0, 0.2), 5.0)
         s._stream_epoch = s._ingest_dropped = s._master_event_seq = 0
         s._stream_connect_count = s._stream_reconnect_count = 0
-        s._master_recovery_task = s._ingest_task = s._sweep_task = None
+        s._master_recovery_task = s._ingest_task = s._sweep_task = s._bridge_watchdog_task = None
         s._heartbeat_task = s._stream_task = s._leverage_task = s._stop_task = None
-        s._bridge_watchdog_task = None
 
     _mark_master_dirty = _mb.mark_master_dirty
     _on_delta = _mb.on_delta
@@ -189,6 +186,8 @@ class App:
     _on_bridge_contact = _br.on_bridge_contact
     _check_bridge_health = _br.check_bridge_health
     _bridge_watchdog_loop = _br.bridge_watchdog_loop
+    _observe_history_order = _boot.observe_history_order
+    _on_confirmed = _boot.handle_command_confirmed
     runtime_for_row = _fl.runtime_for_row
     new_real_follower_runtime = _fl.new_real_follower_runtime
     register_follower = _fl.register_follower
@@ -210,15 +209,19 @@ class App:
         return getattr(getattr(self, "cfg", None), "master_source", "aster_ws") == "signal_bridge"
 
     def _master_state(self) -> MasterState:
-        source = getattr(self, "bridge_source", None)
-        if self._is_signal_bridge_mode() and source is not None:
-            return source.state
-        return self.projector.state
+        src = getattr(self, "bridge_source", None)
+        return (
+            src.state
+            if (self._is_signal_bridge_mode() and src is not None)
+            else self.projector.state
+        )
 
     def _leverage_client_for(self, account_id: str):
-        if account_id == BRIDGE_CATALOG_ACCOUNT:
-            return _BridgeCatalogClient(self)
-        return self._client_for(account_id)
+        return (
+            _BridgeCatalogClient(self)
+            if account_id == BRIDGE_CATALOG_ACCOUNT
+            else self._client_for(account_id)
+        )
 
     def _client_for(self, account_id: str) -> AsterClient:
         if account_id == "main":
@@ -234,36 +237,14 @@ class App:
         cap_ok = len(self._real_follower_ids()) <= self.cfg.max_followers
         if self._is_signal_bridge_mode():
             src = getattr(self, "bridge_source", None)
-            return (
-                self._entry_admission_ready
-                and cap_ok
-                and src is not None
-                and src.is_fresh()
-                and src.stream_is_live
-            )
-        return (
+            live = src is not None and src.is_fresh() and src.stream_is_live
+            return self._entry_admission_ready and cap_ok and live
+        ok = (
             self._entry_admission_ready
-            and cap_ok
             and self._stream_connected
             and not self.projector.dirty_symbols
         )
-
-    async def _observe_history_order(
-        self, account_id: str, command_key: str, kind: str, order: OrderDTO
-    ) -> None:
-        fr = self.follower_registry.get(account_id)
-        if self.cfg.dry_run or account_id == "main" or fr is None:
-            return
-        env = "shadow" if fr.execution_mode == "SHADOW" else self.cfg.network_profile.name.lower()
-        sc = HistoryScope(account_id, env)
-        await self.history.observe_order(
-            sc, order, kind=kind, command_key=command_key, observed_at=order.update_time
-        )
-        if (hook := self.history_mark_dirty) is not None:
-            try:
-                hook(account_id, env, order.symbol)
-            except Exception:
-                log.warning("history dirty hint failed account_id=%s", account_id)
+        return ok and cap_ok
 
     async def _emit_notification(self, **kw: Any) -> None:
         ev = NotificationEvent(**kw)
@@ -271,9 +252,7 @@ class App:
             if (notifier := getattr(self, "notifier", None)) is not None:
                 await notifier.emit(ev)
         except Exception:
-            log.exception(
-                "notification enqueue failed (event_key=%s kind=%s)", ev.event_key, ev.kind
-            )
+            log.exception("notification enqueue failed (%s %s)", ev.event_key, ev.kind)
 
     async def _bootstrap_position_modes(self) -> None:
         await _boot.bootstrap_position_modes(self, boot_concurrency=BOOT_CONCURRENCY)
@@ -336,12 +315,8 @@ class App:
             projector.state = state
 
     async def _on_bridge_delta(self, delta: MasterDelta) -> None:
-        if self.stop_event.is_set():
-            return
-        if (disp := getattr(self, "_delta_dispatcher", None)) is not None:
-            disp.enqueue(delta)
-        else:
-            await self._on_delta(delta)
+        if not self.stop_event.is_set():
+            await self._on_projector_delta(delta)
 
     async def wait_master_deltas(self, timeout_s: float = 10.0) -> None:
         if (disp := getattr(self, "_delta_dispatcher", None)) is not None:
@@ -350,22 +325,6 @@ class App:
     async def drain_master_deltas(self) -> None:
         if (disp := getattr(self, "_delta_dispatcher", None)) is not None:
             await disp.drain_and_fence()
-
-    async def _on_confirmed(self, account_id: str, action, command_key: str | None = None) -> None:
-        sa = safe_fragment(account_id)
-        if command_key is not None:
-            ek = f"command:{safe_fragment(command_key, 'unknown')}"
-        else:
-            sk = safe_fragment(getattr(action.kind, "value", action.kind))
-            ek = f"command:unknown:{sa}:{sk}:{safe_fragment(getattr(action, 'symbol', 'symbol'))}"
-        txt, sev = format_confirmed_action(action, account_id=account_id), NotificationSeverity.INFO
-        await self._emit_notification(
-            event_key=ek, kind="execution.confirmed", severity=sev, account_id=account_id, text=txt
-        )
-        try:
-            await self.coordinator.on_command_confirmed(account_id, action)
-        except Exception:
-            log.exception("post-fill admission failed (account_id=%s key=%s)", sa, ek)
 
     @property
     def ready(self) -> bool:
@@ -400,19 +359,21 @@ class App:
     async def snapshot_follower(self, account_id: str):
         return await self.coordinator.snapshot_follower(self._require_follower(account_id))
 
+    def _bridge_missing_initial(self) -> bool:
+        return self._is_signal_bridge_mode() and (
+            self.bridge_source is None or not self.bridge_source.has_initial_state
+        )
+
     async def reconcile_follower(self, account_id: str, reason: str = "application"):
         self._require_follower(account_id)
-        if self._is_signal_bridge_mode() and (
-            self.bridge_source is None or not self.bridge_source.has_initial_state
-        ):
+        if self._bridge_missing_initial():
             return ReconcileReport(per_account={account_id: 0}, authoritative=False)
-        st = self._master_state().snapshot_copy()
-        return await self.reconciler.reconcile(st, account_ids=[account_id], reason=reason)
+        return await self.reconciler.reconcile(
+            self._master_state().snapshot_copy(), account_ids=[account_id], reason=reason
+        )
 
     async def reconcile_all(self, reason: str = "application"):
-        if self._is_signal_bridge_mode() and (
-            self.bridge_source is None or not self.bridge_source.has_initial_state
-        ):
+        if self._bridge_missing_initial():
             per = {fr.account_id: 0 for fr in self.follower_registry.snapshot()}
             return ReconcileReport(per_account=per, authoritative=False)
         return await self.reconciler.reconcile(self._master_state().snapshot_copy(), reason=reason)

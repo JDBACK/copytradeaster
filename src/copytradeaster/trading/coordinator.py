@@ -113,22 +113,25 @@ class Coordinator(_cg.CoordinatorGatesMixin):
             fee_buffer_pct,
             working_type,
         )
-        s._sizing_mode = mode
-        s._allow_naked_positions = bool(allow_naked_positions)
+        s._sizing_mode, s._allow_naked_positions = mode, bool(allow_naked_positions)
         s._allow_dynamic_symbols = bool(allow_dynamic_symbols) or ("*" in s._whitelist)
-        s._deposit_share_margin_cap = deposit_share_margin_cap
-        s._margin_sync_min_delta_usdt = margin_sync_min_delta_usdt
-        s._reentry_prompt_enabled = bool(reentry_prompt_enabled)
-        s._reentry_prompt_ttl_s = int(reentry_prompt_ttl_s)
+        s._deposit_share_margin_cap, s._margin_sync_min_delta_usdt = (
+            deposit_share_margin_cap,
+            margin_sync_min_delta_usdt,
+        )
+        s._reentry_prompt_enabled, s._reentry_prompt_ttl_s = (
+            bool(reentry_prompt_enabled),
+            int(reentry_prompt_ttl_s),
+        )
         s._auto_reentry_on_stop_out = bool(auto_reentry_on_stop_out)
         s._auto_reentry_max_attempts_per_episode = int(auto_reentry_max_attempts_per_episode)
         s._auto_reentry_cooldown_s = int(auto_reentry_cooldown_s)
-        if reentry_prompts is not None:
-            s._reentry_prompts: sr.ReentryPromptRepo | None = reentry_prompts
-        elif basis is not None and getattr(basis, "db", None) is not None:
-            s._reentry_prompts = sr.ReentryPromptRepo(basis.db)
-        else:
-            s._reentry_prompts = None
+        basis_db = getattr(basis, "db", None)
+        s._reentry_prompts: sr.ReentryPromptRepo | None = (
+            reentry_prompts
+            if reentry_prompts is not None
+            else (sr.ReentryPromptRepo(basis_db) if basis_db is not None else None)
+        )
         s._on_notify = on_notify
         s._notifier = as_notifier(notifier) if notifier is not None else None
         s._on_notify_accepts_event = _cn.callback_accepts_event(on_notify)
@@ -279,11 +282,14 @@ class Coordinator(_cg.CoordinatorGatesMixin):
         eff_fresh = self._state_fresh(delta.state) if master_fresh is None else master_fresh
         tkw = dict(client=fr.client, master_fresh=eff_fresh, active_trade_cache=cache)
         targets, skips = await self.targets_for(aid, delta.state, actual, policy, **tkw)
-        if self._auto_reentry_on_stop_out and eff_fresh:
-            if await self._maybe_auto_reentry_on_stop_out(
+        if (
+            self._auto_reentry_on_stop_out
+            and eff_fresh
+            and await self._maybe_auto_reentry_on_stop_out(
                 aid, delta.state, actual, policy, skips, client=fr.client, active_trade_cache=cache
-            ):
-                targets, skips = await self.targets_for(aid, delta.state, actual, policy, **tkw)
+            )
+        ):
+            targets, skips = await self.targets_for(aid, delta.state, actual, policy, **tkw)
         await _cn.emit_skips(self, aid, skips, delta.state)
         if self._reentry_prompt_enabled:
             await self._maybe_emit_reentry_prompts(
@@ -299,65 +305,13 @@ class Coordinator(_cg.CoordinatorGatesMixin):
             margin_sync_min_delta_usdt=self._margin_sync_min_delta_usdt,
         )
         if not plan.actions:
-            await _pe.persist_refs(aid, targets, failed=False, master=delta.state, basis=self._basis)
+            await _pe.persist_refs(
+                aid, targets, failed=False, master=delta.state, basis=self._basis
+            )
             return 0
-        plan = await _pe.bind_plan(self, aid, targets, plan, actual, cache)
-        plan_results = await self._executor.submit(plan, client=fr.client)
-        results = list(plan_results)
-        safety_flattened: dict[dm.PositionKey, dm.ZeroReason] = {}
-        converge_snaps: list[dm.AccountState] = []
-        if any(
-            a.kind in _FILL_KINDS and r.status == "CONFIRMED"
-            for a, r in zip(plan.actions, plan_results, strict=True)
-        ):
-            syms = {s for a in plan.actions if (s := str(a.symbol or "").strip().upper())}
-            cur = self._snapshot_scope.get()
-            tok = self._snapshot_scope.set((set(cur) | syms) if cur else (syms or None))
-            try:
-                more = await self._post_execution_converge(
-                    fr,
-                    delta.state,
-                    targets,
-                    plan,
-                    plan_results,
-                    active_trade_cache=cache,
-                    flattened_reasons=safety_flattened,
-                    out_snapshot=converge_snaps,
-                )
-                results.extend(more)
-            finally:
-                self._snapshot_scope.reset(tok)
-        await _cn.notify_command_results(self, aid, results)
-        failed_keys = _cm.collect_failed_ref_keys(plan, plan_results, targets, safety_flattened)
-        await _pe.persist_refs(
-            aid,
-            targets,
-            failed=bool(failed_keys),
-            failed_keys=failed_keys,
-            master=delta.state,
-            basis=self._basis,
+        return await _cm.finalize_recompute_plan(
+            self, fr, delta.state, policy, actual, targets, plan, eff_fresh=eff_fresh, cache=cache
         )
-        opened = _cm.collect_confirmed_open_keys(plan, plan_results, safety_flattened)
-        if self._sizing_mode == "deposit_share" and opened:
-            post_snap = converge_snaps[-1] if (converge_snaps and not safety_flattened) else None
-            margin_results = await self._sync_post_open_isolated_margin(
-                fr,
-                delta.state,
-                policy,
-                master_fresh=eff_fresh,
-                active_trade_cache=cache,
-                actual=post_snap,
-            )
-            results.extend(margin_results)
-            verified_liq = post_snap if (not margin_results and post_snap is not None) else None
-            await self._report_post_open_deposit_share_liquidation(
-                fr, delta.state, opened, active_trade_cache=cache, verified=verified_liq
-            )
-        if safety_flattened:
-            await self._record_unsafe_entry_latches(
-                aid, delta.state, safety_flattened, active_trade_cache=cache
-            )
-        return len(results)
 
     async def _snapshot(
         self,

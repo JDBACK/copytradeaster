@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from copytradeaster.trading.coordinator import Coordinator
 
 log = get_logger(__name__)
-_AUTO_REENTRY_CAUSES = frozenset({ExternalCloseCause.SL.value, ExternalCloseCause.LIQUIDATION.value})
+_AUTO_REENTRY_CAUSES = frozenset(
+    {ExternalCloseCause.SL.value, ExternalCloseCause.LIQUIDATION.value}
+)
 
 
 async def _resolve_reentry_candidate(
@@ -48,7 +50,9 @@ async def _resolve_reentry_candidate(
             trade_id = int(active["trade_id"]) if active is not None else None
     if trade_id is None:
         return None
-    obs = await coord._basis.episode_observation(account_id, key.symbol, key.pos_side.value, trade_id)
+    obs = await coord._basis.episode_observation(
+        account_id, key.symbol, key.pos_side.value, trade_id
+    )
     if obs is None or bool(obs["external_close_blocked"]) or not bool(obs["own_protective_filled"]):
         return None
     return key, master_pos, trade_id, obs
@@ -163,9 +167,12 @@ async def maybe_auto_reentry_on_stop_out(
                     trade_id,
                 )
                 continue
-        if coord._auto_reentry_cooldown_s > 0 and (latched_at := as_utc_datetime(obs["updated_at"])):
-            if (now_dt - latched_at).total_seconds() < coord._auto_reentry_cooldown_s:
-                continue
+        if (
+            coord._auto_reentry_cooldown_s > 0
+            and (latched_at := as_utc_datetime(obs["updated_at"]))
+            and (now_dt - latched_at).total_seconds() < coord._auto_reentry_cooldown_s
+        ):
+            continue
         if not await _reentry_stop_ready(
             coord,
             account_id,
@@ -290,7 +297,8 @@ async def maybe_emit_reentry_prompts(
                 generation=generation, **common_kw
             )
         elif (
-            latest.status == "EXPIRED" or (latest.status == "PENDING" and latest.expires_at <= now_dt)
+            latest.status == "EXPIRED"
+            or (latest.status == "PENDING" and latest.expires_at <= now_dt)
         ) and (leader_sl != latest.leader_sl or leader_entry != latest.leader_entry):
             prompt, created = await coord._reentry_prompts.create_refresh_prompt(
                 min_generation=generation,

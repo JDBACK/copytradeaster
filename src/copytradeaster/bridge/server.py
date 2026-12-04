@@ -116,7 +116,7 @@ def create_bridge_app(
             return _json_response({"ok": False, "error": "invalid_schema"}, status=400)
         try:
             result = await source.apply_master_state(payload)
-        except Exception as exc:  # noqa: BLE001 - never leak internal details over HTTP
+        except Exception as exc:
             log.error("signal bridge master-state apply failed: %s", error_category(exc))
             return _json_response({"ok": False, "error": "internal_error"}, status=500)
         return _json_response(
@@ -147,7 +147,7 @@ def create_bridge_app(
             return _json_response({"ok": False, "error": "invalid_schema"}, status=400)
         try:
             result = await source.apply_heartbeat(payload)
-        except Exception as exc:  # noqa: BLE001 - never leak internal details over HTTP
+        except Exception as exc:
             log.error("signal bridge heartbeat apply failed: %s", error_category(exc))
             return _json_response({"ok": False, "error": "internal_error"}, status=500)
         return _json_response(
@@ -189,7 +189,7 @@ def create_bridge_app(
         refresh = refresh_raw in {"1", "true", "yes"}
         try:
             snap = await follower_snapshot_provider(account_id, refresh)
-        except Exception as exc:  # noqa: BLE001 - never leak internal details over HTTP
+        except Exception as exc:
             log.error("signal bridge follower-snapshot failed: %s", error_category(exc))
             return _json_response({"ok": False, "error": "internal_error"}, status=500)
         if snap is None:

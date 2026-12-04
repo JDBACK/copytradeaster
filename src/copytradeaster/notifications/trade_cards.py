@@ -282,9 +282,7 @@ def format_reentry_prompt(
     return "\n".join(lines)
 
 
-def format_reentry_decision(
-    *, decision: str, symbol: str, pos_side: str | None = None
-) -> str:
+def format_reentry_decision(*, decision: str, symbol: str, pos_side: str | None = None) -> str:
     """Render post-decision edit text after operator clicks confirm or skip."""
     side = str(pos_side or "").strip().upper()
     side_sfx = f" · {side}" if side in ("LONG", "SHORT") else ""

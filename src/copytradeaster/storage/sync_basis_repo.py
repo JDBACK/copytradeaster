@@ -267,7 +267,11 @@ class SyncBasisRepo(_sh.Repo):
             row = await _sh._conn_fetchone(
                 conn, f"SELECT * FROM sync_basis WHERE {_WK}", (account_id, symbol, pos_side)
             )
-            if row is None or row["episode_trade_id"] is None or int(row["episode_trade_id"]) != tid:
+            if (
+                row is None
+                or row["episode_trade_id"] is None
+                or int(row["episode_trade_id"]) != tid
+            ):
                 return False
             link = await _sh._conn_fetchone(
                 conn,

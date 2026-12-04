@@ -362,7 +362,9 @@ class AsterClient:
         """Add or reduce isolated margin via ``POST /fapi/v3/positionMargin``."""
         p = reqs.position_margin_params(symbol, amount, add=add, position_side=position_side)
         if self._dry_run:
-            log.info("DRY-RUN modify_position_margin %s %s %s", account_id, p["symbol"], p["amount"])
+            log.info(
+                "DRY-RUN modify_position_margin %s %s %s", account_id, p["symbol"], p["amount"]
+            )
             return {"amount": p["amount"], "code": 200, "msg": "DRY_RUN", "type": int(p["type"])}
         try:
             body = await self._post(account_id, "positionMargin", p)

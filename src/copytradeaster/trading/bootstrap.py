@@ -291,3 +291,51 @@ async def stop_app_impl(app: Any, step_timeout_s: float) -> None:
             await _step("db-close", db.close(), t)
     finally:
         app._stop_complete = True
+
+
+async def observe_history_order(
+    app: Any, account_id: str, command_key: str, kind: str, order: Any
+) -> None:
+    from copytradeaster.storage.history import HistoryScope
+
+    fr = app.follower_registry.get(account_id)
+    if app.cfg.dry_run or account_id == "main" or fr is None:
+        return
+    env = "shadow" if fr.execution_mode == "SHADOW" else app.cfg.network_profile.name.lower()
+    await app.history.observe_order(
+        HistoryScope(account_id, env),
+        order,
+        kind=kind,
+        command_key=command_key,
+        observed_at=order.update_time,
+    )
+    if (hook := app.history_mark_dirty) is not None:
+        try:
+            hook(account_id, env, order.symbol)
+        except Exception:
+            log.warning("history dirty hint failed account_id=%s", account_id)
+
+
+async def handle_command_confirmed(
+    app: Any, account_id: str, action: Any, command_key: str | None = None
+) -> None:
+    from copytradeaster.notifications.formatter import format_confirmed_action
+
+    sa = _lu.safe_fragment(account_id)
+    if command_key is not None:
+        ek = f"command:{_lu.safe_fragment(command_key, 'unknown')}"
+    else:
+        sk = _lu.safe_fragment(getattr(action.kind, "value", action.kind))
+        ek = f"command:unknown:{sa}:{sk}:{_lu.safe_fragment(getattr(action, 'symbol', 'symbol'))}"
+    txt = format_confirmed_action(action, account_id=account_id)
+    await app._emit_notification(
+        event_key=ek,
+        kind="execution.confirmed",
+        severity=NotificationSeverity.INFO,
+        account_id=account_id,
+        text=txt,
+    )
+    try:
+        await app.coordinator.on_command_confirmed(account_id, action)
+    except Exception:
+        log.exception("post-fill admission failed (account_id=%s key=%s)", sa, ek)

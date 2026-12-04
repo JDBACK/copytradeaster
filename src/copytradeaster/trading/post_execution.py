@@ -320,7 +320,11 @@ async def post_execution_converge(
         if sizing_mode != "deposit_share":
             if eff is not None and coord._liquidation_violated(pos, eff):
                 reasons.setdefault(key, _ZR.LIQUIDATION_VIOLATION)
-            if key in opened and pos.margin_type == "ISOLATED" and (eff is not None or not leg_naked):
+            if (
+                key in opened
+                and pos.margin_type == "ISOLATED"
+                and (eff is not None or not leg_naked)
+            ):
                 req = (
                     Decimal(2) * abs(pos.qty) * abs(pos.entry_price - eff) * (1 + coord._fee_buffer)
                     if eff is not None

@@ -338,13 +338,14 @@ async def observe_external_follower_closes(
             and not already_blocked
             and not already_own
             and not await basis.is_zero_target(account_id, sym, ps)
-        ):
-            if (
+            and (
                 oq := await _immediate_post_open_qty(
                     commands, links, account_id, tid, sym, ps, close_row, prev
                 )
-            ) is not None:
-                imm_flat, prev_qty = True, oq
+            )
+            is not None
+        ):
+            imm_flat, prev_qty = True, oq
         if (transitioned_flat and not already_blocked and not proved) or imm_flat:
             if prev is None:
                 await basis.observe_episode_qty(account_id, sym, ps, tid, qty, close_key)
@@ -369,8 +370,10 @@ async def observe_external_follower_closes(
                     ps,
                     tid,
                 )
-        if prev is None or Decimal(str(prev["last_observed_qty"])) != qty or (
-            prev["last_engine_close_key"] != close_key
+        if (
+            prev is None
+            or Decimal(str(prev["last_observed_qty"])) != qty
+            or (prev["last_engine_close_key"] != close_key)
         ):
             await basis.observe_episode_qty(account_id, sym, ps, tid, qty, close_key)
 

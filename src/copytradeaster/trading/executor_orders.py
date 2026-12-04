@@ -16,7 +16,6 @@ from copytradeaster.domain.models import (
     ExecutionPlan,
     PosSide,
     Side,
-    row_isolated_collateral,
 )
 from copytradeaster.logging_utils import get_logger
 from copytradeaster.trading import builder_attribution as ba
@@ -49,7 +48,11 @@ def _dec(raw: str | None) -> Decimal | None:
 
 
 def payload_for(action: ExecutionAction) -> PlaceOrderRequest:
-    if action.kind in (ActionKind.SET_LEVERAGE, ActionKind.SET_MARGIN_TYPE, ActionKind.ADJUST_MARGIN):
+    if action.kind in (
+        ActionKind.SET_LEVERAGE,
+        ActionKind.SET_MARGIN_TYPE,
+        ActionKind.ADJUST_MARGIN,
+    ):
         raise ValueError(f"{action.kind.value} is not an order")
     p = action.payload
     ps = PosSide(p["positionSide"]) if "positionSide" in p else PosSide.BOTH
@@ -111,7 +114,9 @@ class OrderSession:
     ) -> rec.OrderResolution:
         res = await self.resolve_outcome(self.cli, self.aid, action.kind, action.payload, coid, ctx)
         if res.order is not None:
-            await rec.observe_order(self.ex._order_observer, self.aid, key, action.kind.value, res.order)
+            await rec.observe_order(
+                self.ex._order_observer, self.aid, key, action.kind.value, res.order
+            )
         return res
 
     async def submit(self, action: ExecutionAction, key: str) -> CommandResult:
@@ -343,60 +348,4 @@ class OrderSession:
         return rec.MarketRecoveryContext(req.symbol, req.position_side, before, delta)
 
 
-async def submit_adjust_margin(
-    ex: Executor,
-    plan: ExecutionPlan,
-    action: ExecutionAction,
-    key: str,
-    res_cls: Any,
-    *,
-    client: AsterClient | None = None,
-) -> CommandResult:
-    """Submit isolated margin adjustment with pre-send collateral recovery context."""
-    cli, existing = ex._client_for(plan, client), await ex._commands.get(key)
-    if existing is not None:
-        st = str(existing["status"])
-        if st == "CONFIRMED":
-            return res_cls(key, "CONFIRMED", None)
-        if st in ("SENDING", "UNKNOWN", "SUBMITTED"):
-            out = await rec_boot.resolve_adjust_margin_boot(lambda _: cli, ex._commands, existing)
-            if out == "confirmed":
-                return res_cls(key, "CONFIRMED", None)
-            if out != "not_applied":
-                err = "adjust-margin resolution unresolved"
-                await ex._commands.set_status(key, "UNKNOWN", last_error=err)
-                return res_cls(key, "UNKNOWN", err)
-    p = action.payload
-    sym, amt, is_add = p["symbol"], Decimal(str(p["amount"])), str(p.get("type", "1")) == "1"
-    ps = PosSide(p["positionSide"]) if p.get("positionSide") else action.position_side
-    await ex._upsert_pending(plan, action, key, existing, coid=None)
-    try:
-        rows = await cli.position_risk(plan.account_id, symbol=sym)
-        pre = next(
-            (
-                row_isolated_collateral(r)
-                for r in rows
-                if str(getattr(r, "symbol", sym)) == sym
-                and getattr(r, "position_side", PosSide.BOTH) == ps
-                and Decimal(str(getattr(r, "position_amt", 0))) != 0
-            ),
-            None,
-        )
-        if pre is None:
-            return await ex._degrade(plan, key, "pre-margin-unavailable:position-missing")
-        ctx = {
-            "symbol": sym,
-            "position_side": ps.value,
-            "pre_isolated_margin": format(pre, "f"),
-            "expected_delta": format(amt if is_add else -amt, "f"),
-        }
-        rec_json = json.dumps(ctx, sort_keys=True, separators=(",", ":"))
-    except Exception as exc:
-        return await ex._degrade(plan, key, f"pre-margin-unavailable:{rec.safe_error_category(exc)}")
-    await ex._commands.set_status(key, "SENDING", bump_attempts=True, recovery_context=rec_json)
-    try:
-        ps_arg = ps.value if ps != PosSide.BOTH else None
-        await cli.modify_position_margin(plan.account_id, sym, amt, add=is_add, position_side=ps_arg)
-    except (AsterError, TimeoutError, OSError) as exc:
-        return await ex._handle_simple_error(plan, key, "adjust-margin", exc)
-    return await ex._confirm_simple(plan, action, key)
+submit_adjust_margin = rec_boot.submit_adjust_margin

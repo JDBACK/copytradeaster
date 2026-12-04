@@ -133,7 +133,10 @@ def _in_episode_window(order: Any, *, min_order_id: int, min_epoch_ms: int | Non
 
 
 def _strictly_older(older: Any, newer: Any) -> bool:
-    o_oid, n_oid = _int_field(older, "order_id", "orderId"), _int_field(newer, "order_id", "orderId")
+    o_oid, n_oid = (
+        _int_field(older, "order_id", "orderId"),
+        _int_field(newer, "order_id", "orderId"),
+    )
     o_ms = _int_field(older, "update_time", "updateTime", "time")
     n_ms = _int_field(newer, "update_time", "updateTime", "time")
     if o_oid > 0 and n_oid > 0:

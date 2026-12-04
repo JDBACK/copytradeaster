@@ -137,7 +137,9 @@ class NotificationRouter:
                         (owner_id, event.trade_ref),
                     )
                 except Exception:
-                    log.warning("reentry prompt user binding failed account_id=%s", event.account_id)
+                    log.warning(
+                        "reentry prompt user binding failed account_id=%s", event.account_id
+                    )
             await self._outbox.enqueue_many(self.plan_outbox_rows(event, rcpt))
 
     async def __call__(self, event: NotificationEvent) -> None:

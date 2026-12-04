@@ -88,7 +88,9 @@ def effective_margin_sync_min_delta(
         return _ZERO
     if actual_collateral_usdt <= _ZERO:
         return configured_min_usdt
-    prop = floor_to_step(actual_collateral_usdt * PROPORTIONAL_MARGIN_SYNC_FRACTION, Decimal("0.01"))
+    prop = floor_to_step(
+        actual_collateral_usdt * PROPORTIONAL_MARGIN_SYNC_FRACTION, Decimal("0.01")
+    )
     return min(configured_min_usdt, max(MIN_PROPORTIONAL_MARGIN_SYNC_DELTA_USDT, prop))
 
 

@@ -42,7 +42,7 @@ def _valid_brackets(response: Any) -> tuple[Any, ...]:
         sorted(
             items,
             key=lambda b: (
-                b.notional_floor if b.notional_floor is not None else Decimal(0),
+                b.notional_floor or Decimal(0),
                 b.notional_cap if b.notional_cap is not None else Decimal("Infinity"),
             ),
         )
@@ -59,17 +59,14 @@ def _max_leverage_for_notional(brackets: Iterable[Any], notional: Decimal) -> in
     capped = [b for b in items if b.notional_cap is not None and b.notional_cap > 0]
     if not capped or notional <= 0:
         return max(b.initial_leverage for b in items)
-    ordered = sorted(
-        capped,
-        key=lambda b: (b.notional_cap, b.notional_floor or Decimal(0)),
-    )
+    ordered = sorted(capped, key=lambda b: (b.notional_cap, b.notional_floor or Decimal(0)))
     for b in ordered:
         if (b.notional_floor or Decimal(0)) <= notional <= b.notional_cap:
             return b.initial_leverage
-    for b in ordered:
-        if notional <= b.notional_cap:
-            return b.initial_leverage
-    return min(b.initial_leverage for b in ordered)
+    return next(
+        (b.initial_leverage for b in ordered if notional <= b.notional_cap),
+        min(b.initial_leverage for b in ordered),
+    )
 
 
 def _max_notional_for_leverage(brackets: Iterable[Any], leverage: int) -> Decimal | None:
@@ -157,9 +154,12 @@ class LeverageManager:
     def venue_max(self, symbol: str, *, notional: Decimal | None = None) -> int | None:
         """Cached exchange maximum leverage for ``symbol`` (optionally notional-tier aware)."""
         norm = symbol.strip().upper()
-        if notional is not None and norm in self._brackets:
-            if (tier := _max_leverage_for_notional(self._brackets[norm], notional)) is not None:
-                return tier
+        if (
+            notional is not None
+            and norm in self._brackets
+            and (tier := _max_leverage_for_notional(self._brackets[norm], notional)) is not None
+        ):
+            return tier
         cand = self._candidate.get(norm)
         return cand.leverage if cand is not None else None
 

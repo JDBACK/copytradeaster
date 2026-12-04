@@ -44,7 +44,9 @@ def apply_operator_cap(leverage: int | None, operator_max_leverage: int | None) 
 
 def is_short_leg(pos: dm.PositionState) -> bool:
     """True for SHORT legs in both HEDGE (PosSide.SHORT) and ONE_WAY (qty < 0)."""
-    return pos.key.pos_side == dm.PosSide.SHORT or (pos.key.pos_side == dm.PosSide.BOTH and pos.qty < 0)
+    return pos.key.pos_side == dm.PosSide.SHORT or (
+        pos.key.pos_side == dm.PosSide.BOTH and pos.qty < 0
+    )
 
 
 def liquidation_violated(
@@ -151,9 +153,7 @@ def quantized_master_protections(
         return raw_s, raw_tp
     short = is_short_leg(master_pos)
     q_s = quantize_price_to_tick(raw_s, filters.tick_size, round_up=short) if raw_s else None
-    q_tp = (
-        quantize_price_to_tick(raw_tp, filters.tick_size, round_up=not short) if raw_tp else None
-    )
+    q_tp = quantize_price_to_tick(raw_tp, filters.tick_size, round_up=not short) if raw_tp else None
     return q_s, q_tp
 
 
@@ -199,8 +199,10 @@ def symbol_allowed(
     allow_dynamic_symbols: bool = False,
 ) -> bool:
     """True when symbol is admitted under static whitelist or dynamic exchangeInfo."""
-    return symbol in filters_by_symbol if (allow_dynamic_symbols or "*" in whitelist) else (
-        symbol in whitelist
+    return (
+        symbol in filters_by_symbol
+        if (allow_dynamic_symbols or "*" in whitelist)
+        else (symbol in whitelist)
     )
 
 
@@ -241,7 +243,11 @@ def occupied_symbol_notional(actual: dm.AccountState, symbol: str, price: Decima
     if price <= 0:
         return Decimal(0)
     return sum(
-        (abs(p.qty) * price for p in actual.positions.values() if p.qty != 0 and p.key.symbol == symbol),
+        (
+            abs(p.qty) * price
+            for p in actual.positions.values()
+            if p.qty != 0 and p.key.symbol == symbol
+        ),
         Decimal(0),
     )
 

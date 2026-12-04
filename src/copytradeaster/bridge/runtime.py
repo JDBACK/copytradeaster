@@ -201,7 +201,9 @@ async def bridge_follower_snapshot(
     positions_out: list[dict[str, Any]] = []
     upnl_sum = Decimal(0)
     used_margin_sum = Decimal(0)
-    for key, pos in sorted(state.positions.items(), key=lambda kv: (kv[0].symbol, kv[0].pos_side.value)):
+    for key, pos in sorted(
+        state.positions.items(), key=lambda kv: (kv[0].symbol, kv[0].pos_side.value)
+    ):
         if pos.qty == 0:
             continue
         qty_abs = abs(pos.qty)
@@ -299,9 +301,7 @@ async def check_bridge_health(app: App) -> bool:
     if source is None:
         return False
     if not source.is_fresh():
-        reason = (
-            "bridge-awaiting-initial-state" if not source.has_initial_state else "bridge-stale"
-        )
+        reason = "bridge-awaiting-initial-state" if not source.has_initial_state else "bridge-stale"
         if app._ready or app._entry_admission_ready:
             log.warning("signal bridge stale (%s); switching to close-only", reason)
             set_nr = getattr(app, "_set_master_not_ready", None)

@@ -30,9 +30,7 @@ def _fresh(stamp: float | None, now: float, window_s: float) -> bool:
 
 
 def _norm_syms(symbols: Sequence[str]) -> list[str]:
-    return list(
-        dict.fromkeys(s for raw in symbols if (s := str(raw).strip().upper()) and s != "*")
-    )
+    return list(dict.fromkeys(s for raw in symbols if (s := str(raw).strip().upper()) and s != "*"))
 
 
 async def cancel_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
@@ -179,12 +177,12 @@ class MarkQuoteMixin:
                 continue
             subscribed, sub_id = set(wl_list), 1
 
-            async def _sub(ws: Any, syms: list[str]) -> None:
+            async def _sub(ws: Any, syms: list[str], sub_set: set[str] = subscribed) -> None:
                 nonlocal sub_id
                 params = [f"{s.lower()}@markPrice@1s" for s in syms]
                 await ws.send(json.dumps({"method": "SUBSCRIBE", "params": params, "id": sub_id}))
                 sub_id += 1
-                subscribed.update(syms)
+                sub_set.update(syms)
 
             try:
                 async with self._market_ws_factory(url) as ws:

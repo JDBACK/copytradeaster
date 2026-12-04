@@ -130,7 +130,9 @@ class ReentryPromptRepo(_sh.Repo):
         uid = telegram_user_id
         if uid is None:
             owner = await _sh._conn_fetchone(
-                conn, "SELECT telegram_user_id FROM telegram_users WHERE account_id=?", (account_id,)
+                conn,
+                "SELECT telegram_user_id FROM telegram_users WHERE account_id=?",
+                (account_id,),
             )
             if owner is not None:
                 uid = int(owner["telegram_user_id"])

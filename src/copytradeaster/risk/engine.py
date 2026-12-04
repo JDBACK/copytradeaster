@@ -134,9 +134,7 @@ def deposit_share_scale_in_delta(
     if delta_qty < filters.min_qty:
         return QtyDecision(
             None,
-            SkipReason.INSUFFICIENT_MARGIN
-            if delta_margin < wanted
-            else SkipReason.BELOW_MIN_QTY,
+            SkipReason.INSUFFICIENT_MARGIN if delta_margin < wanted else SkipReason.BELOW_MIN_QTY,
         )
     if delta_qty * reference_price < filters.min_notional:
         return QtyDecision(

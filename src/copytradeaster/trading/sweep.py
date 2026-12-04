@@ -155,7 +155,11 @@ async def periodic_sweep(app: Any, default_resnapshot_every: int) -> None:
                 else:
                     log.info("sweep holds degraded (%s)", hold)
                 continue
-            if not app._stream_connected or app.projector.dirty_symbols or count % resnap_every == 0:
+            if (
+                not app._stream_connected
+                or app.projector.dirty_symbols
+                or count % resnap_every == 0
+            ):
                 if count % resnap_every == 0 and callable(
                     ref := getattr(app, "_refresh_filters_cache", None)
                 ):
