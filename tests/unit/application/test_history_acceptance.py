@@ -1,160 +1,75 @@
-"""S1.6 offline acceptance: one trade, four surfaces, one truth (§10.9.5/6).
-
-A synthetic closed episode travels the real projection path, then the
-trades list, the trade detail, the activity feed and the notification
-recovery must all reference the same ``trade_ref`` with the same
-quantity, prices and gross. A foreign user sees nothing on any surface.
-Companion coverage: HTTP boundary in test_history_server.py, keyboard attach
-in test_worker_attaches_button_only_for_structured_rows, republish stability
-in test_publish_zero_seed_open_episode_and_republish_is_stable; signed live
-§10.9 in tests/testnet/test_history_acceptance_live.py.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal as D
-from pathlib import Path
 
 import pytest
 
 from copytradeaster.application.models import TradeUnavailableError
-from copytradeaster.application.service import UserApplicationService
-from copytradeaster.domain.models import PosSide, RiskPolicy
-from copytradeaster.history.models import PositionSeed
+from copytradeaster.domain.models import PosSide
 from copytradeaster.history.projection import HistoryProjection
-from copytradeaster.history.reader import Window, WindowRead
+from copytradeaster.history.reader import Window
 from copytradeaster.notifications.delivery import recover_user_events_durable
 from copytradeaster.notifications.router import NotificationRouter
+from copytradeaster.storage import episodes as ep_mod
+from copytradeaster.storage import events as ev_mod
+from copytradeaster.storage import history as hist_mod
 from copytradeaster.storage.database import Database
-from copytradeaster.storage.episodes import EpisodeRepository
-from copytradeaster.storage.events import EventRepository
-from copytradeaster.storage.history import HistoryRepository, HistoryScope
-from copytradeaster.storage.repositories import (
-    AccountRepo,
-    SettingsRepo,
-    TelegramUserRepo,
-)
-from tests.unit.application.test_history_contracts import (
-    OTHER_ADDRESS,
-    OTHER_ID,
-    USER_ADDRESS,
-    USER_ID,
-    FakeHistoryRuntime,
-)
-from tests.unit.history.test_projector import fill
+from tests.support import make_fill
+from tests.unit.application import test_history_contracts as hc
+from tests.unit.history.conftest import FOUR_KINDS, ZERO_SEED, commit_fills
 
-NOW = datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
 FLOOR_MS = int(datetime(2026, 9, 5, 12, 0, tzinfo=UTC).timestamp() * 1000)
 
 
-@pytest.fixture
-async def accepted_trade(tmp_path: Path):
-    """One closed BTCUSDT episode through the real publication path."""
-    db = Database(tmp_path / "history_acceptance.sqlite3")
-    await db.connect()
-    await db.migrate()
-    await AccountRepo(db).upsert("h1", "follower", "h1", USER_ADDRESS)
-    await AccountRepo(db).upsert("h2", "follower", "h2", OTHER_ADDRESS)
-    await TelegramUserRepo(db).upsert(USER_ID, 700, account_id="h1")
-    await TelegramUserRepo(db).upsert(OTHER_ID, 800, account_id="h2")
-    await SettingsRepo(db).upsert_policy(
-        RiskPolicy(
-            risk_percent=D("0.01"),
-            max_leverage=3,
-            max_entry_deviation_pct=D("0.02"),
-            enabled=True,
-            allow_new_entries=True,
-        ),
-        "h1",
+async def _recover(db: Database, scope: hist_mod.HistoryScope):
+    router = NotificationRouter(db, admin_ids=[100])
+    return await recover_user_events_durable(
+        db, router, ev_mod.EventRepository(db), [scope], rollout_floor_ms=FLOOR_MS
     )
-    settings = SettingsRepo(db)
-    await settings.set_flag("ready", "true")
-    await settings.set_flag("allow_new_entries", "true")
 
-    scope = HistoryScope("h1", "testnet")
-    history = HistoryRepository(db)
-    fills = (
-        fill(1, "BUY", "2", price="100", pnl="0", leg="BOTH"),
-        fill(2, "BUY", "1", price="130", pnl="0", leg="BOTH"),
-        fill(3, "SELL", "1", price="140", pnl="10", leg="BOTH"),
-        fill(4, "SELL", "2", price="140", pnl="60", leg="BOTH"),
+
+@pytest.fixture
+async def accepted_trade(db: Database):
+    _, _, svc = await hc.init_history_env(db)
+    hist = hist_mod.HistoryRepository(db)
+    live = (
+        make_fill(1, "BUY", "2", "100", "0", t=FLOOR_MS - 3000),
+        make_fill(2, "BUY", "1", "130", "0", t=FLOOR_MS - 2000),
+        make_fill(3, "SELL", "1", "140", "10", t=FLOOR_MS - 1000),
+        make_fill(4, "SELL", "2", "140", "60", t=FLOOR_MS),
     )
-    live = tuple(
-        item.model_copy(update={"time": FLOOR_MS - 4000 + item.time * 1000}) for item in fills
-    )
-    window = Window(FLOOR_MS - 5000, FLOOR_MS)
-    await history.commit_fills(
-        scope, "BTCUSDT", window, WindowRead(live, (window,), (), (), 1), checked_at=3
-    )
-    projection = HistoryProjection(history, EpisodeRepository(db), EventRepository(db))
-    both = PosSide.BOTH
-    (stored,) = await projection.publish_window(
-        scope,
-        "BTCUSDT",
-        window,
-        seeds={both: PositionSeed(D(0))},
-        ending={both: D(0)},
-        recorded_at=FLOOR_MS + 1,
-        notify_eligible=True,
-    )
-    runtime = FakeHistoryRuntime(db)
-    service = UserApplicationService(
-        runtime,  # type: ignore[arg-type]
-        admin_ids=[100],
-        clock=lambda: NOW,
-        testnet_check=True,
-    )
-    yield db, service, stored.episode.public_ref
-    await db.close()
+    win = Window(FLOOR_MS - 5000, FLOOR_MS)
+    await commit_fills(hist, hc.SCOPE, live, win, checked_at=3)
+    proj = HistoryProjection(hist, ep_mod.EpisodeRepository(db), ev_mod.EventRepository(db))
+    kw = {"seeds": ZERO_SEED, "ending": {PosSide.BOTH: D(0)}, "recorded_at": FLOOR_MS + 1}
+    (stored,) = await proj.publish_window(hc.SCOPE, "BTCUSDT", win, notify_eligible=True, **kw)
+    return db, svc, stored.episode.public_ref
 
 
 async def test_all_surfaces_share_one_ref_and_facts(accepted_trade):
-    db, service, ref = accepted_trade
-    (item,) = (await service.trades(USER_ID, period="all")).items
-    detail = await service.trade(USER_ID, ref)
-    feed_item = next(
-        i for i in (await service.activity_feed(USER_ID)).items if i.kind == "POSITION_CLOSED"
-    )
-    router = NotificationRouter(db, admin_ids=[100])
-    report = await recover_user_events_durable(
-        db, router, EventRepository(db), [HistoryScope("h1", "testnet")], rollout_floor_ms=FLOOR_MS
-    )
+    db, svc, ref = accepted_trade
+    (item,) = (await svc.trades(hc.USER_ID, period="all")).items
+    detail = await svc.trade(hc.USER_ID, ref)
+    items = (await svc.activity_feed(hc.USER_ID)).items
+    feed = next(i for i in items if i.kind == "POSITION_CLOSED")
+    report = await _recover(db, hc.SCOPE)
     row = await db.fetchone("SELECT * FROM notification_outbox WHERE kind='user.POSITION_CLOSED'")
-
     assert report.recovered == 4
-
-    assert (
-        item.trade_ref == detail.trade.trade_ref == feed_item.trade_ref == row["trade_ref"] == ref
-    )
+    assert item.trade_ref == detail.trade.trade_ref == feed.trade_ref == row["trade_ref"] == ref
     assert item.executed_qty == detail.trade.executed_qty == "3"
     assert detail.average_entry == "110" and detail.average_exit == "140"
     assert item.realized_pnl_gross_usdt == detail.trade.realized_pnl_gross_usdt == "70"
-    assert feed_item.facts["realized_gross"] == "70"
-    assert feed_item.facts["entry_price"] == "110" and feed_item.facts["exit_price"] == "140"
-    # One event per semantic allocation, identical for a single batch and
-    # for sequential publications (R3): the increase/partial fills settle
-    # the same episode and each carries its own qty/gross.
-    stored_kinds = {
-        row.event.kind
-        for row in await EventRepository(db).list_owned(HistoryScope("h1", "testnet"))
-    }
-    assert stored_kinds == {
-        "POSITION_OPENED",
-        "POSITION_INCREASED",
-        "POSITION_REDUCED",
-        "POSITION_CLOSED",
-    }
+    assert feed.facts["realized_gross"] == "70"
+    assert feed.facts["entry_price"] == "110" and feed.facts["exit_price"] == "140"
+    stored_kinds = {r.event.kind for r in await ev_mod.EventRepository(db).list_owned(hc.SCOPE)}
+    assert stored_kinds == set(FOUR_KINDS)
 
 
 async def test_foreign_user_sees_nothing_on_any_surface(accepted_trade):
-    db, service, ref = accepted_trade
-    assert (await service.trades(OTHER_ID)).items == ()
+    db, svc, ref = accepted_trade
+    assert (await svc.trades(hc.OTHER_ID)).items == ()
     with pytest.raises(TradeUnavailableError):
-        await service.trade(OTHER_ID, ref)
-    assert (await service.activity_feed(OTHER_ID)).items == ()
-    router = NotificationRouter(db, admin_ids=[100])
-    report = await recover_user_events_durable(
-        db, router, EventRepository(db), [HistoryScope("h2", "testnet")], rollout_floor_ms=FLOOR_MS
-    )
-    assert report.recovered == 0
+        await svc.trade(hc.OTHER_ID, ref)
+    assert (await svc.activity_feed(hc.OTHER_ID)).items == ()
+    assert (await _recover(db, hist_mod.HistoryScope("h2", "testnet"))).recovered == 0

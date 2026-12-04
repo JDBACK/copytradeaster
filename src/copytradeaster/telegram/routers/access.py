@@ -3,192 +3,140 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from typing import Any
 
 from aiogram import Bot, Router
 from aiogram.types import CallbackQuery, Message
 
-from copytradeaster.application.models import (
-    AccessRequestStatus,
-    ApplicationError,
-    ApplicationProtocol,
-    UserContext,
-)
+from copytradeaster.application import models as m
 from copytradeaster.config import Settings
-from copytradeaster.telegram.access import (
-    AccessDecisionAction,
-    AccessDecisionCallback,
-    AdminAlertThrottler,
-    CaptchaChallengeStore,
-    CaptchaRateLimitedError,
-    CaptchaResult,
-    GuestAccessAction,
-    GuestAccessCallback,
+from copytradeaster.telegram import access as tg_access
+from copytradeaster.telegram import menu as tg_menu
+from copytradeaster.telegram.routers.common import (
+    _admin_allowed,
+    _guest_request_view,
+    _open_view,
 )
-from copytradeaster.telegram.menu import (
-    MenuEngine,
-    Screen,
-    access_decision_text,
-    access_request_card,
-    render_access_captcha,
-    render_access_pending,
-    render_access_rejected,
-    render_access_wait,
-)
-from copytradeaster.telegram.routers.common import _admin_allowed
 
 RETRY_COOLDOWN_SECONDS = 60
+_WAIT_TEMP = "Временная ошибка. Повторите /start чуть позже."
+_WAIT_LIMIT = "Слишком много попыток. Повторите /start через минуту."
 logger = logging.getLogger(__name__)
 
 
+async def _best_effort(action: Callable[[], Awaitable[Any]], label: str) -> bool:
+    try:
+        await action()
+    except Exception as exc:
+        logger.warning("%s failed (%s)", label, type(exc).__name__)
+        return False
+    return True
+
+
 def create_access_router(
-    captcha: CaptchaChallengeStore,
+    captcha: tg_access.CaptchaChallengeStore,
     *,
-    alert_throttler: AdminAlertThrottler | None = None,
+    alert_throttler: tg_access.AdminAlertThrottler | None = None,
 ) -> Router:
     router = Router(name="telegram_access")
-    throttler = alert_throttler or AdminAlertThrottler()
+    throttler = alert_throttler or tg_access.AdminAlertThrottler()
 
-    @router.callback_query(GuestAccessCallback.filter())
+    async def _retry_view(app: m.ApplicationProtocol, ctx: m.UserContext) -> tg_menu.MenuView:
+        try:
+            cur = await app.access_request(ctx.user_id)
+            if cur is not None and cur.status is m.AccessRequestStatus.PENDING:
+                return tg_menu.render_access_pending(cur)
+            if (
+                cur is not None
+                and cur.decided_at is not None
+                and (datetime.now(UTC) - cur.decided_at).total_seconds() < RETRY_COOLDOWN_SECONDS
+            ):
+                return tg_menu.render_access_wait(
+                    "Повторную заявку можно отправить через минуту. Затем снова нажмите /start."
+                )
+            ch = await captcha.begin(ctx.user_id, ctx.chat_id, force_new=True)
+            return tg_menu.render_access_captcha(ch)
+        except (m.ApplicationError, tg_access.CaptchaRateLimitedError):
+            return tg_menu.render_access_wait("Повторите /start через минуту.")
+
+    async def _answer_view(
+        app: m.ApplicationProtocol,
+        bot: Bot,
+        settings: Settings,
+        query: CallbackQuery,
+        ctx: m.UserContext,
+        data: tg_access.GuestAccessCallback,
+    ) -> tg_menu.MenuView:
+        try:
+            cur = await app.access_request(ctx.user_id)
+        except m.ApplicationError:
+            cur = None
+        if cur is not None and cur.status is m.AccessRequestStatus.PENDING:
+            return tg_menu.render_access_pending(cur)
+        res = await captcha.verify(ctx.user_id, ctx.chat_id, data.token, data.choice)
+        if res is tg_access.CaptchaResult.BLOCKED:
+            return tg_menu.render_access_wait(_WAIT_LIMIT)
+        if res in {tg_access.CaptchaResult.WRONG, tg_access.CaptchaResult.EXPIRED}:
+            notice = (
+                "Ответ не подошёл — вот новый пример."
+                if res is tg_access.CaptchaResult.WRONG
+                else "Проверка устарела — вот новый пример."
+            )
+            try:
+                ch = await captcha.begin(ctx.user_id, ctx.chat_id, force_new=True)
+                return tg_menu.render_access_captcha(ch, notice=notice)
+            except tg_access.CaptchaRateLimitedError:
+                return tg_menu.render_access_wait(_WAIT_LIMIT)
+        try:
+            u = query.from_user
+            req = await app.submit_access_request(
+                ctx.user_id, ctx.chat_id, username=u.username, display_name=u.full_name
+            )
+            if req.created and settings.telegram_admin_ids:
+                await _notify_admins_access_request(bot, settings, req, throttler)
+            return tg_menu.render_access_pending(req)
+        except m.ApplicationError:
+            return tg_menu.render_access_wait("Заявка не отправлена. Повторите /start чуть позже.")
+
+    @router.callback_query(tg_access.GuestAccessCallback.filter())
     async def guest_access_callback(
         query: CallbackQuery,
-        callback_data: GuestAccessCallback,
-        menu: MenuEngine,
+        callback_data: tg_access.GuestAccessCallback,
+        menu: tg_menu.MenuEngine,
         bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
+        user_context: m.UserContext,
+        application: m.ApplicationProtocol | None,
         settings: Settings,
     ) -> None:
-        message = query.message if isinstance(query.message, Message) else None
-        if message is None:
+        if not isinstance(query.message, Message):
             return
+        act = callback_data.action
         if user_context.allowed:
-            await menu.open(
-                bot,
-                user_id=user_context.user_id,
-                chat_id=user_context.chat_id,
-                view=await menu.dashboard(user_context.user_id),
-                message=message,
-                query=query,
+            view = await menu.dashboard(user_context.user_id)
+        elif application is None:
+            view = tg_menu.render_access_wait(_WAIT_TEMP)
+        elif act is tg_access.GuestAccessAction.STATUS:
+            view = await _guest_request_view(
+                user_context, application, captcha, err_text=_WAIT_TEMP, limit_text=_WAIT_TEMP
             )
-            return
-        if application is None:
-            await _open_access_wait(menu, bot, query, user_context)
-            return
-
-        if callback_data.action is GuestAccessAction.STATUS:
-            await _show_current_request(
-                application,
-                captcha,
-                menu,
-                bot,
-                query,
-                user_context,
-            )
-            return
-
-        if callback_data.action is GuestAccessAction.RETRY:
-            try:
-                current = await application.access_request(user_context.user_id)
-                if current is not None and current.status is AccessRequestStatus.PENDING:
-                    view = render_access_pending(current)
-                elif (
-                    current is not None
-                    and current.decided_at is not None
-                    and (datetime.now(UTC) - current.decided_at).total_seconds()
-                    < RETRY_COOLDOWN_SECONDS
-                ):
-                    view = render_access_wait(
-                        "Повторную заявку можно отправить через минуту. Затем снова нажмите /start."
-                    )
-                else:
-                    challenge = await captcha.begin(
-                        user_context.user_id,
-                        user_context.chat_id,
-                        force_new=True,
-                    )
-                    view = render_access_captcha(challenge)
-            except (ApplicationError, CaptchaRateLimitedError):
-                view = render_access_wait("Повторите /start через минуту.")
-            await menu.open(
-                bot,
-                user_id=user_context.user_id,
-                chat_id=user_context.chat_id,
-                view=view,
-                message=message,
-                query=query,
-            )
-            return
-
-        try:
-            current = await application.access_request(user_context.user_id)
-        except ApplicationError:
-            current = None
-        if current is not None and current.status is AccessRequestStatus.PENDING:
-            await menu.open(
-                bot,
-                user_id=user_context.user_id,
-                chat_id=user_context.chat_id,
-                view=render_access_pending(current),
-                message=message,
-                query=query,
-            )
-            return
-
-        result = await captcha.verify(
-            user_context.user_id,
-            user_context.chat_id,
-            callback_data.token,
-            callback_data.choice,
-        )
-        if result is CaptchaResult.BLOCKED:
-            view = render_access_wait("Слишком много попыток. Повторите /start через минуту.")
-        elif result in {CaptchaResult.WRONG, CaptchaResult.EXPIRED}:
-            try:
-                challenge = await captcha.begin(
-                    user_context.user_id,
-                    user_context.chat_id,
-                    force_new=True,
-                )
-                notice = (
-                    "Ответ не подошёл — вот новый пример."
-                    if result is CaptchaResult.WRONG
-                    else "Проверка устарела — вот новый пример."
-                )
-                view = render_access_captcha(challenge, notice=notice)
-            except CaptchaRateLimitedError:
-                view = render_access_wait("Слишком много попыток. Повторите /start через минуту.")
+        elif act is tg_access.GuestAccessAction.RETRY:
+            view = await _retry_view(application, user_context)
         else:
-            try:
-                request = await application.submit_access_request(
-                    user_context.user_id,
-                    user_context.chat_id,
-                    username=query.from_user.username,
-                    display_name=query.from_user.full_name,
-                )
-                view = render_access_pending(request)
-                if request.created and settings.telegram_admin_ids:
-                    await _notify_admins_access_request(bot, settings, request, throttler)
-            except ApplicationError:
-                view = render_access_wait("Заявка не отправлена. Повторите /start чуть позже.")
+            view = await _answer_view(
+                application, bot, settings, query, user_context, callback_data
+            )
+        await _open_view(menu, bot, user_context, view, query)
 
-        await menu.open(
-            bot,
-            user_id=user_context.user_id,
-            chat_id=user_context.chat_id,
-            view=view,
-            message=message,
-            query=query,
-        )
-
-    @router.callback_query(AccessDecisionCallback.filter())
+    @router.callback_query(tg_access.AccessDecisionCallback.filter())
     async def access_decision_callback(
         query: CallbackQuery,
-        callback_data: AccessDecisionCallback,
-        menu: MenuEngine,
+        callback_data: tg_access.AccessDecisionCallback,
+        menu: tg_menu.MenuEngine,
         bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
+        user_context: m.UserContext,
+        application: m.ApplicationProtocol | None,
         settings: Settings,
     ) -> None:
         if application is None or not _admin_allowed(user_context, settings):
@@ -197,168 +145,72 @@ def create_access_router(
             decision = await application.admin_decide_access(
                 user_context.user_id,
                 callback_data.request_id,
-                approve=callback_data.action is AccessDecisionAction.APPROVE,
+                approve=callback_data.action is tg_access.AccessDecisionAction.APPROVE,
             )
-        except ApplicationError:
+        except m.ApplicationError:
             return
-
-        menu_sent: bool | None = None
-        if decision.decision_changed and decision.status is AccessRequestStatus.APPROVED:
-            try:
-                await menu.open(
-                    bot,
-                    user_id=decision.user_id,
-                    chat_id=decision.chat_id,
-                    view=await menu.dashboard(decision.user_id),
-                )
-                menu_sent = True
-            except Exception as exc:
-                logger.warning(
-                    "approved user menu delivery failed (%s)",
-                    type(exc).__name__,
-                )
-                menu_sent = False
-        elif decision.decision_changed and decision.status is AccessRequestStatus.REJECTED:
-            try:
-                await bot.send_message(
-                    chat_id=decision.chat_id,
-                    text=(
-                        "Доступ пока не подтверждён. Если это ошибка, через минуту "
-                        "снова откройте /start."
-                    ),
-                    parse_mode=None,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "rejected user notification delivery failed (%s)",
-                    type(exc).__name__,
-                )
-
-        message = query.message if isinstance(query.message, Message) else None
-        if message is None:
+        menu_sent = await _notify_applicant(menu, bot, decision)
+        if not isinstance(msg := query.message, Message):
             return
-        async with menu.sessions.serialized(
-            user_context.user_id,
-            message.chat.id,
-            message.message_id,
-        ):
-            session = await menu.sessions.get(
-                user_context.user_id,
-                message.chat.id,
-                message.message_id,
-            )
-            if session is not None and session.screen is Screen.ADMIN_REQUESTS:
-                view = await menu.admin_access_requests(
-                    user_context.user_id,
-                    revision=session.revision + 1,
-                )
-                await menu.open(
-                    bot,
-                    user_id=user_context.user_id,
-                    chat_id=user_context.chat_id,
-                    view=view,
-                    message=message,
-                    query=query,
-                )
+        uid, cid, mid = user_context.user_id, msg.chat.id, msg.message_id
+        async with menu.sessions.serialized(uid, cid, mid):
+            s = await menu.sessions.get(uid, cid, mid)
+            if s is not None and s.screen is tg_menu.Screen.ADMIN_REQUESTS:
+                view = await menu.admin_access_requests(uid, revision=s.revision + 1)
+                await _open_view(menu, bot, user_context, view, query)
                 return
-            try:
-                await message.edit_text(
-                    access_decision_text(decision, menu_sent=menu_sent),
-                    reply_markup=None,
-                    parse_mode=None,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "access decision card retirement failed (%s)",
-                    type(exc).__name__,
-                )
+            text = tg_menu.access_decision_text(decision, menu_sent=menu_sent)
+            await _best_effort(
+                lambda: msg.edit_text(text, reply_markup=None, parse_mode=None),
+                "access decision card retirement",
+            )
 
     return router
+
+
+async def _notify_applicant(
+    menu: tg_menu.MenuEngine, bot: Bot, d: m.AccessRequestDTO
+) -> bool | None:
+    if not d.decision_changed:
+        return None
+    if d.status is m.AccessRequestStatus.APPROVED:
+        try:
+            view = await menu.dashboard(d.user_id)
+            await menu.open(bot, user_id=d.user_id, chat_id=d.chat_id, view=view)
+            return True
+        except Exception as exc:
+            logger.warning("approved user menu delivery failed (%s)", type(exc).__name__)
+            return False
+    if d.status is m.AccessRequestStatus.REJECTED:
+        text = "Доступ пока не подтверждён. Если это ошибка, через минуту снова откройте /start."
+        await _best_effort(
+            lambda: bot.send_message(chat_id=d.chat_id, text=text, parse_mode=None),
+            "rejected user notification delivery",
+        )
+    return None
 
 
 async def _notify_admins_access_request(
     bot: Bot,
     settings: Settings,
-    request: object,
-    throttler: AdminAlertThrottler,
+    request: m.AccessRequestDTO,
+    throttler: tg_access.AdminAlertThrottler,
 ) -> None:
-    mode = throttler.decide()
-    if mode == "suppress":
+    if (mode := throttler.decide()) == "suppress":
         return
     if mode == "digest":
-        digest_text = (
+        text = (
             "Поступило несколько новых заявок на доступ.\n"
             "Откройте раздел «Заявки» в админке, чтобы рассмотреть их."
         )
-        for admin_id in settings.telegram_admin_ids:
-            try:
-                await bot.send_message(chat_id=admin_id, text=digest_text, parse_mode=None)
-            except Exception as exc:
-                logger.warning("access request digest delivery failed (%s)", type(exc).__name__)
-        return
-
-    card_text, card_markup = access_request_card(request)  # type: ignore[arg-type]
-    for admin_id in settings.telegram_admin_ids:
-        try:
-            await bot.send_message(
-                chat_id=admin_id,
-                text=card_text,
-                reply_markup=card_markup,
-                parse_mode=None,
-            )
-        except Exception as exc:
-            logger.warning("access request admin delivery failed (%s)", type(exc).__name__)
-
-
-async def _show_current_request(
-    application: ApplicationProtocol,
-    captcha: CaptchaChallengeStore,
-    menu: MenuEngine,
-    bot: Bot,
-    query: CallbackQuery,
-    context: UserContext,
-) -> None:
-    message = query.message if isinstance(query.message, Message) else None
-    if message is None:
-        return
-    try:
-        current = await application.access_request(context.user_id)
-        if current is not None and current.status is AccessRequestStatus.PENDING:
-            view = render_access_pending(current)
-        elif current is not None:
-            view = render_access_rejected()
-        else:
-            challenge = await captcha.begin(context.user_id, context.chat_id)
-            view = render_access_captcha(challenge)
-    except (ApplicationError, CaptchaRateLimitedError):
-        view = render_access_wait("Временная ошибка. Повторите /start чуть позже.")
-    await menu.open(
-        bot,
-        user_id=context.user_id,
-        chat_id=context.chat_id,
-        view=view,
-        message=message,
-        query=query,
-    )
-
-
-async def _open_access_wait(
-    menu: MenuEngine,
-    bot: Bot,
-    query: CallbackQuery,
-    context: UserContext,
-) -> None:
-    message = query.message if isinstance(query.message, Message) else None
-    if message is None:
-        return
-    await menu.open(
-        bot,
-        user_id=context.user_id,
-        chat_id=context.chat_id,
-        view=render_access_wait("Временная ошибка. Повторите /start чуть позже."),
-        message=message,
-        query=query,
-    )
-
-
-__all__ = ["create_access_router"]
+        markup, label = None, "access request digest delivery"
+    else:
+        text, markup = tg_menu.access_request_card(request)
+        label = "access request admin delivery"
+    for aid in settings.telegram_admin_ids:
+        await _best_effort(
+            lambda a=aid: bot.send_message(
+                chat_id=a, text=text, reply_markup=markup, parse_mode=None
+            ),
+            label,
+        )

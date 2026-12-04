@@ -1,55 +1,23 @@
 // @vitest-environment jsdom
-
 import '@testing-library/jest-dom/vitest'
-import { StrictMode } from 'react'
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import { api, ApiError } from './api'
-import type { LiveUpdate } from './live'
 import { MiniAppResources } from './resources'
 import type { DashboardDTO, PositionPageDTO } from './types'
 import { useResource } from './useResource'
+import { useSelfHeal } from './useSelfHeal'
+import { useUnknownMutationResolver } from './useMutation'
+import { applyLiveUpdate, AUTH, deferred, flush, makeDashboard, makePositionPage } from '../test/fixtures'
 
-const AUTH = { initData: 'signed-test' }
+const page = (count: number) =>
+  makePositionPage({ count, snapshot_captured_at: `2026-09-07T12:00:${String(count).padStart(2, '0')}+00:00` })
 
-function positionPage(count: number): PositionPageDTO {
-  return {
-    positions: [],
-    count,
-    system_state: 'ready',
-    snapshot_captured_at: `2026-09-07T12:00:${String(count).padStart(2, '0')}+00:00`,
-    is_stale: false,
-  }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
-function Probe({
-  resources,
-  name,
-  active = true,
-  foregroundSignal = 0,
-}: {
-  resources: MiniAppResources
-  name: string
-  active?: boolean
-  foregroundSignal?: number
+function Probe({ resources, name, active = true, foregroundSignal = 0 }: {
+  resources: MiniAppResources; name: string; active?: boolean; foregroundSignal?: number
 }) {
-  const { snapshot } = useResource({
-    resources,
-    key: 'positions',
-    active,
-    foregroundSignal,
-  })
+  const { snapshot } = useResource({ resources, key: 'positions', active, foregroundSignal })
   return (
     <div data-testid={name}>
       {snapshot.data ? `ready:${snapshot.data.count}` : snapshot.error ? `error:${snapshot.error}` : 'loading'}
@@ -57,14 +25,7 @@ function Probe({
   )
 }
 
-afterEach(() => {
-  cleanup()
-  vi.restoreAllMocks()
-})
-
-function liveUpdate(resources: MiniAppResources, event: LiveUpdate): void {
-  ;(resources as unknown as { applyLiveUpdate: (update: LiveUpdate) => void }).applyLiveUpdate(event)
-}
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 describe('useResource lifecycle', () => {
   it('reaches ready in StrictMode with one shared initial API call', async () => {
@@ -72,15 +33,9 @@ describe('useResource lifecycle', () => {
     const positions = vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
     const resources = new MiniAppResources(AUTH, 'scope-strict')
 
-    render(
-      <StrictMode>
-        <Probe resources={resources} name="probe" />
-      </StrictMode>,
-    )
-
+    render(<StrictMode><Probe resources={resources} name="probe" /></StrictMode>)
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(1))
-    gate.resolve(positionPage(1))
-
+    gate.resolve(page(1))
     expect(await screen.findByText('ready:1')).toBeInTheDocument()
     expect(positions).toHaveBeenCalledTimes(1)
   })
@@ -88,19 +43,10 @@ describe('useResource lifecycle', () => {
   it('shares one owner flight across two consumers and does not abort it when one unmounts', async () => {
     const gate = deferred<PositionPageDTO>()
     let signal: AbortSignal | undefined
-    const positions = vi.spyOn(api, 'positions').mockImplementation((_auth, _refresh, options) => {
-      signal = options?.signal
-      return gate.promise
-    })
+    const positions = vi.spyOn(api, 'positions').mockImplementation((_a, _r, o) => { signal = o?.signal; return gate.promise })
     const resources = new MiniAppResources(AUTH, 'scope-shared')
 
-    const { rerender } = render(
-      <>
-        <Probe resources={resources} name="first" />
-        <Probe resources={resources} name="second" />
-      </>,
-    )
-
+    const { rerender } = render(<><Probe resources={resources} name="first" /><Probe resources={resources} name="second" /></>)
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(1))
     expect(signal?.aborted).toBe(false)
 
@@ -108,7 +54,7 @@ describe('useResource lifecycle', () => {
     expect(screen.queryByTestId('first')).toBeNull()
     expect(signal?.aborted).toBe(false)
 
-    gate.resolve(positionPage(2))
+    gate.resolve(page(2))
     expect(await screen.findByText('ready:2')).toBeInTheDocument()
     expect(positions).toHaveBeenCalledTimes(1)
     expect(signal?.aborted).toBe(false)
@@ -117,115 +63,81 @@ describe('useResource lifecycle', () => {
   it('releases a screen-owned flight after the last consumer unmounts', async () => {
     const gate = deferred<PositionPageDTO>()
     let signal: AbortSignal | undefined
-    vi.spyOn(api, 'positions').mockImplementation((_auth, _refresh, options) => {
-      signal = options?.signal
-      return gate.promise
-    })
-    const resources = new MiniAppResources(AUTH, 'scope-last-consumer')
-    const view = render(<Probe resources={resources} name="probe" />)
+    vi.spyOn(api, 'positions').mockImplementation((_a, _r, o) => { signal = o?.signal; return gate.promise })
+    const view = render(<Probe resources={new MiniAppResources(AUTH, 'scope-last-consumer')} name="probe" />)
     await waitFor(() => expect(signal).toBeDefined())
     expect(signal?.aborted).toBe(false)
 
     view.unmount()
-    await Promise.resolve()
+    await flush(1)
     expect(signal?.aborted).toBe(true)
-    gate.resolve(positionPage(1))
+    gate.resolve(page(1))
   })
 
   it('does not release a mutation-protected reconciliation flight on unmount', async () => {
-    const gate = deferred<PositionPageDTO>()
-    let signal: AbortSignal | undefined
-    vi.spyOn(api, 'positions').mockImplementation((_auth, _refresh, options) => {
-      signal = options?.signal
-      return gate.promise
-    })
     const resources = new MiniAppResources(AUTH, 'scope-protected-consumer')
-    // Positions is not mutation-owned, so use Dashboard's mutation relationship
-    // through a direct subscription/read to exercise the protection contract.
     const dashboardGate = deferred<DashboardDTO>()
     let dashboardSignal: AbortSignal | undefined
-    vi.spyOn(api, 'dashboard').mockImplementation((_auth, _refresh, options) => {
-      dashboardSignal = options?.signal
-      return dashboardGate.promise
-    })
+    vi.spyOn(api, 'dashboard').mockImplementation((_a, _r, o) => { dashboardSignal = o?.signal; return dashboardGate.promise })
     const release = resources.acquireMutation('pause-resume')
     const unsubscribe = resources.subscribe('dashboard', () => {})
     void resources.ensure('dashboard', { strength: 'strong', force: true }).catch(() => {})
-    await Promise.resolve()
+    await flush(1)
     unsubscribe()
-    await Promise.resolve()
+    await flush(1)
     expect(dashboardSignal?.aborted).toBe(false)
     release?.()
     resources.cancelUnobservedRead('dashboard', 'strong')
     expect(dashboardSignal?.aborted).toBe(true)
-    dashboardGate.resolve({
-      copy_state: 'active',
-      system_state: 'ready',
-      notification_enabled: true,
-      is_admin: false,
-    })
-    gate.resolve(positionPage(1))
-    void signal
+    dashboardGate.resolve(makeDashboard({ copy_state: 'active' }))
   })
 
   it('performs exactly one follow-up after active invalidation lands during an in-flight read', async () => {
     const first = deferred<PositionPageDTO>()
     const followup = deferred<PositionPageDTO>()
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(followup.promise)
+    const positions = vi.spyOn(api, 'positions').mockReturnValueOnce(first.promise).mockReturnValueOnce(followup.promise)
     const resources = new MiniAppResources(AUTH, 'scope-invalidate')
 
     render(<Probe resources={resources} name="probe" />)
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(1))
-
     resources.invalidate(['positions'])
     expect(positions).toHaveBeenCalledTimes(1)
 
-    first.resolve(positionPage(1))
+    first.resolve(page(1))
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(2))
     expect(screen.getByTestId('probe')).toHaveTextContent('loading')
-
-    followup.resolve(positionPage(2))
+    followup.resolve(page(2))
     expect(await screen.findByText('ready:2')).toBeInTheDocument()
     expect(positions).toHaveBeenCalledTimes(2)
   })
 
   it('does not self-loop after a failed read and retries only on reactivation', async () => {
-    const positions = vi
-      .spyOn(api, 'positions')
+    const positions = vi.spyOn(api, 'positions')
       .mockRejectedValueOnce(new ApiError(0, 'network_error', 'down'))
-      .mockResolvedValueOnce(positionPage(3))
+      .mockResolvedValueOnce(page(3))
     const resources = new MiniAppResources(AUTH, 'scope-retry')
 
     const { rerender } = render(<Probe resources={resources} name="probe" active />)
-
     expect(await screen.findByText('error:network_error')).toBeInTheDocument()
-    await Promise.resolve()
+    await flush(1)
     expect(positions).toHaveBeenCalledTimes(1)
 
     rerender(<Probe resources={resources} name="probe" active={false} />)
     expect(positions).toHaveBeenCalledTimes(1)
     rerender(<Probe resources={resources} name="probe" active />)
-
     expect(await screen.findByText('ready:3')).toBeInTheDocument()
     expect(positions).toHaveBeenCalledTimes(2)
   })
 
   it('retries a failed read on a new foreground signal without self-looping', async () => {
-    const positions = vi
-      .spyOn(api, 'positions')
+    const positions = vi.spyOn(api, 'positions')
       .mockRejectedValueOnce(new ApiError(0, 'network_error', 'down'))
-      .mockResolvedValueOnce(positionPage(4))
+      .mockResolvedValueOnce(page(4))
     const resources = new MiniAppResources(AUTH, 'scope-foreground')
 
-    const { rerender } = render(
-      <Probe resources={resources} name="probe" active foregroundSignal={0} />,
-    )
-
+    const { rerender } = render(<Probe resources={resources} name="probe" active foregroundSignal={0} />)
     expect(await screen.findByText('error:network_error')).toBeInTheDocument()
-    await Promise.resolve()
+    await flush(1)
     expect(positions).toHaveBeenCalledTimes(1)
 
     rerender(<Probe resources={resources} name="probe" active foregroundSignal={1} />)
@@ -236,30 +148,16 @@ describe('useResource lifecycle', () => {
   it('widens the self-heal delay while failures repeat', async () => {
     vi.useFakeTimers()
     try {
-      const positions = vi
-        .spyOn(api, 'positions')
-        .mockRejectedValue(new ApiError(0, 'network_error', 'down'))
-      const resources = new MiniAppResources(AUTH, 'scope-self-heal-ladder')
-      render(<Probe resources={resources} name="probe" active />)
+      const positions = vi.spyOn(api, 'positions').mockRejectedValue(new ApiError(0, 'network_error', 'down'))
+      render(<Probe resources={new MiniAppResources(AUTH, 'scope-self-heal-ladder')} name="probe" active />)
 
       await act(async () => {})
       expect(positions).toHaveBeenCalledTimes(1)
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_000)
-      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
       expect(positions).toHaveBeenCalledTimes(2)
-
-      // The second failure must wait the widened 2s step: reseting the ladder
-      // whenever the error slot cleared kept every retry at 1s, which turned a
-      // sustained outage into a ~1 Hz re-read loop instead of a backoff.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_000)
-      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
       expect(positions).toHaveBeenCalledTimes(2)
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1_000)
-      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
       expect(positions).toHaveBeenCalledTimes(3)
     } finally {
       vi.useRealTimers()
@@ -267,67 +165,55 @@ describe('useResource lifecycle', () => {
   })
 
   it('a hidden keep-alive consumer is not re-read by a live invalidation', async () => {
-    const positions = vi.spyOn(api, 'positions').mockResolvedValue(positionPage(5))
+    const positions = vi.spyOn(api, 'positions').mockResolvedValue(page(5))
     const resources = new MiniAppResources(AUTH, 'scope-hidden-live')
     const { rerender } = render(<Probe resources={resources} name="probe" active={false} />)
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(1))
 
-    liveUpdate(resources, { resources: ['positions'], revision: 1, source: 'rest' })
+    applyLiveUpdate(resources, { resources: ['positions'], revision: 1, source: 'rest' })
     await act(async () => {})
-    // Still hidden: the live event must not spend a read on an invisible tab,
-    // and activation is what revalidates it.
     expect(positions).toHaveBeenCalledTimes(1)
 
     rerender(<Probe resources={resources} name="probe" active />)
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(2))
   })
-
 
   it('backs off repeated activation retries after consecutive failures', async () => {
     let now = 10_000
     vi.spyOn(Date, 'now').mockImplementation(() => now)
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockRejectedValue(new ApiError(0, 'network_error', 'down'))
+    const positions = vi.spyOn(api, 'positions').mockRejectedValue(new ApiError(0, 'network_error', 'down'))
     const resources = new MiniAppResources(AUTH, 'scope-retry-backoff')
     const { rerender } = render(<Probe resources={resources} name="probe" active />)
 
     expect(await screen.findByText('error:network_error')).toBeInTheDocument()
-    expect(positions).toHaveBeenCalledTimes(1)
-
-    rerender(<Probe resources={resources} name="probe" active={false} />)
-    rerender(<Probe resources={resources} name="probe" active />)
+    const toggle = () => {
+      rerender(<Probe resources={resources} name="probe" active={false} />)
+      rerender(<Probe resources={resources} name="probe" active />)
+    }
+    toggle()
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(2))
-
     now += 500
-    rerender(<Probe resources={resources} name="probe" active={false} />)
-    rerender(<Probe resources={resources} name="probe" active />)
-    await Promise.resolve()
+    toggle()
+    await flush(1)
     expect(positions).toHaveBeenCalledTimes(2)
-
     now += 600
-    rerender(<Probe resources={resources} name="probe" active={false} />)
-    rerender(<Probe resources={resources} name="probe" active />)
+    toggle()
     await waitFor(() => expect(positions).toHaveBeenCalledTimes(3))
   })
 
   it('does not self-loop a failed stale refresh and retries only after reactivation', async () => {
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockResolvedValueOnce(positionPage(1))
+    const positions = vi.spyOn(api, 'positions')
+      .mockResolvedValueOnce(page(1))
       .mockRejectedValueOnce(new ApiError(0, 'network_error', 'down'))
-      .mockResolvedValueOnce(positionPage(2))
+      .mockResolvedValueOnce(page(2))
     const resources = new MiniAppResources(AUTH, 'scope-stale-retry')
 
     const { rerender } = render(<Probe resources={resources} name="probe" active />)
     expect(await screen.findByText('ready:1')).toBeInTheDocument()
-    expect(positions).toHaveBeenCalledTimes(1)
 
     resources.invalidate(['positions'])
-    await waitFor(() => expect(positions).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(resources.getSnapshot('positions').error).toBe('network_error'))
-    await Promise.resolve()
-    await Promise.resolve()
+    await flush()
     expect(positions).toHaveBeenCalledTimes(2)
     expect(screen.getByTestId('probe')).toHaveTextContent('ready:1')
 
@@ -340,10 +226,7 @@ describe('useResource lifecycle', () => {
   it('dispose aborts the owner flight and fences a late publication', async () => {
     const gate = deferred<PositionPageDTO>()
     let signal: AbortSignal | undefined
-    const positions = vi.spyOn(api, 'positions').mockImplementation((_auth, _refresh, options) => {
-      signal = options?.signal
-      return gate.promise
-    })
+    const positions = vi.spyOn(api, 'positions').mockImplementation((_a, _r, o) => { signal = o?.signal; return gate.promise })
     const resources = new MiniAppResources(AUTH, 'scope-dispose')
 
     render(<Probe resources={resources} name="probe" />)
@@ -352,13 +235,64 @@ describe('useResource lifecycle', () => {
 
     resources.dispose()
     expect(signal?.aborted).toBe(true)
-
-    gate.resolve(positionPage(9))
-    await Promise.resolve()
-    await Promise.resolve()
-
+    gate.resolve(page(9))
+    await flush()
     expect(resources.getSnapshot('positions').data).toBeNull()
     expect(screen.getByTestId('probe')).not.toHaveTextContent('ready:9')
     expect(positions).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not let mark-price live ticks starve self-heal while an unknown lock protects the resource', async () => {
+    vi.useFakeTimers()
+    try {
+      const resources = new MiniAppResources(AUTH, 'scope-f1a')
+      const dashSpy = vi.spyOn(api, 'dashboard')
+        .mockRejectedValueOnce(new ApiError(0, 'network_error', 'down'))
+        .mockResolvedValue(makeDashboard({ copy_state: 'paused' }))
+
+      function LockedHome() {
+        const { snapshot } = useResource({ resources, key: 'dashboard', active: true, strength: 'strong' })
+        useUnknownMutationResolver({ resources, mutationKey: 'pause-resume', snapshot })
+        return <div data-testid="lock">{resources.mutationState('pause-resume')}</div>
+      }
+
+      render(<LockedHome />)
+      await act(async () => {})
+      expect(dashSpy).toHaveBeenCalledTimes(1)
+      const release = resources.acquireMutation('pause-resume')
+      expect(resources.markMutationUnknown('pause-resume', 'pause')).toBe(true)
+      release?.()
+      expect(resources.mutationState('pause-resume')).toBe('unknown')
+
+      for (let i = 1; i <= 5; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+        await act(async () => { applyLiveUpdate(resources, { resources: ['dashboard'], revision: i, source: 'mark-price' }) })
+      }
+      await act(async () => {})
+      expect(dashSpy.mock.calls.length).toBeGreaterThanOrEqual(2)
+      expect(resources.mutationState('pause-resume')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('arms self-heal after a hidden warm read followed by a hidden failure before activation', async () => {
+    vi.useFakeTimers()
+    try {
+      const onRetry = vi.fn()
+      function Harness(props: { active: boolean; receivedAt: number; error: string | null }) {
+        useSelfHeal({ enabled: true, inflight: false, onRetry, ...props })
+        return null
+      }
+      const { rerender } = render(<Harness active={false} receivedAt={0} error={null} />)
+      rerender(<Harness active={false} receivedAt={1_000} error={null} />)
+      rerender(<Harness active={false} receivedAt={1_000} error="network_error" />)
+      rerender(<Harness active={true} receivedAt={1_000} error="network_error" />)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+      expect(onRetry).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -9,7 +9,6 @@ export function useHistory<Q extends HistoryQuery>(
   foregroundSignal = 0,
 ) {
   const key = historyKey(input)
-  // Query identity changes only with canonical values, never with property order or object identity.
   const query = useMemo(() => JSON.parse(key) as Q, [key])
   const subscribe = useCallback((listener: () => void) => resources.subscribe(query, listener), [resources, query])
   const get = useCallback(() => resources.get(query), [resources, query])
@@ -19,8 +18,6 @@ export function useHistory<Q extends HistoryQuery>(
     if (active) void resources.load(query)
   }, [resources, query, active, foregroundSignal])
 
-  // Hidden keep-alive tabs stay mounted: a live invalidation must not re-read
-  // their history, because activation already revalidates them.
   useEffect(() => {
     if (!active) return
     resources.setActive(query, true)

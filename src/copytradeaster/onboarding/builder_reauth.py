@@ -1,275 +1,131 @@
-"""Same-signer Builder reauthorization lifecycle (prepare & submit).
-
-Extracted from ``onboarding/builder.py`` so initial onboarding and same-signer
-re-approval stay separate, focused modules while sharing validation and
-``ApproveAgent`` submission primitives from ``onboarding/common.py``.
-"""
+"""Same-signer Builder reauthorization lifecycle (prepare and submit)."""
 
 from __future__ import annotations
 
-import asyncio
 import secrets
-from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import Any
 
 from copytradeaster.logging_utils import get_logger
-from copytradeaster.onboarding.common import (
-    attempt_matches_config,
-    build_approve_agent_params,
-    build_builder_prepare_result,
-    datetime_from_ms,
-    normalize_address,
-    permission_config_from_builder,
-    recover_approval_sent,
-    submit_approve_agent,
-    validate_builder_config,
-    validate_builder_record,
-    validate_telegram_user_id,
-    verify_agent_with_client,
-    verify_wallet_signature,
-)
-from copytradeaster.onboarding.errors import OnboardingError, OnboardingErrorCode
-from copytradeaster.onboarding.models import (
-    BuilderOnboardingConfig,
-    BuilderPrepareResult,
-    BuilderReauthorizeResult,
-    BuilderSubmitRequest,
-    mask_address,
-)
-from copytradeaster.onboarding.providers import OnboardingStore, SignedReadClient, maybe_await
-from copytradeaster.storage.repositories import AgentValidation, BuilderOnboardingAttempt
+from copytradeaster.storage.repositories import AgentValidation
+
+from . import models as m
+from . import providers as prov
+from . import submission as sub
+from . import validation as val
+from .errors import OnboardingError as _Err
+from .errors import OnboardingErrorCode as _E
 
 log = get_logger(__name__)
 
-# Reauthorization attempts reuse the durable attempts table but never mix
-# with initial-onboarding attempts: the pending-ID prefix separates the two
-# submit paths without polluting the wallet-signed EIP-712 params.
 REAUTH_PENDING_PREFIX = "reauth-"
 
 
-class BuilderReauthorizer:
-    """Prepare and verify same-signer re-approval without rotating the signer key."""
+async def _open_runtime_client(svc: Any, account_id: str) -> prov.SignedReadClient:
+    if svc._runtime_client_factory is None:
+        raise _Err(_E.SIGNED_READ_FAILED)
+    try:
+        return await prov.maybe_await(svc._runtime_client_factory(account_id))
+    except _Err:
+        raise
+    except Exception:
+        log.warning("builder reauthorization client construction failed")
+        raise _Err(_E.SIGNED_READ_FAILED) from None
 
-    def __init__(
-        self,
-        *,
-        http,
-        limiter,
-        store: OnboardingStore,
-        config: BuilderOnboardingConfig,
-        clock_ms: Callable[[], int],
-        user_lock: Callable[[int], asyncio.Lock],
-        runtime_client_factory: Callable[[str], SignedReadClient | Awaitable[SignedReadClient]]
-        | None,
-    ) -> None:
-        self._http = http
-        self._limiter = limiter
-        self._store = store
-        self._config = config
-        self._clock_ms = clock_ms
-        self._user_lock = user_lock
-        self._runtime_client_factory = runtime_client_factory
 
-    async def prepare(self, telegram_user_id: int) -> BuilderPrepareResult:
-        """Build a same-signer re-approval payload for the current identity.
+async def prepare_reauth(svc: Any, telegram_user_id: int) -> m.BuilderPrepareResult:
+    """Build a same-signer re-approval payload for the current identity."""
+    val.validate_builder_config(svc._config)
+    val.validate_telegram_user_id(telegram_user_id)
+    if (ctx := await svc._store.get_reauthorize_context(telegram_user_id)) is None:
+        raise _Err(_E.REAUTHORIZE_UNAVAILABLE)
+    target = (ctx.account_id, ctx.user_address.lower(), ctx.signer_address.lower())
+    async with svc._user_lock(telegram_user_id):
+        res = await svc._prepare_or_reuse(
+            telegram_user_id,
+            ctx.account_id,
+            ctx.user_address,
+            lambda: (ctx.signer_address, ""),
+            pid=f"{REAUTH_PENDING_PREFIX}{secrets.token_hex(16)}",
+            now_ms=svc._clock_ms(),
+            can_reuse=lambda ex: (
+                ex.pending_id.startswith(REAUTH_PENDING_PREFIX)
+                and (ex.account_id, ex.user_address.lower(), ex.signer_address.lower()) == target
+                and val.attempt_matches_config(ex, svc._config)
+            ),
+        )
+    log.info("builder reauthorization prepared account_id=%s", ctx.account_id)
+    return res
 
-        No new signer is generated: the EIP-712 payload re-authorizes the
-        exact current signer/builder/fee cap with a fresh expiry.  The caller
-        (application boundary) pauses new entries before invoking this.
-        """
-        validate_builder_config(self._config)
-        validate_telegram_user_id(telegram_user_id)
-        ctx = await self._store.get_reauthorize_context(telegram_user_id)
-        if ctx is None:
-            raise OnboardingError(OnboardingErrorCode.REAUTHORIZE_UNAVAILABLE)
-        now_ms = self._clock_ms()
-        async with self._user_lock(telegram_user_id):
-            existing = await self._store.get_builder_attempt(telegram_user_id)
-            if existing is not None:
-                same_target = (
-                    existing.pending_id.startswith(REAUTH_PENDING_PREFIX)
-                    and existing.state == "PREPARED"
-                    and now_ms <= existing.approval_deadline_ms
-                    and existing.account_id == ctx.account_id
-                    and existing.user_address.lower() == ctx.user_address.lower()
-                    and existing.signer_address.lower() == ctx.signer_address.lower()
-                    and attempt_matches_config(existing, self._config)
-                )
-                if same_target:
-                    return build_builder_prepare_result(existing, self._config)
-                await self._store.delete_builder_attempt(telegram_user_id)
-            params, agent_expires_at_ms, deadline_ms = build_approve_agent_params(
-                self._config,
-                user_address=ctx.user_address,
-                signer_address=ctx.signer_address,
-                now_ms=now_ms,
-            )
-            attempt = BuilderOnboardingAttempt(
-                pending_id=f"{REAUTH_PENDING_PREFIX}{secrets.token_hex(16)}",
-                telegram_user_id=telegram_user_id,
-                account_id=ctx.account_id,
-                user_address=ctx.user_address,
-                signer_address=ctx.signer_address,
-                signer_private_key="",
-                params=params,
-                state="PREPARED",
-                approval_deadline_ms=deadline_ms,
-                agent_expires_at_ms=agent_expires_at_ms,
-            )
-            await self._store.save_builder_attempt(attempt)
-        log.info("builder reauthorization prepared account_id=%s", ctx.account_id)
-        return build_builder_prepare_result(attempt, self._config)
 
-    async def submit(self, request: BuilderSubmitRequest) -> BuilderReauthorizeResult:
-        """Verify a same-signer re-approval and repair the durable proof.
+async def submit_reauth(svc: Any, request: m.BuilderSubmitRequest) -> m.BuilderReauthorizeResult:
+    """Verify same-signer re-approval and repair durable proof (keeps account paused)."""
+    svc._validate_submit_head(request)
+    async with svc._user_lock(request.telegram_user_id):
+        a = await svc._load_submit_attempt(request, REAUTH_PENDING_PREFIX, expect_reauth=True)
+        if (ctx := await svc._store.get_reauthorize_context(request.telegram_user_id)) is None:
+            raise _Err(_E.REAUTHORIZE_UNAVAILABLE)
+        if (a.account_id, a.user_address.lower(), a.signer_address.lower()) != (
+            ctx.account_id,
+            ctx.user_address.lower(),
+            ctx.signer_address.lower(),
+        ):
+            raise _Err(_E.IDENTITY_CHANGED)
+        ver_box: list[str] = []
 
-        The account stays paused: the commit forces ``allow_new_entries=0``.
-        A credential replacement/disconnect during the signed reads aborts
-        with a typed retry error instead of storing an old proof.
-        """
-        validate_builder_config(self._config)
-        if not isinstance(request, BuilderSubmitRequest):
-            raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-        validate_telegram_user_id(request.telegram_user_id)
-        if not isinstance(request.pending_id, str) or not request.pending_id.strip():
-            raise OnboardingError(OnboardingErrorCode.INVALID_INPUT)
-        pending_id = request.pending_id.strip()
-        if not pending_id.startswith(REAUTH_PENDING_PREFIX):
-            raise OnboardingError(OnboardingErrorCode.APPROVAL_UNKNOWN)
+        async def _check_version() -> None:
+            if not (ver := await svc._store.account_version(ctx.account_id)):
+                raise _Err(_E.IDENTITY_CHANGED)
+            ver_box.append(ver)
 
-        async with self._user_lock(request.telegram_user_id):
-            attempt = await self._store.get_builder_attempt_by_pending_id(pending_id)
-            if attempt is None or attempt.telegram_user_id != request.telegram_user_id:
-                raise OnboardingError(OnboardingErrorCode.APPROVAL_UNKNOWN)
-            ctx = await self._store.get_reauthorize_context(request.telegram_user_id)
-            if ctx is None:
-                raise OnboardingError(OnboardingErrorCode.REAUTHORIZE_UNAVAILABLE)
-            if (
-                attempt.account_id != ctx.account_id
-                or attempt.user_address.lower() != ctx.user_address.lower()
-                or attempt.signer_address.lower() != ctx.signer_address.lower()
-            ):
-                raise OnboardingError(OnboardingErrorCode.IDENTITY_CHANGED)
-            now_ms = self._clock_ms()
-
-            if attempt.state == "PREPARED":
-                if now_ms > attempt.approval_deadline_ms:
-                    raise OnboardingError(OnboardingErrorCode.APPROVAL_EXPIRED)
-                signature = verify_wallet_signature(
-                    attempt,
-                    expected_user_address=ctx.user_address,
-                    signature_raw=request.signature,
-                    registration_chain_id=self._config.registration_chain_id,
-                )
-                await submit_approve_agent(
-                    self._http,
-                    self._limiter,
-                    self._store,
-                    self._config,
-                    attempt,
-                    signature,
-                    context="builder reapproval",
-                )
-
-            if attempt.state == "APPROVAL_SENT":
-                client = await self._open_runtime_client(ctx.account_id)
-                await recover_approval_sent(
-                    client,
-                    self._store,
-                    attempt,
-                    ctx.account_id,
-                    now_ms=now_ms,
-                    context="builder reauthorization",
-                )
-
-            if attempt.state != "APPROVED":
-                raise OnboardingError(OnboardingErrorCode.AGENT_NOT_CONFIRMED)
-
-            expected_version = await self._store.account_version(ctx.account_id)
-            if not expected_version:
-                raise OnboardingError(OnboardingErrorCode.IDENTITY_CHANGED)
-            client = await self._open_runtime_client(ctx.account_id)
-            validation = await verify_agent_with_client(
-                client,
-                ctx.account_id,
-                ctx.signer_address,
-                permission_config_from_builder(self._config),
-                checked_at_ms=self._clock_ms(),
-                context="builder reauthorization",
-            )
-            try:
-                records = await client.builder(ctx.account_id)
-            except OnboardingError:
-                raise
-            except Exception as exc:
-                code = getattr(exc, "code", None)
-                raise OnboardingError(
-                    OnboardingErrorCode.SIGNED_READ_FAILED,
-                    exchange_code=code if isinstance(code, int) else None,
-                ) from None
-            record = validate_builder_record(
-                records,
-                user_address=ctx.user_address,
-                builder_address=self._config.builder_address,
-                max_fee_rate=self._config.max_fee_rate,
-            )
-            builder_name = (
-                record.builder_name.strip()
-                if isinstance(record.builder_name, str) and record.builder_name.strip()
-                else self._config.builder_name
-            )
-            verified_at_ms = self._clock_ms()
-            agent_validation = AgentValidation(
-                signer_address=validation.signer_address,
-                can_read=validation.can_read,
-                can_perp_trade=validation.can_perp_trade,
-                can_withdraw=validation.can_withdraw,
-                expired_ms=validation.expired_ms,
-                ip_whitelist=validation.ip_whitelist,
-                status="VALID",
-                checked_at=datetime_from_ms(verified_at_ms),
-                last_error_code=None,
-            )
-            try:
-                await self._store.commit_reauthorization(
-                    account_id=ctx.account_id,
-                    telegram_user_id=request.telegram_user_id,
-                    validation=agent_validation,
-                    builder_address=normalize_address(str(record.builder_address)),
-                    builder_name=builder_name,
-                    builder_max_fee_rate=str(record.max_fee_rate),
-                    builder_agent_expires_at_ms=validation.expired_ms,
-                    builder_verified_at=datetime_from_ms(verified_at_ms),
-                    expected_version=expected_version,
-                )
-            except ValueError:
-                raise OnboardingError(OnboardingErrorCode.IDENTITY_CHANGED) from None
-
-            try:
-                await self._store.delete_builder_attempt_by_pending_id(attempt.pending_id)
-            except Exception:
-                log.warning("builder reauthorization attempt cleanup failed")
-            log.info("builder reauthorization committed account_id=%s paused=True", ctx.account_id)
-            return BuilderReauthorizeResult(
-                account_id=ctx.account_id,
-                masked_user_address=mask_address(ctx.user_address),
-                masked_signer_address=mask_address(ctx.signer_address),
-                builder_name=builder_name,
-                max_fee_rate=str(record.max_fee_rate),
-                agent_expires_at_ms=validation.expired_ms,
-                paused=True,
-            )
-
-    async def _open_runtime_client(self, account_id: str) -> SignedReadClient:
-        if self._runtime_client_factory is None:
-            raise OnboardingError(OnboardingErrorCode.SIGNED_READ_FAILED)
+        open_client = partial(_open_runtime_client, svc, ctx.account_id)
+        v, _, rec, b_addr, b_name = await sub.advance_builder_attempt(
+            svc,
+            a,
+            request.signature,
+            open_client,
+            ctx.account_id,
+            "builder reapproval",
+            "builder reauthorization",
+            before_client=_check_version,
+        )
+        ts = val.datetime_from_ms(svc._clock_ms())
+        validation = AgentValidation(
+            v.signer_address,
+            v.can_read,
+            v.can_perp_trade,
+            v.can_withdraw,
+            v.expired_ms,
+            v.ip_whitelist,
+            "VALID",
+            ts,
+            None,
+        )
         try:
-            client = await maybe_await(self._runtime_client_factory(account_id))
-        except OnboardingError:
-            raise
-        except Exception:
-            log.warning("builder reauthorization client construction failed")
-            raise OnboardingError(OnboardingErrorCode.SIGNED_READ_FAILED) from None
-        return client  # type: ignore[return-value]
-
-
-__all__ = ["BuilderReauthorizer", "REAUTH_PENDING_PREFIX"]
+            await svc._store.commit_reauthorization(
+                account_id=ctx.account_id,
+                telegram_user_id=request.telegram_user_id,
+                validation=validation,
+                builder_address=b_addr,
+                builder_name=b_name,
+                builder_max_fee_rate=str(rec.max_fee_rate),
+                builder_agent_expires_at_ms=v.expired_ms,
+                builder_verified_at=ts,
+                expected_version=ver_box[0],
+            )
+        except ValueError:
+            raise _Err(_E.IDENTITY_CHANGED) from None
+        await svc._best_effort(
+            svc._store.delete_builder_attempt_by_pending_id(a.pending_id),
+            "builder reauthorization attempt cleanup failed",
+        )
+        log.info("builder reauthorization committed account_id=%s paused=True", ctx.account_id)
+        return m.BuilderReauthorizeResult(
+            ctx.account_id,
+            m.mask_address(ctx.user_address),
+            m.mask_address(ctx.signer_address),
+            b_name,
+            str(rec.max_fee_rate),
+            v.expired_ms,
+            True,
+        )

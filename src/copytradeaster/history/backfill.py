@@ -1,12 +1,4 @@
-"""One resumable income backfill pass over explicit 7-day windows.
-
-``GET /fapi/v3/income`` returns at most seven days per request, so a trade whose
-lifetime predates the live import window can never prove its commissions or
-funding from the running worker alone. This pass walks older windows explicitly,
-commits them through the same durable coverage table the worker uses, and stops
-on the first window the exchange refuses — a gap stays a gap, never a silent
-"complete".
-"""
+"""Resumable income backfill over explicit 7-day exchange windows."""
 
 from __future__ import annotations
 
@@ -20,8 +12,6 @@ MAX_STEP_MS = 7 * 86400000
 
 @dataclass(frozen=True, slots=True)
 class IncomeBackfillStep:
-    """One committed window and what it carried."""
-
     start_ms: int
     end_ms: int
     rows: int
@@ -31,19 +21,17 @@ class IncomeBackfillStep:
 
 @dataclass(frozen=True, slots=True)
 class IncomeBackfillReport:
-    """Ordered oldest-first steps; ``stopped_at_ms`` names an unfinished window."""
-
     steps: tuple[IncomeBackfillStep, ...] = ()
     stopped_at_ms: int | None = None
     reason: str | None = None
 
     @property
     def rows(self) -> int:
-        return sum(step.rows for step in self.steps)
+        return sum(s.rows for s in self.steps)
 
     @property
     def requests(self) -> int:
-        return sum(step.requests for step in self.steps)
+        return sum(s.requests for s in self.steps)
 
     @property
     def covered_from_ms(self) -> int | None:
@@ -65,13 +53,7 @@ async def backfill_income(
     request_budget: int = 2,
     max_windows: int = 64,
 ) -> IncomeBackfillReport:
-    """Commit ``[start_ms, end_ms]`` in exchange-sized windows, oldest first.
-
-    ``now_ms`` is the anchor every window must be older than: the live worker
-    owns the trailing seven days, and this pass must not race it. A window that
-    ends inside the live region is clamped; a fully live request is refused
-    before any exchange call.
-    """
+    """Commit [start_ms, end_ms] oldest-first outside the trailing 7-day live window."""
     if type(start_ms) is not int or type(end_ms) is not int or start_ms < 0 or end_ms < start_ms:
         raise ValueError("income backfill range is invalid")
     if type(max_windows) is not int or max_windows < 1:
@@ -80,57 +62,27 @@ async def backfill_income(
     if start_ms >= live_floor:
         raise ValueError("income backfill range is already inside the live import window")
     end_ms = min(end_ms, live_floor - 1)
-
     steps: list[IncomeBackfillStep] = []
-    cursor = start_ms
-    pending: list[Window] = [Window(start_ms, min(start_ms + MAX_STEP_MS - 1, end_ms))]
-    passes = 0
+    cursor, passes = start_ms, 0
+    pending = [Window(start_ms, min(start_ms + MAX_STEP_MS - 1, end_ms))]
     while cursor <= end_ms and len(steps) < max_windows:
-        window = pending.pop(0)
+        win = pending.pop(0)
         passes += 1
         if passes > max_windows * 4:
-            # A dense window may subdivide deeply; bound one run so the operator
-            # gets output and can simply resume instead of spinning on a range.
-            return IncomeBackfillReport(
-                steps=tuple(steps),
-                stopped_at_ms=window.start,
-                reason="window_budget_exhausted",
-            )
+            return IncomeBackfillReport(tuple(steps), win.start, "window_budget_exhausted")
         try:
-            result = await reader.income(scope.account_id, window, request_budget=request_budget)
-        except Exception as exc:  # noqa: BLE001 - report the exchange refusal
-            return IncomeBackfillReport(
-                steps=tuple(steps),
-                stopped_at_ms=window.start,
-                reason=type(exc).__name__,
-            )
-        await repository.commit_income(scope, window, result, checked_at=now_ms)
-        steps.append(
-            IncomeBackfillStep(
-                start_ms=window.start,
-                end_ms=window.end,
-                rows=len(result.rows),
-                requests=result.requests,
-                complete=not result.pending and not result.saturated,
-            )
-        )
-        if result.saturated:
-            # Known facts are committed, but this millisecond cannot be proven
-            # complete: stop here and let the worker keep retrying the gap.
-            return IncomeBackfillReport(
-                steps=tuple(steps),
-                stopped_at_ms=window.end + 1,
-                reason="window_saturated",
-            )
-        if result.pending:
-            # Subdivide inside this same run: the live worker never walks this
-            # old range, so leaving the remainder pending would strand it.
-            pending = list(result.pending)
+            res = await reader.income(scope.account_id, win, request_budget=request_budget)
+        except Exception as exc:
+            return IncomeBackfillReport(tuple(steps), win.start, type(exc).__name__)
+        await repository.commit_income(scope, win, res, checked_at=now_ms)
+        ok = not res.pending and not res.saturated
+        steps.append(IncomeBackfillStep(win.start, win.end, len(res.rows), res.requests, ok))
+        if res.saturated:
+            return IncomeBackfillReport(tuple(steps), win.end + 1, "window_saturated")
+        if res.pending:
+            pending = list(res.pending)
             continue
-        cursor = window.end + 1
+        cursor = win.end + 1
         if not pending and cursor <= end_ms:
             pending = [Window(cursor, min(cursor + MAX_STEP_MS - 1, end_ms))]
-    return IncomeBackfillReport(steps=tuple(steps))
-
-
-__all__ = ["IncomeBackfillReport", "IncomeBackfillStep", "backfill_income"]
+    return IncomeBackfillReport(tuple(steps))

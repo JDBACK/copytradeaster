@@ -1,38 +1,18 @@
-"""Shared safe presenters over proven history facts (S1.4, plan §10.8 B7).
-
-Orchestration and ownership stay in the application service; every
-transformation of episodes, fills and user events into UI DTOs lives here
-so the Mini App, the bot and notifications share one meaning. No I/O,
-no exchange calls, no guessing: unknown directions stay null, net stays
-absent until full attribution, and money travels as canonical strings.
-"""
+"""Shared safe presenters and feed-cursor codecs over proven history facts."""
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
-from copytradeaster.application.models import (
-    AccountOverview,
-    ActivityFilter,
-    EpisodeMoneyView,
-    EpisodeSource,
-    FillFacts,
-    HistoryQuality,
-    MoneyComponent,
-    MoneyState,
-    PositionSide,
-    PositionSummaryDTO,
-    RiskCoverage,
-    RiskPreviewStep,
-    SnapshotFreshness,
-    TradeDetailDTO,
-    TradeEventItem,
-    TradeListItem,
-    TradeState,
-)
+from copytradeaster.application import models as m
+from copytradeaster.domain.coercion import as_utc_datetime as as_utc_datetime
 from copytradeaster.domain.models import format_money as _money
 from copytradeaster.history.accounting import EpisodeMoney
 from copytradeaster.history.models import Episode, TradeResolutionDTO
@@ -41,35 +21,16 @@ from copytradeaster.storage.episodes import AllocatedFill, EpisodeRepository, St
 from copytradeaster.storage.events import EVENT_KINDS, StoredEvent
 from copytradeaster.storage.history import HistoryScope
 
-_COMMISSION_ISSUES = frozenset(
-    {
-        "partial_history",
-        "income_incomplete",
-        "fill_missing",
-        "shared_fill_commission",
-        "commission_missing",
-        "commission_mismatch",
-        "non_usdt_cost",
-    }
-)
-_FUNDING_ISSUES = frozenset(
-    {
-        "partial_history",
-        "income_incomplete",
-        "funding_unattributed",
-        "non_usdt_cost",
-    }
-)
-_BUILDER_ISSUES = frozenset(
-    {
-        "partial_history",
-        "builder_unknown",
-        "builder_unattributed",
-        "builder_policy_conflict",
-        "non_usdt_cost",
-    }
-)
-
+_SHARED = frozenset({"partial_history", "non_usdt_cost"})
+_COMMISSION_ISSUES = _SHARED | {
+    "income_incomplete",
+    "fill_missing",
+    "shared_fill_commission",
+    "commission_missing",
+    "commission_mismatch",
+}
+_FUNDING_ISSUES = _SHARED | {"income_incomplete", "funding_unattributed"}
+_BUILDER_ISSUES = _SHARED | {"builder_unknown", "builder_unattributed", "builder_policy_conflict"}
 _TRADE_FEED_KINDS = frozenset(
     {
         "POSITION_OPENED",
@@ -81,55 +42,186 @@ _TRADE_FEED_KINDS = frozenset(
         "PROTECTION_UNCONFIRMED",
     }
 )
+_SIDE_MAP = {"long": m.PositionSide.LONG, "short": m.PositionSide.SHORT}
+_CURSOR_PREFIX = "v1:"
+_CURSOR_FILTERS = frozenset({"all", "trade", "system"})
 
 
-def feed_kinds(activity_filter: ActivityFilter) -> list[str] | None:
-    """Event kinds for one feed filter; None means the whole feed."""
-    if activity_filter is ActivityFilter.TRADE:
+def _opt(value: Decimal | None) -> str | None:
+    return None if value is None else _money(value)
+
+
+def _as_dt(ms: int | None) -> datetime | None:
+    if ms is None:
+        return None
+    if type(ms) is not int or ms < 0:
+        raise ValueError("history time must be a nonnegative integer")
+    return datetime.fromtimestamp(ms / 1000, tz=UTC)
+
+
+def feed_kinds(activity_filter: m.ActivityFilter) -> list[str] | None:
+    if activity_filter is m.ActivityFilter.TRADE:
         return sorted(_TRADE_FEED_KINDS)
-    if activity_filter is ActivityFilter.SYSTEM:
+    if activity_filter is m.ActivityFilter.SYSTEM:
         return sorted(EVENT_KINDS - _TRADE_FEED_KINDS)
     return None
 
 
-def episode_side(direction: str) -> PositionSide | None:
-    """Proven direction only; an unknown direction is never guessed."""
-    if direction == "long":
-        return PositionSide.LONG
-    if direction == "short":
-        return PositionSide.SHORT
-    return None
+def episode_side(direction: str) -> m.PositionSide | None:
+    return _SIDE_MAP.get(direction)
+
+
+def safe_symbol(payload: Mapping[str, Any]) -> str | None:
+    if not isinstance(raw := payload.get("symbol"), str):
+        return None
+    s = raw.strip().upper()
+    return s if s and len(s) <= 24 and all(c.isalnum() or c in "-_/" for c in s) else None
+
+
+def payload_symbol(payload: Any) -> str | None:
+    if isinstance(payload, str) and payload:
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            return None
+    return safe_symbol(payload) if isinstance(payload, Mapping) else None
+
+
+def coerce_filter(value: Any) -> m.ActivityFilter:
+    if isinstance(value, m.ActivityFilter):
+        return value
+    if isinstance(value, str):
+        try:
+            return m.ActivityFilter(value.strip().lower())
+        except ValueError:
+            pass
+    raise m.ValidationError("activity filter is invalid")
+
+
+def valid_limit(value: Any, default: int, label: str) -> int:
+    lim = default if value is None else value
+    if isinstance(lim, bool) or not isinstance(lim, int) or not 1 <= lim <= 50:
+        raise m.ValidationError(f"{label} page limit is invalid")
+    return lim
+
+
+def encode_feed_cursor(scope: HistoryScope, flt: str, hw: int, occ: int, seq: int) -> str:
+    body = {
+        "filter": flt,
+        "high_water": hw,
+        "last_occurred_at": occ,
+        "last_seq": seq,
+        "scope": f"{scope.account_id}:{scope.environment}",
+    }
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return _CURSOR_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_feed_cursor(cursor: str) -> tuple[str, str, int, int, int]:
+    if not isinstance(cursor, str) or not cursor.startswith(_CURSOR_PREFIX):
+        raise ValueError("feed cursor version is invalid")
+    try:
+        enc = cursor[len(_CURSOR_PREFIX) :]
+        if not enc:
+            raise ValueError
+        data = json.loads(base64.urlsafe_b64decode(enc.encode("ascii")).decode())
+    except (ValueError, TypeError, binascii.Error) as exc:
+        raise ValueError("feed cursor is invalid") from exc
+    if not isinstance(data, dict):
+        raise ValueError("feed cursor is invalid")
+    sc, flt, hw, occ, seq = (
+        data.get(k) for k in ("scope", "filter", "high_water", "last_occurred_at", "last_seq")
+    )
+    if not isinstance(sc, str) or ":" not in sc:
+        raise ValueError("feed cursor scope is invalid")
+    if not isinstance(flt, str) or flt not in _CURSOR_FILTERS:
+        raise ValueError("feed cursor filter is invalid")
+    if type(hw) is not int or hw < 0:
+        raise ValueError("feed cursor high-water is invalid")
+    if type(occ) is not int or occ < 0 or type(seq) is not int or seq < 1:
+        raise ValueError("feed cursor position is invalid")
+    if seq > hw:
+        raise ValueError("feed cursor position is beyond the pinned snapshot")
+    return sc, flt, hw, occ, seq
+
+
+def parse_feed_cursor(
+    cursor: int | str | None, scope: HistoryScope, flt: m.ActivityFilter
+) -> tuple[int | None, int | None, int | None]:
+    if (
+        cursor is None
+        or isinstance(cursor, int)
+        or (isinstance(cursor, str) and cursor.isascii() and cursor.isdigit())
+    ):
+        if isinstance(cursor, bool) or (isinstance(cursor, int) and cursor < 0):
+            raise m.ValidationError("feed cursor is invalid")
+        return None, None, None
+    if not isinstance(cursor, str) or not cursor.startswith(_CURSOR_PREFIX):
+        raise m.ValidationError("feed cursor is invalid")
+    try:
+        sc, c_flt, hw, occ, seq = decode_feed_cursor(cursor)
+    except ValueError as exc:
+        raise m.ValidationError(str(exc)) from exc
+    if sc != f"{scope.account_id}:{scope.environment}":
+        raise m.ValidationError("feed cursor scope mismatch")
+    if c_flt != flt.value:
+        raise m.ValidationError("feed cursor filter mismatch")
+    return hw, occ, seq
+
+
+def _comp(known: Decimal, relevant: frozenset[str], flat: frozenset[str]) -> m.MoneyComponent:
+    own = tuple(sorted(flat & relevant))
+    st = (
+        m.MoneyState.COMPLETE
+        if not own
+        else (m.MoneyState.PARTIAL if known != 0 else m.MoneyState.UNAVAILABLE)
+    )
+    return m.MoneyComponent(_money(known), st, own)
+
+
+def _money_view(
+    money: EpisodeMoney, *, revision: int, as_of: datetime | None
+) -> m.EpisodeMoneyView:
+    flat = frozenset(money.issues)
+    comm = _comp(money.commission, _COMMISSION_ISSUES, flat)
+    fund = _comp(money.funding, _FUNDING_ISSUES, flat)
+    bldr = _comp(money.builder, _BUILDER_ISSUES, flat)
+    st = "net_complete" if money.net is not None else "gross_only"
+    return m.EpisodeMoneyView(
+        _money(money.gross), _opt(money.net), comm, fund, bldr, st, money.issues, as_of, revision
+    )
 
 
 def present_trade(
-    episode: Episode,
+    ep: Episode,
     *,
     quantity_asset: str | None,
     money: EpisodeMoney | None = None,
     revision: int = 0,
     as_of: datetime | None = None,
-) -> TradeListItem:
-    """One episode as a list card; money is canonical, net needs proof."""
-    closed = episode.closed_at is not None
-    executed = episode.exit_qty if closed else episode.remaining_qty
-    view = _money_view(money, revision=revision, as_of=as_of) if money is not None else None
-    return TradeListItem(
-        trade_ref=episode.public_ref,
-        symbol=episode.symbol,
-        quantity_asset=quantity_asset,
-        side=episode_side(episode.direction),
-        state=TradeState.CLOSED if closed else TradeState.OPEN,
-        source=EpisodeSource(episode.source),
-        opened_at=_as_datetime(episode.opened_at),
-        closed_at=_as_datetime(episode.closed_at),
-        executed_qty=_money(executed) if executed is not None else None,
-        realized_pnl_gross_usdt=_money(episode.realized_pnl_gross),
-        net_pnl_usdt=view.net if view is not None else None,
-        quality=HistoryQuality(episode.quality),
-        result_state=view.result_state if view is not None else "gross_only",
-        money=view,
-        average_entry=_money(episode.average_entry) if episode.average_entry is not None else None,
-        average_exit=_money(episode.average_exit) if episode.average_exit is not None else None,
+) -> m.TradeListItem:
+    closed = ep.closed_at is not None
+    v = _money_view(money, revision=revision, as_of=as_of) if money is not None else None
+    st = m.TradeState.CLOSED if closed else m.TradeState.OPEN
+    ex_qty = _opt(ep.exit_qty if closed else ep.remaining_qty)
+    rs = "gross_only" if v is None else v.result_state
+    return m.TradeListItem(
+        ep.public_ref,
+        ep.symbol,
+        quantity_asset,
+        episode_side(ep.direction),
+        st,
+        m.EpisodeSource(ep.source),
+        _as_dt(ep.opened_at),
+        _as_dt(ep.closed_at),
+        ex_qty,
+        _money(ep.realized_pnl_gross),
+        None if v is None else v.net,
+        m.HistoryQuality(ep.quality),
+        rs,
+        v,
+        _opt(ep.average_entry),
+        _opt(ep.average_exit),
     )
 
 
@@ -139,117 +231,74 @@ def present_trade_detail(
     quantity_asset: str | None,
     money: EpisodeMoney | None = None,
     as_of: datetime | None = None,
-) -> TradeDetailDTO:
-    """Episode card plus its proven money breakdown and provenance."""
-    episode = stored.episode
-    duration = None
-    if episode.opened_at is not None and episode.closed_at is not None:
-        duration = episode.closed_at - episode.opened_at
-    view = _money_view(money, revision=stored.revision, as_of=as_of) if money is not None else None
-    return TradeDetailDTO(
-        trade=present_trade(
-            episode,
-            quantity_asset=quantity_asset,
-            money=money,
-            revision=stored.revision,
-            as_of=as_of,
-        ),
-        entry_qty=_money(episode.entry_qty),
-        exit_qty=_money(episode.exit_qty),
-        remaining_qty=_money(episode.remaining_qty) if episode.remaining_qty is not None else None,
-        average_entry=_money(episode.average_entry) if episode.average_entry is not None else None,
-        average_exit=_money(episode.average_exit) if episode.average_exit is not None else None,
-        duration_ms=duration,
-        revision=stored.revision,
-        position_side=episode.position_side.value,
-        result_state=view.result_state if view is not None else "gross_only",
-        money=view,
+) -> m.TradeDetailDTO:
+    ep = stored.episode
+    t = present_trade(
+        ep, quantity_asset=quantity_asset, money=money, revision=stored.revision, as_of=as_of
+    )
+    dur = (
+        ep.closed_at - ep.opened_at
+        if ep.opened_at is not None and ep.closed_at is not None
+        else None
+    )
+    return m.TradeDetailDTO(
+        t,
+        _money(ep.entry_qty),
+        _money(ep.exit_qty),
+        _opt(ep.remaining_qty),
+        _opt(ep.average_entry),
+        _opt(ep.average_exit),
+        dur,
+        stored.revision,
+        ep.position_side.value,
+        t.result_state,
+        t.money,
     )
 
 
-def _money_component(
-    known: Decimal, relevant: frozenset[str], flat: frozenset[str]
-) -> MoneyComponent:
-    """One component's proven amount plus its own complete/partial/unavailable state."""
-    own = tuple(sorted(flat & relevant))
-    if not own:
-        state = MoneyState.COMPLETE
-    elif known != 0:
-        state = MoneyState.PARTIAL
-    else:
-        state = MoneyState.UNAVAILABLE
-    return MoneyComponent(known_amount=_money(known), state=state, issues=own)
-
-
-def _money_view(money: EpisodeMoney, *, revision: int, as_of: datetime | None) -> EpisodeMoneyView:
-    """Proof-driven view: net only with sufficient proof, else null plus gaps."""
-    flat = frozenset(money.issues)
-    result_state = "net_complete" if money.net is not None else "gross_only"
-    return EpisodeMoneyView(
-        gross=_money(money.gross),
-        net=_money(money.net) if money.net is not None else None,
-        commission=_money_component(money.commission, _COMMISSION_ISSUES, flat),
-        funding=_money_component(money.funding, _FUNDING_ISSUES, flat),
-        builder=_money_component(money.builder, _BUILDER_ISSUES, flat),
-        result_state=result_state,
-        issues=money.issues,
-        as_of=as_of,
-        revision=revision,
-    )
-
-
-def present_allocated_fill(row: AllocatedFill) -> FillFacts:
-    """One episode share of one exchange execution (C2, plan §23.3).
-
-    Exchange qty/price travel untouched next to the episode share; money is
-    canonical strings, ids stay strings.
-    """
-    return FillFacts(
-        trade_id=str(row.exchange_trade_id),
-        order_id=str(row.order_id),
-        side=row.side,
-        quantity=_money(row.quantity),
-        price=_money(row.price),
-        realized_pnl=_money(row.exchange_realized_pnl),
-        executed_at=_as_datetime(row.occurred_at),
-        allocated_quantity=_money(row.allocated_qty),
-        role=row.role,
-        allocated_realized_pnl=_money(row.allocated_realized_gross),
-        position_side=row.position_side,
+def present_allocated_fill(r: AllocatedFill) -> m.FillFacts:
+    return m.FillFacts(
+        str(r.exchange_trade_id),
+        str(r.order_id),
+        r.side,
+        _money(r.quantity),
+        _money(r.price),
+        _money(r.exchange_realized_pnl),
+        _as_dt(r.occurred_at),
+        _money(r.allocated_qty),
+        r.role,
+        _money(r.allocated_realized_gross),
+        r.position_side,
     )
 
 
 def present_event(
-    stored: StoredEvent,
-    *,
-    money: EpisodeMoney | EpisodeMoneyView | None = None,
-) -> TradeEventItem:
-    """One immutable user event with its structured facts."""
-    event = stored.event
-    view = _money_view(money, revision=0, as_of=None) if isinstance(money, EpisodeMoney) else money
-    return TradeEventItem(
-        event_ref=event.event_ref,
-        kind=event.kind,
-        trade_ref=event.trade_ref,
-        occurred_at=_as_datetime(event.occurred_at),
-        facts=dict(event.facts),
-        text=format_user_event(
-            event,
-            quantity_asset=event.facts.get("quantity_asset"),
-            money=view,
-        ),
+    stored: StoredEvent, *, money: EpisodeMoney | m.EpisodeMoneyView | None = None
+) -> m.TradeEventItem:
+    ev = stored.event
+    v = _money_view(money, revision=0, as_of=None) if isinstance(money, EpisodeMoney) else money
+    txt = format_user_event(ev, quantity_asset=ev.facts.get("quantity_asset"), money=v)
+    return m.TradeEventItem(
+        ev.event_ref, ev.kind, ev.trade_ref, _as_dt(ev.occurred_at), dict(ev.facts), txt
+    )
+
+
+def present_events(
+    rows: Sequence[StoredEvent], money: Mapping[str, EpisodeMoney]
+) -> tuple[m.TradeEventItem, ...]:
+    return tuple(
+        present_event(
+            r,
+            money=money.get(r.event.trade_ref)
+            if r.event.kind == "POSITION_CLOSED" and r.event.trade_ref
+            else None,
+        )
+        for r in rows
     )
 
 
 @dataclass(frozen=True, slots=True)
 class OwnedTradeRef:
-    """One owned ref resolved for a details/fills/events request.
-
-    ``canonical_ref`` is the surviving episode; ``family_refs`` adds every
-    proven alias/merge ref so event selection covers the whole proven
-    family. ``resolution`` carries the recorded verdict when one exists.
-    """
-
     canonical_ref: str
     family_refs: tuple[str, ...]
     stored: StoredEpisode
@@ -259,123 +308,61 @@ class OwnedTradeRef:
 async def resolve_owned_ref(
     episodes: EpisodeRepository, scope: HistoryScope, ref: str
 ) -> OwnedTradeRef | TradeResolutionDTO | None:
-    """Resolve once per request: direct → canonical, merge/alias → canonical.
-
-    Lives here (not in the service) so every transport shares one meaning;
-    the service maps the outcome to the response and never re-resolves.
-    Returns the split :class:`TradeResolutionDTO` itself so the caller maps
-    it to an explicit response instead of silently picking a child; None
-    covers missing and foreign refs alike so existence never leaks.
-    """
     if not isinstance(ref, str) or not ref:
         raise ValueError("trade reference is invalid")
-    resolution = await episodes.get_resolution(scope, ref)
-    if resolution is not None and resolution.kind == "split":
-        targets = []
-        for target in dict.fromkeys(resolution.targets):
-            if target == ref:
-                continue
-            if (
-                await episodes.get(scope, target) is not None
-                or await episodes.get_resolution(scope, target) is not None
-            ):
-                targets.append(target)
-        return replace(resolution, targets=tuple(targets))
-    stored = await episodes.get(scope, ref)
-    if stored is None:
+    res = await episodes.get_resolution(scope, ref)
+    if res is not None and res.kind == "split":
+        targets = [
+            t
+            for t in dict.fromkeys(res.targets)
+            if t != ref
+            and (
+                await episodes.get(scope, t) is not None
+                or await episodes.get_resolution(scope, t) is not None
+            )
+        ]
+        return replace(res, targets=tuple(targets))
+    if (stored := await episodes.get(scope, ref)) is None:
         return None
-    canonical = stored.episode.public_ref
-    family = await episodes.alias_family(scope, canonical)
-    return OwnedTradeRef(
-        canonical_ref=canonical,
-        family_refs=family,
-        stored=stored,
-        resolution=resolution,
-    )
+    canon = stored.episode.public_ref
+    return OwnedTradeRef(canon, await episodes.alias_family(scope, canon), stored, res)
 
 
 def build_overview(
-    summaries: Sequence[PositionSummaryDTO],
+    summaries: Sequence[m.PositionSummaryDTO],
     *,
     available_usdt: Decimal | None,
     as_of: datetime | None,
-    freshness: SnapshotFreshness,
-) -> AccountOverview:
-    """Aggregate one consistent snapshot; never invent missing numbers."""
-    unrealized = sum((item.unrealized_profit for item in summaries), Decimal(0))
-    protected = sum(1 for item in summaries if item.protection_state.value == "protected")
-    return AccountOverview(
-        as_of=as_of,
-        freshness=freshness,
-        open_count=len(summaries),
-        unrealized_pnl_usdt=_money(unrealized),
-        available_usdt=_money(available_usdt) if available_usdt is not None else None,
-        protected_count=protected,
-        risk_coverage=RiskCoverage.COMPLETE
-        if freshness is SnapshotFreshness.FRESH
-        else RiskCoverage.PARTIAL,
+    freshness: m.SnapshotFreshness,
+) -> m.AccountOverview:
+    cov = (
+        m.RiskCoverage.COMPLETE
+        if freshness is m.SnapshotFreshness.FRESH
+        else m.RiskCoverage.PARTIAL
     )
+    pnl = _money(sum((s.unrealized_profit for s in summaries), Decimal(0)))
+    prot = sum(s.protection_state.value == "protected" for s in summaries)
+    return m.AccountOverview(as_of, freshness, len(summaries), pnl, _opt(available_usdt), prot, cov)
 
 
 def quantity_assets(
     symbols: Sequence[str], assets: Mapping[str, str | None]
 ) -> dict[str, str | None]:
-    """Per-symbol quantity units; unknown stays None, never guessed."""
-    return {symbol: assets.get(symbol) for symbol in symbols}
-
-
-def _as_datetime(moment_ms: int | None) -> datetime | None:
-    if moment_ms is None:
-        return None
-    if type(moment_ms) is not int or moment_ms < 0:
-        raise ValueError("history time must be a nonnegative integer")
-    return datetime.fromtimestamp(moment_ms / 1000, tz=UTC)
-
-
-def as_utc_datetime(value: object) -> datetime | None:
-    """Parse datetime, epoch seconds/milliseconds, or ISO string into UTC."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        raw = float(value)
-        if raw > 10_000_000_000:
-            raw /= 1000
-        try:
-            parsed = datetime.fromtimestamp(raw, tz=UTC)
-        except (OverflowError, OSError, ValueError):
-            return None
-    else:
-        try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    return {sym: assets.get(sym) for sym in symbols}
 
 
 def risk_budget_steps(
-    available: Decimal,
-    *,
-    min_percent: Decimal,
-    max_percent: Decimal,
-    step: Decimal,
-) -> tuple[RiskPreviewStep, ...]:
-    """Server-computed budget for every allowed risk step, exact Decimal math.
-
-    The ruler screen switches these ready rows instead of requesting
-    per-pixel math from the backend.
-    """
-    for value in (available, min_percent, max_percent, step):
-        if not isinstance(value, Decimal) or not value.is_finite():
-            raise ValueError("risk preview inputs must be finite Decimals")
+    available: Decimal, *, min_percent: Decimal, max_percent: Decimal, step: Decimal
+) -> tuple[m.RiskPreviewStep, ...]:
+    if any(
+        not isinstance(v, Decimal) or not v.is_finite()
+        for v in (available, min_percent, max_percent, step)
+    ):
+        raise ValueError("risk preview inputs must be finite Decimals")
     if available < 0 or min_percent <= 0 or max_percent < min_percent or step <= 0:
         raise ValueError("risk preview range is invalid")
-    steps: list[RiskPreviewStep] = []
-    percent = min_percent
-    while percent <= max_percent:
-        steps.append(RiskPreviewStep(percent, available * percent))
-        percent += step
+    steps, pct = [], min_percent
+    while pct <= max_percent:
+        steps.append(m.RiskPreviewStep(pct, available * pct))
+        pct += step
     return tuple(steps)

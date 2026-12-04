@@ -1,12 +1,4 @@
-"""Publish a seeded, quantity-reconciled history projection from durable fills.
-
-The caller owns the authoritative boundary snapshots and must serialize this
-operation against importing the same account/symbol. Replay always restarts
-at the last proven boundary (or the accepted origin after a late change);
-completed episodes outside the replay range are never rewritten. One atomic
-commit carries episodes, lineage resolutions, events and the new boundary:
-a crash before commit leaves the previous publication and a dirty range.
-"""
+"""Publish seeded, quantity-reconciled history projections from durable fills."""
 
 from __future__ import annotations
 
@@ -15,30 +7,17 @@ from dataclasses import replace
 from decimal import Decimal
 
 from copytradeaster.domain.models import PosSide
+from copytradeaster.history import models as hm
+from copytradeaster.history import reconcile
 from copytradeaster.history.event_builder import episode_events
-from copytradeaster.history.models import (
-    Episode,
-    ImportDelta,
-    PositionSeed,
-    ProjectionBoundary,
-    ProjectionResult,
-    ReplayDecision,
-    TradeResolutionDTO,
-    TradeSource,
-)
 from copytradeaster.history.projector import project_with_transitions
 from copytradeaster.history.protection import load_protection_facts, protection_events
 from copytradeaster.history.reader import Span, Window
-from copytradeaster.history.reconcile import (
-    HistoryReconciliationError,
-    require_coverage,
-    require_ending_quantities,
-)
 from copytradeaster.history.replay import choose_replay_range
 from copytradeaster.history.snapshot import derive_starting_seeds
 from copytradeaster.logging_utils import get_logger
 from copytradeaster.storage.episodes import EpisodeRepository, StoredEpisode
-from copytradeaster.storage.events import EventRepository, StoredEvent
+from copytradeaster.storage.events import EventDraft, EventRepository, StoredEvent
 from copytradeaster.storage.history import HistoryRepository, HistoryScope
 from copytradeaster.storage.repositories import CommandRepo
 
@@ -46,12 +25,7 @@ log = get_logger(__name__)
 
 
 class HistoryProjection:
-    """Publish projections with order-link sources and protection events.
-
-    Order sources resolve from durable observations/journal/links unless the
-    caller passes proven ones explicitly; unknown stays unknown. Protection
-    drafts need the journal, so they emit only when ``commands`` is wired.
-    """
+    """Publish reconciled episodes, lineage resolutions, events, and boundaries atomically."""
 
     def __init__(
         self,
@@ -60,10 +34,8 @@ class HistoryProjection:
         events: EventRepository | None = None,
         commands: CommandRepo | None = None,
     ) -> None:
-        self._history = history
-        self._episodes = episodes
-        self._events = events
-        self._commands = commands
+        self._history, self._episodes = history, episodes
+        self._events, self._commands = events, commands
 
     async def publish_window(
         self,
@@ -71,133 +43,80 @@ class HistoryProjection:
         symbol: str,
         window: Window | Span,
         *,
-        seeds: Mapping[PosSide, PositionSeed],
+        seeds: Mapping[PosSide, hm.PositionSeed],
         ending: Mapping[PosSide, Decimal],
-        order_sources: Mapping[int, TradeSource] | None = None,
+        order_sources: Mapping[int, hm.TradeSource] | None = None,
         recorded_at: int | None = None,
         notify_eligible: bool = False,
-        delta: ImportDelta | None = None,
+        delta: hm.ImportDelta | None = None,
     ) -> tuple[StoredEpisode, ...]:
-        """Project one window, replaying from the durable boundary when present.
-
-        The first acceptance uses the caller seeds and anchors them as the
-        origin; later calls resume from the stored boundary seeds so a
-        rolling import window never mints a second identity for a known
-        episode. With the import ``delta`` a late change at or before the
-        proven cutoff rolls replay back to the accepted origin — and the
-        origin seeds are re-derived from the authoritative ending over all
-        retained fills, because the first inference may itself have missed
-        the late fact. Without a delta the call simply resumes after the
-        latest cutoff. Partial (open-start) projections publish with
-        ``partial_history`` quality instead of being refused.
-        """
+        """Project one window, resuming from durable boundaries or rolling back to origin."""
         if not symbol:
             raise ValueError("projection symbol required")
         latest = await self._episodes.load_boundary(scope, symbol)
         if latest is None:
-            return await self.publish_projection(
-                scope,
-                symbol,
-                replay_start_ms=window.start,
-                cutoff_ms=window.end,
-                seeds=dict(seeds),
-                ending=ending,
-                coverage_revision=await self._history.facts_revision(scope, symbol),
-                boundary_version=None,
-                origin=(window.start, dict(seeds)),
-                order_sources=order_sources,
-                recorded_at=recorded_at,
-                notify_eligible=notify_eligible,
+            rstart, rseeds = window.start, dict(seeds)
+            rev = await self._history.facts_revision(scope, symbol)
+            bver: int | None = None
+            corr: tuple[int, dict[PosSide, hm.PositionSeed]] | None = (window.start, dict(seeds))
+        else:
+            origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
+            rev, dirty_from = await self._history.projection_state(scope, symbol)
+            eff = (
+                hm.ImportDelta(0, None, False, None, None, rev, dirty_from)
+                if delta is None
+                else replace(delta, facts_revision=rev, dirty_from_ms=dirty_from)
             )
-        origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
-        current_revision, dirty_from = await self._history.projection_state(scope, symbol)
-        effective_delta = (
-            ImportDelta(
-                inserted_count=0,
-                changed_from_ms=None,
-                coverage_changed=False,
-                coverage_changed_from_ms=None,
-                verified_through_ms=None,
-                facts_revision=current_revision,
-                dirty_from_ms=dirty_from,
+            dec = choose_replay_range(
+                latest=latest, origin=origin, delta=eff, fallback_start_ms=window.start
             )
-            if delta is None
-            else replace(delta, facts_revision=current_revision, dirty_from_ms=dirty_from)
-        )
-        decision = choose_replay_range(
-            latest=latest, origin=origin, delta=effective_delta, fallback_start_ms=window.start
-        )
-        if decision.from_origin and origin is None:
-            raise HistoryReconciliationError("open/corrected replay requires an accepted origin")
-        replay_start = decision.start_ms
-        correction: tuple[int, dict[PosSide, PositionSeed]] | None = None
-        if decision.from_origin and decision.refresh_origin_seed and origin is not None:
-            # The first inference may have missed this late fact, so walk
-            # the authoritative ending back over everything retained.
-            correction = (
-                origin.cutoff_ms,
-                await self._derived_seeds(
-                    scope, symbol, origin.cutoff_ms, window, ending, origin.seed_map()
-                ),
-            )
-        elif set(ending) != set(latest.seed_map()):
-            # Position-mode switch (HEDGE <-> ONE_WAY): the stored boundary
-            # describes the retired book, so resuming after its cutoff would
-            # drop every fill of the book the authoritative snapshot now
-            # reports — and still advance the boundary and consume the dirty
-            # range. Replay the new book from the accepted origin with seeds
-            # walked back over the retained stream, and re-anchor the origin
-            # there: the retired book keeps its published episodes untouched.
-            switch_start = origin.cutoff_ms if origin is not None else window.start
-            correction = (
-                switch_start,
-                await self._derived_seeds(
-                    scope,
+            if dec.from_origin and origin is None:
+                raise reconcile.HistoryReconciliationError(
+                    "open/corrected replay requires an accepted origin"
+                )
+            rstart, bver, corr, lseeds = dec.start_ms, latest.version, None, latest.seed_map()
+            refresh = dec.from_origin and dec.refresh_origin_seed and origin is not None
+            if refresh or set(ending) != set(lseeds):
+                rstart = origin.cutoff_ms if origin is not None else window.start
+                anchors = origin.seed_map() if origin is not None else dict(seeds)
+                refs = {k: s.public_ref for k, s in anchors.items() if s.public_ref is not None}
+                r_fills = await self._history.fills(scope, symbol, Span(rstart, window.end))
+                derived = derive_starting_seeds(
                     symbol,
-                    switch_start,
-                    window,
                     ending,
-                    origin.seed_map() if origin is not None else dict(seeds),
-                ),
-            )
-            replay_start = switch_start
-        if replay_start > window.end:
-            # The proven frontier already covers the requested range: there is
-            # nothing new to project, so return what the range already shows.
-            # At the exact frontier the ending snapshot must still agree with
-            # the proven seeds; a contradiction fails instead of passing.
-            if window.end == latest.cutoff_ms and (
-                set(ending) != set(latest.seed_map())
-                or any(ending[leg] != seed.quantity for leg, seed in latest.seed_map().items())
-            ):
-                raise HistoryReconciliationError("stored projection disagrees with ending snapshot")
-            return tuple(await self._episodes.list_range(scope, symbol, window.start, window.end))
-        seeds_for_replay = (
-            dict(correction[1])
-            if correction is not None
-            else origin.seed_map()
-            if decision.from_origin and origin is not None
-            else latest.seed_map()
-        )
+                    r_fills,
+                    placeholder_ref=lambda leg: refs.get(leg, f"seed:{rstart}:{leg.value}"),
+                )
+                corr = (rstart, derived)
+            if rstart > window.end:
+                if window.end == latest.cutoff_ms and (
+                    set(ending) != set(lseeds)
+                    or any(ending[leg] != s.quantity for leg, s in lseeds.items())
+                ):
+                    raise reconcile.HistoryReconciliationError(
+                        "stored projection disagrees with ending snapshot"
+                    )
+                return tuple(
+                    await self._episodes.list_range(scope, symbol, window.start, window.end)
+                )
+            base_seeds = origin.seed_map() if dec.from_origin and origin is not None else lseeds
+            rseeds = dict(corr[1]) if corr is not None else base_seeds
         saved = await self.publish_projection(
             scope,
             symbol,
-            replay_start_ms=replay_start,
+            replay_start_ms=rstart,
             cutoff_ms=window.end,
-            seeds=seeds_for_replay,
+            seeds=rseeds,
             ending=ending,
-            coverage_revision=current_revision,
-            boundary_version=latest.version,
-            origin=correction,
+            coverage_revision=rev,
+            boundary_version=bver,
+            origin=corr,
             order_sources=order_sources,
             recorded_at=recorded_at,
             notify_eligible=notify_eligible,
         )
-        if saved:
+        if saved or latest is None:
             return saved
-        # The replay grew the proven frontier but projected nothing new (no
-        # fills in the added range): report what the requested window
-        # already shows instead of an empty publication.
         return tuple(await self._episodes.list_range(scope, symbol, window.start, window.end))
 
     async def publish_projection(
@@ -207,52 +126,41 @@ class HistoryProjection:
         *,
         replay_start_ms: int,
         cutoff_ms: int,
-        seeds: Mapping[PosSide, PositionSeed],
+        seeds: Mapping[PosSide, hm.PositionSeed],
         ending: Mapping[PosSide, Decimal],
         coverage_revision: int,
         boundary_version: int | None,
-        origin: tuple[int, dict[PosSide, PositionSeed]] | None,
-        order_sources: Mapping[int, TradeSource] | None = None,
+        origin: tuple[int, dict[PosSide, hm.PositionSeed]] | None,
+        order_sources: Mapping[int, hm.TradeSource] | None = None,
         recorded_at: int | None = None,
         notify_eligible: bool = False,
         silent_refs: frozenset[str] = frozenset(),
         now_ms: int | None = None,
     ) -> tuple[StoredEpisode, ...]:
-        """Project ``[replay_start_ms, cutoff_ms]`` and commit one publication."""
+        """Project [replay_start_ms, cutoff_ms] and commit one atomic publication."""
         if not symbol:
             raise ValueError("projection symbol required")
         if type(replay_start_ms) is not int or type(cutoff_ms) is not int:
             raise ValueError("projection range must be integer times")
         if replay_start_ms < 0 or cutoff_ms < replay_start_ms:
             raise ValueError("projection range must be ordered")
-        replay = Span(replay_start_ms, cutoff_ms)
-        for leg, seed in seeds.items():
-            if seed.public_ref is not None:
-                ref = await self._episodes.resolve_ref(scope, symbol, leg, seed.public_ref)
-                if ref != seed.public_ref:
-                    seeds = dict(seeds)
-                    seeds[leg] = replace(seed, public_ref=ref)
-        windows = await self._history.windows(scope, "fills", symbol)
-        relevant = [
-            row
-            for row in windows
-            if row["start_ms"] <= replay.end and row["end_ms"] >= replay.start
-        ]
-        if any(row["state"] != "complete" for row in relevant):
-            raise HistoryReconciliationError("import window is still incomplete")
-        require_coverage(replay, [(row["start_ms"], row["end_ms"]) for row in relevant])
+        replay, seeds_d = Span(replay_start_ms, cutoff_ms), dict(seeds)
+        for leg, s in list(seeds_d.items()):
+            if s.public_ref is not None:
+                ref = await self._episodes.resolve_ref(scope, symbol, leg, s.public_ref)
+                if ref != s.public_ref:
+                    seeds_d[leg] = replace(s, public_ref=ref)
+        wins = await self._history.windows(scope, "fills", symbol)
+        rel = [r for r in wins if r["start_ms"] <= replay.end and r["end_ms"] >= replay.start]
+        if any(r["state"] != "complete" for r in rel):
+            raise reconcile.HistoryReconciliationError("import window is still incomplete")
+        reconcile.require_coverage(replay, [(r["start_ms"], r["end_ms"]) for r in rel])
         fills = await self._history.fills(scope, symbol, replay)
-        book = [fill for fill in fills if fill.position_side in seeds]
+        # Aster's fill stream interleaves position-mode eras; project only the active book.
+        book = [f for f in fills if f.position_side in seeds_d]
         if len(book) != len(fills):
-            # One exchange fill stream carries every position-mode era, so the
-            # retained range can hold a second book whose legs this boundary
-            # does not describe. Only the authoritative book's fills replay
-            # against its seeds; the other book is neither rewritten nor
-            # guessed at, and a book that cannot close inside its own legs
-            # still fails the reconciliation below.
             log.info(
-                "history projection keeps out %d fill(s) of another position-mode "
-                "book account_id=%s symbol=%s",
+                "history projection skipped %d other-book fill(s) account_id=%s symbol=%s",
                 len(fills) - len(book),
                 scope.account_id,
                 symbol,
@@ -260,243 +168,133 @@ class HistoryProjection:
             fills = book
         if order_sources is None:
             order_sources = await self._history.proven_order_sources(scope, symbol)
-        projection = project_with_transitions(
+        proj = project_with_transitions(
             fills,
             symbol=symbol,
-            seeds=seeds,
+            seeds=seeds_d,
             order_sources=order_sources,
-            reference=lambda fill, direction: f"fill:{fill.trade_id}:{direction}",
+            reference=lambda f, d: f"fill:{f.trade_id}:{d}",
         )
-        require_ending_quantities(projection.episodes, ending)
-        seed_refs = {seed.public_ref for seed in seeds.values() if seed.public_ref is not None}
-        resolved = []
-        revisions = {}
-        previous: dict[str, Episode] = {}
-        for episode in projection.episodes:
-            ref = episode.public_ref
+        reconcile.require_ending_quantities(proj.episodes, ending)
+        seed_refs = {s.public_ref for s in seeds_d.values() if s.public_ref is not None}
+        resolved: list[hm.Episode] = []
+        revs: dict[str, int] = {}
+        prev: dict[str, hm.Episode] = {}
+        for ep in proj.episodes:
+            ref = ep.public_ref
             if ref not in seed_refs:
-                ref = await self._episodes.reserve_ref(scope, symbol, episode.position_side, ref)
+                ref = await self._episodes.reserve_ref(scope, symbol, ep.position_side, ref)
             stored = await self._episodes.get(scope, ref)
             if stored is not None:
-                ref = stored.episode.public_ref
-                previous[ref] = stored.episode
-            revisions[ref] = stored.revision if stored else 0
-            resolved.append(replace(episode, public_ref=ref))
-        anchors = {
-            projected.public_ref: stored.public_ref
-            for projected, stored in zip(projection.episodes, resolved, strict=True)
-        }
-        result = ProjectionResult(
-            episodes=tuple(resolved),
-            transitions=tuple(
-                replace(transition, ref=anchors[transition.ref])
-                for transition in projection.transitions
-            ),
+                ref = prev_ep = stored.episode.public_ref
+                prev[prev_ep] = stored.episode
+            revs[ref] = stored.revision if stored else 0
+            resolved.append(replace(ep, public_ref=ref))
+        anchors = {p.public_ref: r.public_ref for p, r in zip(proj.episodes, resolved, strict=True)}
+        res_proj = hm.ProjectionResult(
+            tuple(resolved), tuple(replace(t, ref=anchors[t.ref]) for t in proj.transitions)
         )
-        # Only the book this replay produces can be superseded or continued by
-        # it: episodes of another position-mode era inside the range belong to
-        # a book that is neither rewritten nor guessed at.
+        listed = await self._episodes.list_range(scope, symbol, replay_start_ms, cutoff_ms)
         affected = {
-            stored.episode.public_ref: stored.episode
-            for stored in await self._episodes.list_range(scope, symbol, replay_start_ms, cutoff_ms)
-            if stored.episode.position_side in seeds
+            s.episode.public_ref: s.episode for s in listed if s.episode.position_side in seeds_d
         }
-        resolutions = self._corrections(scope, symbol, resolved, affected)
-        # A correction continues an already announced episode under its
-        # surviving ref: repeat corrections create no new aliases or events.
-        quiet = set(silent_refs)
-        for resolution in resolutions:
-            if resolution.kind in ("alias", "merge"):
-                quiet.update(resolution.targets)
-        drafts = []
+        resolutions = self._corrections(resolved, affected)
+        quiet = set(silent_refs) | {
+            t for r in resolutions if r.kind in ("alias", "merge") for t in r.targets
+        }
+        drafts: list[EventDraft] = []
         if self._events is not None:
             if recorded_at is None:
                 raise ValueError("event emission requires recorded_at")
-            fills_by_id = {fill.trade_id: fill for fill in fills}
-            refs = [episode.public_ref for episode in resolved]
-            existing = await self._existing_events(scope, refs)
-            drafts = [
-                draft
-                for draft in episode_events(
-                    previous,
-                    result,
-                    fills_by_id,
-                    existing,
-                    account_id=scope.account_id,
-                    environment=scope.environment,
-                    notify_eligible=notify_eligible,
-                    recorded_at=recorded_at,
-                )
-                # Alias/merge continuations under a surviving ref stay quiet:
-                # no repeat events and no correction for an already announced
-                # episode; the lineage resolution records the rename.
-                if draft.trade_ref not in quiet
-            ]
+            existing: list[StoredEvent] = []
+            for ref in dict.fromkeys(ep.public_ref for ep in resolved):
+                after = 0
+                while page := await self._events.list_by_trade(
+                    scope, ref, after_seq=after, limit=200
+                ):
+                    existing.extend(page)
+                    if len(page) < 200:
+                        break
+                    after = page[-1].seq
+            raw = episode_events(
+                prev,
+                res_proj,
+                {f.trade_id: f for f in fills},
+                existing,
+                account_id=scope.account_id,
+                environment=scope.environment,
+                notify_eligible=notify_eligible,
+                recorded_at=recorded_at,
+            )
             if self._commands is not None:
-                baseline, facts = await load_protection_facts(
+                base, facts = await load_protection_facts(
                     self._history, self._commands, scope, symbol, replay.start, replay.end
                 )
-                drafts.extend(
-                    draft
-                    for draft in protection_events(
+                raw.extend(
+                    protection_events(
                         symbol,
-                        baseline,
+                        base,
                         facts,
                         recorded_at=recorded_at,
                         notify_eligible=notify_eligible,
                     )
-                    if draft.trade_ref not in quiet
                 )
-        open_refs = {
-            episode.position_side: episode.public_ref
-            for episode in resolved
-            if episode.closed_at is None
-        }
-        end_seeds = {
-            leg: PositionSeed(qty, open_refs.get(leg) if qty != 0 else None)
-            for leg, qty in ending.items()
-        }
-        boundary = ProjectionBoundary(
-            account_id=scope.account_id,
-            environment=scope.environment,
-            symbol=symbol,
-            cutoff_ms=cutoff_ms,
-            mode="partial" if any(qty != 0 for qty in ending.values()) else "settled",
-            seeds=tuple(end_seeds.items()),
-            coverage_revision=coverage_revision,
-            version=(1 if boundary_version is None else boundary_version + 1),
+            drafts = [d for d in raw if d.trade_ref not in quiet]
+        open_refs = {ep.position_side: ep.public_ref for ep in resolved if ep.closed_at is None}
+        end_seeds = tuple(
+            (leg, hm.PositionSeed(q, open_refs.get(leg) if q != 0 else None))
+            for leg, q in ending.items()
+        )
+        mode = "partial" if any(q != 0 for q in ending.values()) else "settled"
+        ver = 1 if boundary_version is None else boundary_version + 1
+        aid, env = scope.account_id, scope.environment
+        boundary = hm.ProjectionBoundary(
+            aid, env, symbol, cutoff_ms, mode, end_seeds, coverage_revision, ver
         )
         stamp = recorded_at if recorded_at is not None else now_ms
+        o_seeds, o_start = (
+            (tuple(origin[1].items()), origin[0]) if origin is not None else (None, None)
+        )
         saved = await self._episodes.publish(
             scope,
             symbol,
             resolved,
-            revisions,
+            revs,
             events=drafts,
             resolutions=resolutions,
             boundary=boundary,
-            origin_seeds=tuple(origin[1].items()) if origin is not None else None,
-            origin_start_ms=origin[0] if origin is not None else None,
+            origin_seeds=o_seeds,
+            origin_start_ms=o_start,
             now_ms=cutoff_ms if stamp is None else stamp,
             expected_facts_revision=coverage_revision,
             consume_dirty_through_ms=cutoff_ms,
         )
         if saved or boundary_version is None:
             return saved
-        # The replay grew the proven frontier but projected nothing new
-        # (no fills in the added range): report what the replayed range
-        # already shows instead of an empty publication.
         return tuple(await self._episodes.list_range(scope, symbol, replay_start_ms, cutoff_ms))
 
-    async def _derived_seeds(
-        self,
-        scope: HistoryScope,
-        symbol: str,
-        start_ms: int,
-        window: Window | Span,
-        ending: Mapping[PosSide, Decimal],
-        anchors: Mapping[PosSide, PositionSeed],
-    ) -> dict[PosSide, PositionSeed]:
-        """Walk the authoritative ending back over the retained fills.
-
-        Used whenever the accepted boundary stops describing the book the
-        ending reports (a late fact, or a position-mode switch): the replay
-        then restarts with seeds inferred from the authoritative snapshot.
-        Legs that already hold a stable placeholder ref keep it, so a
-        repeated correction supplements the same public link.
-        """
-        refs = {
-            leg: seed.public_ref for leg, seed in anchors.items() if seed.public_ref is not None
-        }
-        replay_fills = await self._history.fills(scope, symbol, Span(start_ms, window.end))
-        return derive_starting_seeds(
-            symbol,
-            ending,
-            replay_fills,
-            placeholder_ref=lambda leg: refs.get(leg, f"seed:{start_ms}:{leg.value}"),
-        )
-
-    async def _existing_events(
-        self, scope: HistoryScope, trade_refs: Sequence[str]
-    ) -> list[StoredEvent]:
-        """Stored rows for resolved trades, all pages, oldest first.
-
-        Detection input for the transition event builder: modern
-        ``hist1:fill:`` rows prove a transition already published, legacy
-        ``evt:*`` rows mark superseded lineage to link. Paged on the
-        per-trade index so large episodes never truncate the check.
-        """
-        assert self._events is not None
-        rows: list[StoredEvent] = []
-        seen: set[str] = set()
-        for trade_ref in trade_refs:
-            if trade_ref in seen:
-                continue
-            seen.add(trade_ref)
-            after_seq = 0
-            while True:
-                page = await self._events.list_by_trade(
-                    scope, trade_ref, after_seq=after_seq, limit=200
-                )
-                rows.extend(page)
-                if len(page) < 200:
-                    break
-                after_seq = page[-1].seq
-        return rows
-
     def _corrections(
-        self,
-        scope: HistoryScope,
-        symbol: str,
-        resolved: Sequence[Episode],
-        previous: Mapping[str, Episode],
-    ) -> list[TradeResolutionDTO]:
-        """Alias superseded stored refs onto matching fresh episodes.
-
-        A stored episode overlapping the replay that the new projection no
-        longer produces is a stale duplicate: when its entry fills reappear
-        under a surviving ref it becomes an alias (same revision chain
-        continues there); otherwise it is recorded as a split for review and
-        left untouched. Repeat corrections resolve identically and create no
-        new aliases.
-        """
-        del scope, symbol
-        fresh_refs = {episode.public_ref for episode in resolved}
+        self, resolved: Sequence[hm.Episode], previous: Mapping[str, hm.Episode]
+    ) -> list[hm.TradeResolutionDTO]:
+        fresh = {ep.public_ref for ep in resolved}
         entry_of: dict[str, set[int]] = {}
-        for episode in resolved:
-            entry_of.setdefault(episode.public_ref, set()).update(
-                alloc.trade_id for alloc in episode.allocations if alloc.role == "entry"
+        for ep in resolved:
+            entry_of.setdefault(ep.public_ref, set()).update(
+                a.trade_id for a in ep.allocations if a.role == "entry"
             )
-        resolutions = []
+        out: list[hm.TradeResolutionDTO] = []
         for ref, old in previous.items():
-            if ref in fresh_refs:
+            if ref in fresh:
                 continue
-            old_entries = {alloc.trade_id for alloc in old.allocations if alloc.role == "entry"}
-            match = next(
-                (fresh for fresh, entries in entry_of.items() if old_entries & entries),
-                None,
+            old_e = {a.trade_id for a in old.allocations if a.role == "entry"}
+            match = next((f for f, es in entry_of.items() if old_e & es), None)
+            res = (
+                ("alias", (match,), "replay correction: entry fills continue under surviving ref")
+                if match is not None
+                else ("split", (), "replay correction: no surviving episode continues this ref")
             )
-            if match is not None:
-                resolutions.append(
-                    TradeResolutionDTO(
-                        ref=ref,
-                        kind="alias",
-                        targets=(match,),
-                        reason="replay correction: entry fills continue under surviving ref",
-                        revision=0,
-                    )
-                )
-            else:
-                resolutions.append(
-                    TradeResolutionDTO(
-                        ref=ref,
-                        kind="split",
-                        targets=(),
-                        reason="replay correction: no surviving episode continues this ref",
-                        revision=0,
-                    )
-                )
-        return resolutions
+            out.append(hm.TradeResolutionDTO(ref, *res, 0))
+        return out
 
     async def rebuild_scope(
         self,
@@ -505,25 +303,19 @@ class HistoryProjection:
         *,
         ending: Mapping[PosSide, Decimal],
         recorded_at: int,
-        order_sources: Mapping[int, TradeSource] | None = None,
+        order_sources: Mapping[int, hm.TradeSource] | None = None,
     ) -> tuple[StoredEpisode, ...]:
-        """Managed replay from saved facts; silent for push.
-
-        Reprojects everything from the accepted origin over retained fills,
-        corrects superseded duplicates via resolutions, and emits events only
-        for brand-new refs. Never deletes fills, cashflows or the journal.
-        """
+        """Managed silent replay from accepted origin over retained fills."""
         origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
         if origin is None:
-            raise HistoryReconciliationError("rebuild requires an accepted origin")
+            raise reconcile.HistoryReconciliationError("rebuild requires an accepted origin")
         latest = await self._episodes.load_boundary(scope, symbol)
-        cutoff = latest.cutoff_ms if latest is not None else origin.cutoff_ms
         stored = await self._episodes.list_symbol(scope, symbol)
-        fresh = await self.publish_projection(
+        return await self.publish_projection(
             scope,
             symbol,
             replay_start_ms=origin.cutoff_ms,
-            cutoff_ms=cutoff,
+            cutoff_ms=latest.cutoff_ms if latest is not None else origin.cutoff_ms,
             seeds=origin.seed_map(),
             ending=ending,
             coverage_revision=await self._history.facts_revision(scope, symbol),
@@ -535,18 +327,15 @@ class HistoryProjection:
             silent_refs=frozenset(ep.episode.public_ref for ep in stored),
             now_ms=recorded_at,
         )
-        return fresh
 
     async def plan_replay(
-        self,
-        scope: HistoryScope,
-        symbol: str,
-        delta: ImportDelta,
-        fallback_start_ms: int,
-    ) -> ReplayDecision:
-        """Pure replay start from durable boundaries and one import delta."""
-        latest = await self._episodes.load_boundary(scope, symbol)
-        origin = await self._episodes.load_boundary(scope, symbol, kind="origin")
+        self, scope: HistoryScope, symbol: str, delta: hm.ImportDelta, fallback_start_ms: int
+    ) -> hm.ReplayDecision:
+        """Plan replay start from durable boundaries and one import delta."""
+        load = self._episodes.load_boundary
         return choose_replay_range(
-            latest=latest, origin=origin, delta=delta, fallback_start_ms=fallback_start_ms
+            latest=await load(scope, symbol),
+            origin=await load(scope, symbol, kind="origin"),
+            delta=delta,
+            fallback_start_ms=fallback_start_ms,
         )

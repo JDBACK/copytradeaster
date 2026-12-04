@@ -13,14 +13,11 @@ NotificationCallback = Callable[[NotificationEvent], Awaitable[None]]
 
 @runtime_checkable
 class Notifier(Protocol):
-    async def emit(self, event: NotificationEvent) -> None:
-        """Accept an event without waiting for Telegram delivery."""
+    async def emit(self, event: NotificationEvent) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class CallableNotifier:
-    """Adapt an async callable into the structured notifier port."""
-
     callback: NotificationCallback
 
     async def emit(self, event: NotificationEvent) -> None:

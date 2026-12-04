@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react'
-import type { LiveHealth } from '../live'
 import { liveStatusAge, liveStatusVerdict } from '../liveStatus'
 import type { MiniAppResources } from '../resources'
 import { useLiveSnapshot } from '../useResource'
@@ -18,20 +17,12 @@ export function LiveStatus({ resources }: { resources: MiniAppResources }) {
     }
   }, [snapshot.health])
 
-  const health: LiveHealth = snapshot.health
-  // The rail exists for exactly one situation: the numbers on screen stopped
-  // moving. Only the stale verdict (the channel has been silent past its
-  // deadline) is worth the user's attention, and then it carries the age and no button.
-  if (health !== 'stale') return null
+  if (snapshot.health !== 'stale') return null
   return (
-    <div className={`live-status live-status-${health}`}>
+    <div className="live-status live-status-stale">
       <span className="live-status-dot" aria-hidden />
-      <span role="status" aria-live="polite">
-        {liveStatusVerdict(snapshot)}
-      </span>
-      <span className="live-status-age">
-        {liveStatusAge(snapshot, now || snapshot.lastUpdatedAt)}
-      </span>
+      <span role="status" aria-live="polite">{liveStatusVerdict(snapshot)}</span>
+      <span className="live-status-age">{liveStatusAge(snapshot, now || snapshot.lastUpdatedAt)}</span>
     </div>
   )
 }

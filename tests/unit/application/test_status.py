@@ -1,12 +1,4 @@
-"""P2.5 System Status application regression tests.
-
-Covers the authoritative read-only slice over ``UserApplicationService``:
-fresh/stale/blocked verdicts, the stale snapshot lifecycle (no minted
-timestamps, preserved positions), signed permission evidence handling, and
-the exact precedence blocked → degraded → stale → ready.  Uses the real
-SQLite repositories with a small controllable runtime fake — no new test
-framework.
-"""
+"""P2.5 System Status application regression tests."""
 
 from __future__ import annotations
 
@@ -14,21 +6,11 @@ import json
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from copytradeaster.application.models import (
-    AsterState,
-    AuthorizationError,
-    CopyState,
-    PermissionsState,
-    ServiceUnavailableError,
-    StatusReason,
-    StatusRemediation,
-    StatusState,
-)
+from copytradeaster.application import models as m
 from copytradeaster.application.service import UserApplicationService
 from copytradeaster.aster.trading_api import AsterError, RateLimitError
 from copytradeaster.domain.models import RiskPolicy
@@ -40,431 +22,267 @@ from copytradeaster.storage.repositories import (
     SettingsRepo,
     TelegramUserRepo,
 )
+from tests.support import FakeCredentials, make_agent_validation
 
 NOW = datetime(2026, 8, 23, 12, 0, tzinfo=UTC)
-USER_ADDRESS = "0x1111111111111111111111111111111111111111"
-SIGNER_ADDRESS = "0x2222222222222222222222222222222222222222"
+USER_ADDR, SIGNER_ADDR = "0x" + "11" * 20, "0x" + "22" * 20
+S, A, P, R, M = (
+    m.StatusState,
+    m.AsterState,
+    m.PermissionsState,
+    m.StatusReason,
+    m.StatusRemediation,
+)
 
 
-def _valid_record() -> AgentValidation:
-    return AgentValidation(
-        signer_address=SIGNER_ADDRESS,
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at=NOW.isoformat(),
-    )
+def _val(**ov: Any) -> AgentValidation:
+    base: dict[str, Any] = {
+        "signer": SIGNER_ADDR,
+        "expired_ms": 2_000_000_000_000,
+        "ip_whitelist": "127.0.0.1/32",
+        "checked_at": NOW.isoformat(),
+    }
+    res = make_agent_validation(**(base | ov))
+    assert isinstance(res, AgentValidation)
+    return res
 
 
-class FakeStatusCredentials:
-    def identity(self, account_id: str):
-        del account_id
-        return SimpleNamespace(signer=SIGNER_ADDRESS)
+def _chk(
+    dto: m.StatusDTO, st: m.StatusState, reason: m.StatusReason, rem: Any = ..., **kw: Any
+) -> None:
+    assert dto.state is st and dto.reason is reason
+    if rem is not ...:
+        assert dto.remediation is rem
+    for k, v in kw.items():
+        assert getattr(dto, k) == v
 
 
 class FakeStatusRuntime:
-    """Controllable snapshot/permission evidence for status tests."""
-
-    def __init__(self, db: Database):
-        self.db = db
-        self.testnet = True
-        self.ready = True
+    def __init__(self, db: Database) -> None:
+        self.db, self.testnet, self.ready = db, True, True
         self.settings = SettingsRepo(db)
-        self.credentials = FakeStatusCredentials()
+        self.credentials = FakeCredentials(default_signer=SIGNER_ADDR)
         self.registered = {"tg-7"}
-        self.cached: tuple | None = ({"positions": {}, "open_orders": []}, NOW)
-        self.refreshed: tuple | None = ({"positions": {}, "open_orders": []}, NOW)
+        empty: tuple[dict[str, Any], datetime] = ({"positions": {}, "open_orders": []}, NOW)
+        self.cached: tuple[dict[str, Any], datetime] | None = empty
+        self.refreshed: tuple[dict[str, Any], datetime] | None = empty
         self.refresh_error: Exception | None = None
-        self.permission_record: AgentValidation | None = _valid_record()
+        self.permission_record: AgentValidation | None = _val()
         self.permission_error: Exception | None = None
-        self.override_allowed = False
-        self.permission_refresh_calls = 0
+        self.override_allowed, self.permission_refresh_calls = False, 0
         self.snapshot_calls: list[str] = []
 
-    async def cached_snapshot(self, account_id: str):
-        self.snapshot_calls.append(f"cached:{account_id}")
+    async def cached_snapshot(self, aid: str) -> Any:
+        self.snapshot_calls.append(f"cached:{aid}")
         return self.cached
 
-    async def refresh_snapshot(self, account_id: str):
-        self.snapshot_calls.append(f"refresh:{account_id}")
+    async def refresh_snapshot(self, aid: str) -> Any:
+        self.snapshot_calls.append(f"refresh:{aid}")
         if self.refresh_error is not None:
             raise self.refresh_error
         return self.refreshed
 
-    async def is_account_registered(self, account_id: str):
-        return account_id in self.registered
+    async def is_account_registered(self, aid: str) -> bool:
+        return aid in self.registered
 
-    async def refresh_agent_permission(self, account_id: str):
-        del account_id
+    async def refresh_agent_permission(self, _aid: str) -> AgentValidation:
         self.permission_refresh_calls += 1
         if self.permission_error is not None:
             raise self.permission_error
         assert self.permission_record is not None
         return self.permission_record
 
-    async def permission_override_allowed(self, account_id: str):
-        del account_id
+    async def permission_override_allowed(self, _aid: str) -> bool:
         return self.override_allowed
 
 
 @pytest.fixture
-async def status_env(tmp_path: Path):
-    db = Database(tmp_path / "status.sqlite3")
-    await db.connect()
-    await db.migrate()
-    await AccountRepo(db).upsert("tg-7", "follower", "tg-7", USER_ADDRESS)
+async def status_env(db: Database):
+    await AccountRepo(db).upsert("tg-7", "follower", "tg-7", USER_ADDR)
     await TelegramUserRepo(db).upsert(7, 700, account_id="tg-7")
     await TelegramUserRepo(db).upsert(8, 800)
-    await SettingsRepo(db).upsert_policy(
-        RiskPolicy(
-            risk_percent=Decimal("0.01"),
-            max_leverage=3,
-            max_entry_deviation_pct=Decimal("0.02"),
-            enabled=True,
-            allow_new_entries=False,
-        ),
-        "tg-7",
-    )
     settings = SettingsRepo(db)
-    await settings.set_flag("ready", "true")
-    await settings.set_flag("allow_new_entries", "true")
-    runtime = FakeStatusRuntime(db)
-    service = UserApplicationService(
-        runtime,  # type: ignore[arg-type]
-        admin_ids=[100],
-        clock=lambda: NOW,
+    pol = RiskPolicy(Decimal("0.01"), 3, Decimal("0.02"), enabled=True, allow_new_entries=False)
+    await settings.upsert_policy(pol, "tg-7")
+    await settings.set_flags({"ready": "true", "allow_new_entries": "true"})
+    rt: Any = FakeStatusRuntime(db)
+    return db, rt, UserApplicationService(rt, admin_ids=[100], clock=lambda: NOW)
+
+
+async def _seed_val(db: Database, checked_at: datetime) -> None:
+    await AgentValidationRepo(db).upsert("tg-7", validation=_val(checked_at=checked_at.isoformat()))
+
+
+def _pos(n: int) -> dict[str, Any]:
+    return {"positions": {f"key-{i}": {"qty": "1"} for i in range(n)}, "open_orders": []}
+
+
+async def test_fresh_status_is_ready(status_env) -> None:
+    _, rt, svc = status_env
+    dto = await svc.status(7, refresh=True)
+    _chk(
+        dto,
+        S.READY,
+        R.NONE,
+        None,
+        copy_state=m.CopyState.PAUSED,
+        aster_state=A.OK,
+        permissions_state=P.VALID,
     )
-    yield db, runtime, service
-    await db.close()
-
-
-async def _seed_validation(db: Database, checked_at: datetime) -> None:
-    await AgentValidationRepo(db).upsert(
-        "tg-7",
-        signer_address=SIGNER_ADDRESS,
-        can_read=True,
-        can_perp_trade=True,
-        can_withdraw=False,
-        expired_ms=2_000_000_000_000,
-        ip_whitelist="127.0.0.1/32",
-        status="VALID",
-        checked_at=checked_at.isoformat(),
+    assert dto.system_state.value == "ready" and dto.positions_count == 0
+    assert (
+        dto.account_masked
+        and USER_ADDR not in dto.account_masked
+        and dto.signer_masked == "0x2222…2222"
     )
+    assert dto.snapshot_captured_at == NOW and dto.last_check_at == NOW and dto.age_seconds == 0
+    assert rt.permission_refresh_calls == 1
 
 
-def _positions(count: int) -> dict:
-    return {
-        "positions": {f"key-{i}": {"qty": "1"} for i in range(count)},
-        "open_orders": [],
-    }
+async def test_refresh_false_is_cheap_cached_read(status_env) -> None:
+    db, rt, svc = status_env
+    await _seed_val(db, NOW - timedelta(seconds=10))
+    dto = await svc.status(7, refresh=False)
+    _chk(dto, S.READY, R.NONE, aster_state=A.OK, permissions_state=P.VALID)
+    assert rt.permission_refresh_calls == 0
+    assert any(c.startswith("cached:") for c in rt.snapshot_calls)
+    assert not any(c.startswith("refresh:") for c in rt.snapshot_calls)
 
 
-async def test_fresh_status_is_ready(status_env):
-    _, runtime, service = status_env
-    dto = await service.status(7, refresh=True)
-
-    assert dto.state is StatusState.READY
-    assert dto.system_state.value == "ready"
-    assert dto.copy_state is CopyState.PAUSED
-    assert dto.aster_state is AsterState.OK
-    assert dto.permissions_state is PermissionsState.VALID
-    assert dto.reason is StatusReason.NONE
-    assert dto.remediation is None
-    assert dto.positions_count == 0
-    assert dto.account_masked and USER_ADDRESS not in dto.account_masked
-    assert dto.signer_masked == "0x2222…2222"
-    assert dto.snapshot_captured_at == NOW
-    assert dto.last_check_at == NOW
-    assert dto.age_seconds == 0
-    assert runtime.permission_refresh_calls == 1
-
-
-async def test_refresh_false_is_cheap_cached_read(status_env):
-    db, runtime, service = status_env
-    await _seed_validation(db, NOW - timedelta(seconds=10))
-
-    dto = await service.status(7, refresh=False)
-
-    assert dto.state is StatusState.READY
-    assert dto.aster_state is AsterState.OK
-    assert dto.permissions_state is PermissionsState.VALID
-    assert runtime.permission_refresh_calls == 0
-    assert not any(call.startswith("refresh:") for call in runtime.snapshot_calls)
-    assert any(call.startswith("cached:") for call in runtime.snapshot_calls)
-
-
-async def test_active_copy_matches_dashboard_and_stays_ready(status_env):
-    db, runtime, service = status_env
-    del runtime
+async def test_active_copy_matches_dashboard_and_stays_ready(status_env) -> None:
+    db, _, svc = status_env
     await SettingsRepo(db).patch_policy("tg-7", allow_new_entries=True)
-
-    dto = await service.status(7, refresh=True)
-    dashboard = await service.dashboard(7, refresh=True)
-
-    assert dto.copy_state is CopyState.ACTIVE
-    assert dto.copy_state is dashboard.copy_state
-    assert dto.state is StatusState.READY
+    dto, dash = await svc.status(7, refresh=True), await svc.dashboard(7, refresh=True)
+    assert dto.copy_state is m.CopyState.ACTIVE and dto.copy_state is dash.copy_state
+    assert dto.state is S.READY
 
 
-async def test_aster_failure_keeps_cached_snapshot_as_stale(status_env):
-    _, runtime, service = status_env
-    captured = NOW - timedelta(seconds=10)
-    runtime.cached = (_positions(2), captured)
-    runtime.refresh_error = RuntimeError("SECRET-BOOM-aster-is-down")
-
-    dto = await service.status(7, refresh=True)
-
-    assert dto.state is StatusState.STALE
-    assert dto.aster_state is AsterState.STALE
-    assert dto.reason is StatusReason.ASTER_UNAVAILABLE
-    assert dto.remediation is StatusRemediation.REFRESH
-    # The last useful snapshot survives with its ORIGINAL capture time.
-    assert dto.positions_count == 2
-    assert dto.snapshot_captured_at == captured
-    # Conservative last check follows the oldest mandatory evidence.
-    assert dto.last_check_at == captured
-    assert dto.age_seconds == 10
-    # Raw failure text never reaches the public contract.
-    body = json.dumps(asdict(dto), default=str)
-    assert "SECRET-BOOM" not in body
+async def test_aster_failure_keeps_cached_snapshot_as_stale(status_env) -> None:
+    _, rt, svc = status_env
+    cap = NOW - timedelta(seconds=10)
+    rt.cached, rt.refresh_error = (_pos(2), cap), RuntimeError("SECRET-BOOM-aster-is-down")
+    dto = await svc.status(7, refresh=True)
+    _chk(dto, S.STALE, R.ASTER_UNAVAILABLE, M.REFRESH, aster_state=A.STALE, positions_count=2)
+    assert dto.snapshot_captured_at == cap and dto.last_check_at == cap and dto.age_seconds == 10
+    assert "SECRET-BOOM" not in json.dumps(asdict(dto), default=str)
 
 
-async def test_expired_snapshot_ttl_is_stale(status_env):
-    db, runtime, service = status_env
-    await _seed_validation(db, NOW)
-    runtime.cached = (_positions(1), NOW - timedelta(seconds=120))
-
-    dto = await service.status(7, refresh=False)
-
-    assert dto.state is StatusState.STALE
-    assert dto.aster_state is AsterState.STALE
-    assert dto.reason is StatusReason.SNAPSHOT_STALE
-    assert dto.remediation is StatusRemediation.REFRESH
-    assert dto.positions_count == 1
+async def test_expired_snapshot_ttl_is_stale(status_env) -> None:
+    db, rt, svc = status_env
+    await _seed_val(db, NOW)
+    rt.cached = (_pos(1), NOW - timedelta(seconds=120))
+    dto = await svc.status(7, refresh=False)
+    _chk(dto, S.STALE, R.SNAPSHOT_STALE, M.REFRESH, aster_state=A.STALE, positions_count=1)
 
 
-async def test_missing_snapshot_is_never_ready(status_env):
-    _, runtime, service = status_env
-    runtime.cached = None
-    runtime.refreshed = None
-
-    dto = await service.status(7, refresh=True)
-
-    assert dto.state is StatusState.STALE
-    assert dto.aster_state is AsterState.UNKNOWN
-    assert dto.reason is StatusReason.SNAPSHOT_MISSING
-    assert dto.positions_count is None
+async def test_missing_snapshot_is_never_ready(status_env) -> None:
+    _, rt, svc = status_env
+    rt.cached = rt.refreshed = None
+    dto = await svc.status(7, refresh=True)
+    _chk(dto, S.STALE, R.SNAPSHOT_MISSING, aster_state=A.UNKNOWN, positions_count=None)
     assert dto.snapshot_captured_at is None
 
 
-async def test_transient_permission_failure_keeps_cached_snapshot_as_stale(status_env):
-    db, runtime, service = status_env
-    checked = NOW - timedelta(seconds=10)
-    await _seed_validation(db, checked)
-    runtime.permission_error = ServiceUnavailableError("signed read is down")
-
-    dto = await service.status(7, refresh=True)
-
-    assert dto.state is StatusState.STALE
-    assert dto.permissions_state is PermissionsState.STALE
-    assert dto.reason is StatusReason.PERMISSION_STALE
-    assert dto.remediation is StatusRemediation.REFRESH
-    # Last safe permission snapshot stays visible, but not as fresh proof.
-    assert dto.permissions.can_read is True
-    assert dto.permissions.can_withdraw is False
-
-
-async def test_rate_limit_permission_failure_is_stale_not_blocked(status_env):
-    """A 429/418 during the signed read is transient, not a rejection."""
-    db, runtime, service = status_env
-    checked = NOW - timedelta(seconds=10)
-    await _seed_validation(db, checked)
-    runtime.permission_error = RateLimitError(-1003, "rate limited", 429)
-
-    dto = await service.status(7, refresh=True)
-
-    assert dto.state is StatusState.STALE
-    assert dto.permissions_state is PermissionsState.STALE
-    assert dto.reason is StatusReason.PERMISSION_STALE
-    assert dto.remediation is StatusRemediation.REFRESH
-    # Last safe permission snapshot stays visible, but not as fresh proof.
-    assert dto.permissions.can_read is True
-    assert dto.permissions.can_withdraw is False
+@pytest.mark.parametrize(
+    ("exc", "forbidden"),
+    [
+        pytest.param(m.ServiceUnavailableError("signed read is down"), None, id="unavailable"),
+        pytest.param(RateLimitError(-1003, "rate limited", 429), None, id="rate_limit_429"),
+        pytest.param(AsterError(-1000, "boom", 503), "boom", id="http_503"),
+    ],
+)
+async def test_transient_permission_failure_keeps_cached_snapshot_as_stale(
+    status_env, exc: Exception, forbidden: str | None
+) -> None:
+    db, rt, svc = status_env
+    await _seed_val(db, NOW - timedelta(seconds=10))
+    rt.permission_error = exc
+    dto = await svc.status(7, refresh=True)
+    _chk(dto, S.STALE, R.PERMISSION_STALE, M.REFRESH, permissions_state=P.STALE)
+    assert dto.permissions.can_read is True and dto.permissions.can_withdraw is False
+    if forbidden is not None:
+        assert forbidden not in json.dumps(asdict(dto), default=str)
 
 
-async def test_http_5xx_permission_failure_is_stale_not_blocked(status_env):
-    """An HTTP 5xx during the signed read is transient, not a rejection."""
-    db, runtime, service = status_env
-    checked = NOW - timedelta(seconds=10)
-    await _seed_validation(db, checked)
-    runtime.permission_error = AsterError(-1000, "boom", 503)
-
-    dto = await service.status(7, refresh=True)
-
-    assert dto.state is StatusState.STALE
-    assert dto.permissions_state is PermissionsState.STALE
-    assert dto.reason is StatusReason.PERMISSION_STALE
-    assert dto.remediation is StatusRemediation.REFRESH
-    assert dto.permissions.can_read is True
-    assert dto.permissions.can_withdraw is False
-    body = json.dumps(asdict(dto), default=str)
-    assert "boom" not in body
-
-
-async def test_agent_not_found_permission_failure_is_blocked(status_env):
-    """-2015/-2016 means the Agent is gone: proven invalid, not transient."""
-    db, runtime, service = status_env
-    checked = NOW - timedelta(seconds=10)
-    await _seed_validation(db, checked)
+async def test_agent_not_found_permission_failure_is_blocked(status_env) -> None:
+    db, rt, svc = status_env
+    await _seed_val(db, NOW - timedelta(seconds=10))
     for code in (-2015, -2016):
-        runtime.permission_error = AsterError(code, "agent not found")
-
-        dto = await service.status(7, refresh=True)
-
-        assert dto.state is StatusState.BLOCKED
-        assert dto.permissions_state is PermissionsState.BLOCKED
-        assert dto.reason is StatusReason.PERMISSION_INVALID
-        assert dto.remediation is StatusRemediation.OPEN_BOT
+        rt.permission_error = AsterError(code, "agent not found")
+        dto = await svc.status(7, refresh=True)
+        _chk(dto, S.BLOCKED, R.PERMISSION_INVALID, M.OPEN_BOT, permissions_state=P.BLOCKED)
 
 
-async def test_permission_persistence_failure_is_stale_not_blocked(status_env):
-    """An upsert failure after a good signed read is infra, not rejection."""
+async def test_permission_persistence_failure_is_stale_not_blocked(status_env, monkeypatch) -> None:
+    db, _, svc = status_env
+    await _seed_val(db, NOW - timedelta(seconds=10))
 
-    class _FailingUpsertValidations:
-        def __init__(self, delegate):
-            self._delegate = delegate
+    async def fail_upsert(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("SECRET-BOOM-upsert-is-down")
 
-        def get(self, *args, **kwargs):
-            return self._delegate.get(*args, **kwargs)
+    monkeypatch.setattr(svc._validations, "upsert", fail_upsert)
+    dto = await svc.status(7, refresh=True)
+    _chk(dto, S.STALE, R.PERMISSION_STALE, M.REFRESH, permissions_state=P.STALE)
+    assert "SECRET-BOOM" not in json.dumps(asdict(dto), default=str)
 
-        async def upsert(self, *args, **kwargs):
-            raise RuntimeError("SECRET-BOOM-upsert-is-down")
 
-    db, runtime, service = status_env
-    checked = NOW - timedelta(seconds=10)
-    await _seed_validation(db, checked)
-    service._validations = _FailingUpsertValidations(service._validations)
+async def test_rejected_permission_refresh_is_blocked(status_env) -> None:
+    _, rt, svc = status_env
+    rt.permission_record = _val(can_read=False)
+    dto = await svc.status(7, refresh=True)
+    _chk(dto, S.BLOCKED, R.PERMISSION_INVALID, M.OPEN_BOT, permissions_state=P.BLOCKED)
 
-    dto = await service.status(7, refresh=True)
 
-    assert dto.state is StatusState.STALE
-    assert dto.permissions_state is PermissionsState.STALE
-    assert dto.reason is StatusReason.PERMISSION_STALE
-    assert dto.remediation is StatusRemediation.REFRESH
+async def test_degraded_system_maps_to_degraded(status_env) -> None:
+    db, _, svc = status_env
+    await SettingsRepo(db).set_flag("degraded_active", "true")
+    dto, dash = await svc.status(7, refresh=True), await svc.dashboard(7, refresh=True)
+    assert dto.copy_state is m.CopyState.DEGRADED and dto.copy_state is dash.copy_state
+    _chk(dto, S.DEGRADED, R.SYSTEM_DEGRADED, M.REFRESH)
+
+
+async def test_system_stale_and_unknown_are_not_ready(status_env) -> None:
+    db, rt, svc = status_env
+    hb = str(int(NOW.timestamp() * 1000) - 600_000)
+    await SettingsRepo(db).set_flags({"ready": "true", "heartbeat_at": hb})
+    _chk(await svc.status(7, refresh=True), S.STALE, R.SYSTEM_STALE)
+    await SettingsRepo(db).set_flag("ready", "false")
+    rt.ready = False
+    _chk(await svc.status(7, refresh=True), S.STALE, R.SYSTEM_NOT_READY)
+
+
+async def test_disconnected_and_unregistered_accounts_are_blocked(status_env) -> None:
+    db, rt, svc = status_env
+    await db.execute_write("UPDATE accounts SET enabled=0 WHERE id='tg-7'")
+    _chk(await svc.status(7), S.BLOCKED, R.ACCOUNT_DISCONNECTED, M.OPEN_BOT, aster_state=A.BLOCKED)
+    await db.execute_write("UPDATE accounts SET enabled=1 WHERE id='tg-7'")
+    rt.registered.clear()
+    _chk(await svc.status(7), S.BLOCKED, R.ACCOUNT_DISCONNECTED)
+    _chk(await svc.status(8), S.BLOCKED, R.ACCOUNT_NOT_CONNECTED, M.OPEN_BOT, positions_count=None)
+
+
+async def test_copy_blocked_matches_dashboard(status_env) -> None:
+    db, _, svc = status_env
+    await SettingsRepo(db).patch_policy("tg-7", enabled=False)
+    dto, dash = await svc.status(7, refresh=True), await svc.dashboard(7, refresh=True)
+    assert dto.copy_state is m.CopyState.BLOCKED and dto.copy_state is dash.copy_state
+    _chk(dto, S.BLOCKED, R.COPY_BLOCKED, M.OPEN_BOT)
+
+
+async def test_conservative_last_check_and_safe_facts(status_env) -> None:
+    db, rt, svc = status_env
+    rt.cached = rt.refreshed = (_pos(0), NOW - timedelta(seconds=5))
+    await _seed_val(db, NOW - timedelta(seconds=50))
+    dto = await svc.status(7, refresh=False)
+    assert dto.last_check_at == NOW - timedelta(seconds=50) and dto.age_seconds == 50
     body = json.dumps(asdict(dto), default=str)
-    assert "SECRET-BOOM" not in body
-
-
-async def test_rejected_permission_refresh_is_blocked(status_env):
-    _, runtime, service = status_env
-    record = _valid_record()
-    runtime.permission_record = AgentValidation(
-        signer_address=record.signer_address,
-        can_read=False,
-        can_perp_trade=record.can_perp_trade,
-        can_withdraw=record.can_withdraw,
-        expired_ms=record.expired_ms,
-        ip_whitelist=record.ip_whitelist,
-        status=record.status,
-        checked_at=record.checked_at,
+    assert USER_ADDR not in body and SIGNER_ADDR not in body
+    assert all(
+        w not in body.lower() for w in ("private", "secret", "nonce", "traceback", "client_order")
     )
 
-    dto = await service.status(7, refresh=True)
 
-    assert dto.state is StatusState.BLOCKED
-    assert dto.permissions_state is PermissionsState.BLOCKED
-    assert dto.reason is StatusReason.PERMISSION_INVALID
-    assert dto.remediation is StatusRemediation.OPEN_BOT
-
-
-async def test_degraded_system_maps_to_degraded(status_env):
-    db, _, service = status_env
-    await SettingsRepo(db).set_flag("degraded_active", "true")
-
-    dto = await service.status(7, refresh=True)
-    dashboard = await service.dashboard(7, refresh=True)
-
-    assert dto.copy_state is CopyState.DEGRADED
-    assert dto.copy_state is dashboard.copy_state
-    assert dto.state is StatusState.DEGRADED
-    assert dto.reason is StatusReason.SYSTEM_DEGRADED
-    assert dto.remediation is StatusRemediation.REFRESH
-
-
-async def test_system_stale_and_unknown_are_not_ready(status_env):
-    db, runtime, service = status_env
-    await SettingsRepo(db).set_flag("ready", "true")
-    await SettingsRepo(db).set_flag("heartbeat_at", str(int(NOW.timestamp() * 1000) - 600_000))
-
-    stale = await service.status(7, refresh=True)
-    assert stale.state is StatusState.STALE
-    assert stale.reason is StatusReason.SYSTEM_STALE
-
-    await SettingsRepo(db).set_flag("ready", "false")
-    runtime.ready = False
-    unknown = await service.status(7, refresh=True)
-    assert unknown.state is StatusState.STALE
-    assert unknown.reason is StatusReason.SYSTEM_NOT_READY
-
-
-async def test_disconnected_and_unregistered_accounts_are_blocked(status_env):
-    db, runtime, service = status_env
-    await db.execute_write("UPDATE accounts SET enabled=0 WHERE id=?", ("tg-7",))
-    disabled = await service.status(7)
-    assert disabled.state is StatusState.BLOCKED
-    assert disabled.aster_state is AsterState.BLOCKED
-    assert disabled.reason is StatusReason.ACCOUNT_DISCONNECTED
-    assert disabled.remediation is StatusRemediation.OPEN_BOT
-
-    await db.execute_write("UPDATE accounts SET enabled=1 WHERE id=?", ("tg-7",))
-    runtime.registered.clear()
-    missing = await service.status(7)
-    assert missing.state is StatusState.BLOCKED
-    assert missing.reason is StatusReason.ACCOUNT_DISCONNECTED
-
-    orphan = await service.status(8)
-    assert orphan.state is StatusState.BLOCKED
-    assert orphan.reason is StatusReason.ACCOUNT_NOT_CONNECTED
-    assert orphan.remediation is StatusRemediation.OPEN_BOT
-    assert orphan.positions_count is None
-
-
-async def test_copy_blocked_matches_dashboard(status_env):
-    db, _, service = status_env
-    await SettingsRepo(db).patch_policy("tg-7", enabled=False)
-
-    dto = await service.status(7, refresh=True)
-    dashboard = await service.dashboard(7, refresh=True)
-
-    assert dto.copy_state is CopyState.BLOCKED
-    assert dto.copy_state is dashboard.copy_state
-    assert dto.state is StatusState.BLOCKED
-    assert dto.reason is StatusReason.COPY_BLOCKED
-    assert dto.remediation is StatusRemediation.OPEN_BOT
-
-
-async def test_conservative_last_check_and_safe_facts(status_env):
-    db, runtime, service = status_env
-    runtime.cached = (_positions(0), NOW - timedelta(seconds=5))
-    runtime.refreshed = (_positions(0), NOW - timedelta(seconds=5))
-    await _seed_validation(db, NOW - timedelta(seconds=50))
-
-    dto = await service.status(7, refresh=False)
-
-    assert dto.last_check_at == NOW - timedelta(seconds=50)
-    assert dto.age_seconds == 50
-    # Masked identities only — never raw addresses, keys, or internals.
-    body = json.dumps(asdict(dto), default=str)
-    assert USER_ADDRESS not in body
-    assert SIGNER_ADDRESS not in body
-    for forbidden in ("private", "secret", "nonce", "traceback", "client_order"):
-        assert forbidden not in body.lower()
-
-
-async def test_auth_boundary_stays_fail_closed(status_env):
-    _, _, service = status_env
-    with pytest.raises(AuthorizationError):
-        await service.status(999)
+async def test_auth_boundary_stays_fail_closed(status_env) -> None:
+    _, _, svc = status_env
+    with pytest.raises(m.AuthorizationError):
+        await svc.status(999)

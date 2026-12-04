@@ -10,22 +10,15 @@ export type SessionDestination =
   | 'invalid'
 
 export function sessionDestination(session: MiniAppSessionDTO): SessionDestination {
-  switch (session.access_state) {
-    case 'approved':
-      if (session.connection_state === 'recovery_required') return 'runtime_recovery'
-      if (session.account_connected || session.connection_state === 'connected') return 'home'
-      if (
-        session.connection_state === 'onboarding' &&
-        (session.onboarding_state === 'APPROVAL_SENT' || session.onboarding_state === 'APPROVED')
-      ) {
-        return 'attempt_recovery'
-      }
-      return 'wizard'
-    case 'pending':
-      return 'pending'
-    case 'rejected':
-      return 'rejected'
-    default:
-      return 'invalid'
+  if (session.access_state === 'pending' || session.access_state === 'rejected') return session.access_state
+  if (session.access_state !== 'approved') return 'invalid'
+  if (session.connection_state === 'recovery_required') return 'runtime_recovery'
+  if (session.account_connected || session.connection_state === 'connected') return 'home'
+  if (
+    session.connection_state === 'onboarding' &&
+    (session.onboarding_state === 'APPROVAL_SENT' || session.onboarding_state === 'APPROVED')
+  ) {
+    return 'attempt_recovery'
   }
+  return 'wizard'
 }

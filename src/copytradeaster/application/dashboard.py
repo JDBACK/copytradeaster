@@ -6,46 +6,80 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
-from copytradeaster.application.audit import (
-    _MISSING,
-    _SAFE_ERRORS,
-    _as_datetime,
-    _decimal_or_none,
-    _int_or_none,
-    _is_connectivity_error,
-    _row_value,
-)
-from copytradeaster.application.models import (
-    AccountOverview,
-    DashboardDTO,
-    PositionPageDTO,
-    PositionProtectionState,
-    PositionSide,
-    PositionSummaryDTO,
-    ServiceUnavailableError,
-    SnapshotFreshness,
-    SystemState,
-    UserContext,
-    UserRole,
-)
+from copytradeaster.application import audit as _a
+from copytradeaster.application import models as m
+from copytradeaster.application.audit import _decimal_or_none, _row_value, safe_boundary
 from copytradeaster.application.trade_views import build_overview
+from copytradeaster.aster.trading_api import AsterError
 from copytradeaster.onboarding.models import mask_address
+
+_CONNECTIVITY_ASTER_CODES = frozenset({-1000, -1006, -1007})
+
+
+def _is_connectivity_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    if not isinstance(exc, AsterError):
+        return False
+    status = exc.http_status
+    if exc.code in _CONNECTIVITY_ASTER_CODES or (type(status) is int and status >= 500):
+        return True
+    msg = exc.msg.lower() if isinstance(exc.msg, str) else ""
+    return exc.code == 0 and ("timeout" in msg or "timed out" in msg)
+
+
+def _dec0(row: Any, key: str, fallback: Any = 0) -> Decimal:
+    return _decimal_or_none(_row_value(row, key, fallback)) or Decimal(0)
+
+
+def _unpack_snapshot(result: Any, default_ts: datetime | None) -> tuple[Any, datetime | None]:
+    if result in (_a._MISSING, None):
+        return None, None
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], datetime):
+        return result[0], result[1]
+    return result, default_ts
+
+
+def _classify_protection(
+    side: m.PositionSide,
+    abs_qty: Decimal,
+    ref_price: Decimal,
+    stop: Any,
+    stop_price: Decimal | None,
+    extras: Any,
+) -> m.PositionProtectionState:
+    PS = m.PositionProtectionState
+    if stop is None:
+        return PS.MISSING_STOP
+    if len(extras) > 0:
+        return PS.DUPLICATE_STOP
+    expected = "SELL" if side == m.PositionSide.LONG else "BUY"
+    close_pos = bool(_row_value(stop, "close_position", False))
+    reduce_only = bool(_row_value(stop, "reduce_only", False))
+    if str(_row_value(stop, "side", "")).upper() != expected or not (close_pos or reduce_only):
+        return PS.UNCONFIRMED
+    sq = _dec0(stop, "orig_qty")
+    if not close_pos and sq <= 0:
+        return PS.UNCONFIRMED
+    if (not close_pos and sq < abs_qty) or (close_pos and 0 < sq < abs_qty):
+        return PS.PARTIAL_STOP
+    if stop_price is None:
+        return PS.MISSING_STOP
+    bad = (side == m.PositionSide.LONG and stop_price >= ref_price) or (
+        side == m.PositionSide.SHORT and stop_price <= ref_price
+    )
+    return PS.UNCONFIRMED if ref_price > 0 and bad else PS.PROTECTED
 
 
 class DashboardMixin:
-    """Dashboard, open positions, and cached/refreshed snapshot views."""
-
     async def _snapshot(self, account_id: str, *, refresh: bool) -> tuple[Any, datetime | None]:
         if not refresh:
-            result = await self._call_optional(self._runtime, "cached_snapshot", account_id)
-            if result is _MISSING or result is None:
-                return None, None
-            if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], datetime):
-                return result[0], result[1]
-            return result, None
+            return _unpack_snapshot(
+                await self._call_optional(self._runtime, "cached_snapshot", account_id), None
+            )
         task = self._refresh_tasks.get(account_id)
         if task is None or task.done():
             task = asyncio.ensure_future(
@@ -53,393 +87,251 @@ class DashboardMixin:
             )
             self._refresh_tasks[account_id] = task
             task.add_done_callback(
-                lambda done, key=account_id, expected=task: (
-                    self._refresh_tasks.pop(key, None)
-                    if self._refresh_tasks.get(key) is expected
-                    else None
+                lambda _d, k=account_id, exp=task: (
+                    self._refresh_tasks.pop(k, None) if self._refresh_tasks.get(k) is exp else None
                 )
             )
-        # Shielded join: one exchange read serves every concurrent caller,
-        # and one cancelled waiter never aborts the others.
         try:
-            result = await asyncio.shield(task)
+            res = await asyncio.shield(task)
         except Exception as exc:
             if _is_connectivity_error(exc):
                 await self._record_connectivity(account_id, reachable=False)
             raise
-        if result is _MISSING:
-            raise ServiceUnavailableError("account snapshot is unavailable")
+        if res is _a._MISSING:
+            raise m.ServiceUnavailableError("account snapshot is unavailable")
         await self._record_connectivity(account_id, reachable=True)
-        if result is None:
-            return None, None
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], datetime):
-            return result[0], result[1]
-        return result, self._now()
+        return _unpack_snapshot(res, self._now())
+
+    async def _snapshot_with_fallback(
+        self, account_id: str, *, refresh: bool
+    ) -> tuple[Any, datetime | None, bool]:
+        if refresh:
+            try:
+                return *(await self._snapshot(account_id, refresh=True)), False
+            except _a._SAFE_ERRORS:
+                raise
+            except Exception:
+                return *(await self._snapshot(account_id, refresh=False)), True
+        return *(await self._snapshot(account_id, refresh=False)), False
 
     def _snapshot_ttl_seconds(self) -> float:
-        """Bounded freshness window: ``max(2 * reconcile_interval_s, 30)``."""
-        cfg = getattr(self._runtime, "cfg", None)
-        reconcile = getattr(cfg, "reconcile_interval_s", None)
-        try:
-            reconcile_value = int(reconcile) if reconcile is not None else 15
-        except (TypeError, ValueError):
-            reconcile_value = 15
-        return float(max(reconcile_value * 2, 30))
+        raw = getattr(getattr(self._runtime, "cfg", None), "reconcile_interval_s", None)
+        val = _a._int_or_none(raw)
+        return float(max((15 if val is None else val) * 2, 30))
 
-    @staticmethod
-    def _position_count(snapshot: Any) -> int | None:
-        positions = _row_value(snapshot, "positions", _MISSING)
-        if positions is _MISSING or positions is None:
-            return None
-        values = positions.values() if isinstance(positions, Mapping) else positions
-        count = 0
-        for position in values:
-            qty = _row_value(position, "qty", _row_value(position, "position_amt", 1))
-            try:
-                if Decimal(str(qty)) != 0:
-                    count += 1
-            except (InvalidOperation, TypeError, ValueError):
-                count += 1
-        return count
+    def _snapshot_cache_expired(self, captured_at: datetime | None) -> bool:
+        return (
+            captured_at is not None
+            and (self._now() - captured_at).total_seconds() > self._snapshot_ttl_seconds()
+        )
+
+    def _snapshot_freshness(self, snap: Any, captured_at: datetime | None) -> m.SnapshotFreshness:
+        if snap is None or captured_at is None:
+            return m.SnapshotFreshness.UNAVAILABLE
+        return (
+            m.SnapshotFreshness.STALE
+            if self._snapshot_cache_expired(captured_at)
+            else m.SnapshotFreshness.FRESH
+        )
 
     @staticmethod
     def _raw_positions(snapshot: Any) -> list[Any]:
-        positions_map = _row_value(snapshot, "positions", _MISSING)
-        if positions_map is _MISSING or positions_map is None:
+        pmap = _row_value(snapshot, "positions", _a._MISSING)
+        if pmap in (_a._MISSING, None):
             return []
-        if isinstance(positions_map, Mapping):
-            return list(positions_map.values())
-        return list(positions_map)
+        return list(pmap.values() if isinstance(pmap, Mapping) else pmap)
+
+    @classmethod
+    def _position_count(cls, snapshot: Any) -> int | None:
+        if _row_value(snapshot, "positions", _a._MISSING) in (_a._MISSING, None):
+            return None
+        return sum(
+            1
+            for p in cls._raw_positions(snapshot)
+            if (q := _decimal_or_none(_row_value(p, "qty", _row_value(p, "position_amt", 1))))
+            is None
+            or q != 0
+        )
 
     @staticmethod
     def _available_usdt(snapshot: Any) -> Decimal | None:
         raw = _row_value(snapshot, "available_usdt", None)
         if raw is None or isinstance(raw, bool):
             return None
-        try:
-            value = Decimal(str(raw))
-        except (InvalidOperation, TypeError, ValueError):
-            return None
-        return value if value.is_finite() and value >= 0 else None
+        val = _decimal_or_none(raw)
+        return val if val is not None and val.is_finite() and val >= 0 else None
 
     async def _identity(self, account_id: str) -> str | None:
-        credentials = getattr(self._runtime, "credentials", None)
         try:
-            result = await self._call_optional(credentials, "identity", account_id)
+            res = await self._call_optional(
+                getattr(self._runtime, "credentials", None), "identity", account_id
+            )
         except Exception:
             return None
-        if result is _MISSING or result is None:
-            return None
-        signer = _row_value(result, "signer", _row_value(result, "signer_address"))
-        if signer is None:
-            return None
-        return mask_address(str(signer))
+        signer = (
+            None
+            if res in (_a._MISSING, None)
+            else _row_value(res, "signer", _row_value(res, "signer_address"))
+        )
+        return None if signer is None else mask_address(str(signer))
 
     @staticmethod
     def _parse_position_summary(
-        position: Any,
-        is_fresh: bool,
-        fee_buffer_pct: Decimal = Decimal("0.001"),
-    ) -> PositionSummaryDTO | None:
-        raw_qty = _row_value(position, "qty", _row_value(position, "position_amt", Decimal(0)))
-        try:
-            qty_dec = Decimal(str(raw_qty))
-        except (InvalidOperation, TypeError, ValueError):
+        position: Any, is_fresh: bool, fee_buffer_pct: Decimal = Decimal("0.001")
+    ) -> m.PositionSummaryDTO | None:
+        rv = _row_value
+        qty = _decimal_or_none(rv(position, "qty", rv(position, "position_amt", 0)))
+        if qty is None or qty == 0:
             return None
-        if qty_dec == Decimal(0):
-            return None
-
-        key = _row_value(position, "key", None)
-        pos_side = getattr(key, "pos_side", None) if key else None
-        if pos_side is None:
-            raw_ps = str(_row_value(position, "position_side", "BOTH")).upper()
-        else:
-            raw_ps = getattr(pos_side, "value", str(pos_side)).upper()
-        if raw_ps == "LONG":
-            side = PositionSide.LONG
-        elif raw_ps == "SHORT":
-            side = PositionSide.SHORT
-        else:
-            side = PositionSide.LONG if qty_dec > 0 else PositionSide.SHORT
-
-        symbol = str(getattr(key, "symbol", None) or _row_value(position, "symbol", ""))
-        entry_price = _decimal_or_none(_row_value(position, "entry_price", Decimal(0))) or Decimal(
-            0
+        key = rv(position, "key")
+        ps = getattr(key, "pos_side", None) if key else None
+        raw_ps = (
+            str(rv(position, "position_side", "BOTH"))
+            if ps is None
+            else getattr(ps, "value", str(ps))
+        ).upper()
+        side = (
+            m.PositionSide.LONG
+            if raw_ps == "LONG" or (raw_ps != "SHORT" and qty > 0)
+            else m.PositionSide.SHORT
         )
-        mark_price = _decimal_or_none(_row_value(position, "mark_price", Decimal(0))) or Decimal(0)
-        unrealized_profit = _decimal_or_none(
-            _row_value(
-                position,
-                "unrealized_profit",
-                _row_value(position, "un_realized_profit", Decimal(0)),
-            )
-        ) or Decimal(0)
-        leverage = _int_or_none(_row_value(position, "leverage", 1)) or 1
-
-        stop_obj = _row_value(position, "stop", None)
-        tp_obj = _row_value(position, "take_profit", None)
-        extra_stops = _row_value(position, "extra_stops", ()) or ()
-
-        stop_price = _decimal_or_none(_row_value(stop_obj, "stop_price", None))
-        tp_price = _decimal_or_none(_row_value(tp_obj, "stop_price", None))
-
-        if stop_obj is None:
-            protection_state = PositionProtectionState.MISSING_STOP
-        elif len(extra_stops) > 0:
-            protection_state = PositionProtectionState.DUPLICATE_STOP
-        else:
-            stop_side_raw = str(_row_value(stop_obj, "side", "")).upper()
-            expected_stop_side = "SELL" if side == PositionSide.LONG else "BUY"
-            is_opposing_side = stop_side_raw == expected_stop_side
-
-            close_pos = bool(_row_value(stop_obj, "close_position", False))
-            reduce_only = bool(_row_value(stop_obj, "reduce_only", False))
-            is_protective_intent = close_pos or reduce_only
-
-            stop_orig_qty = _decimal_or_none(
-                _row_value(stop_obj, "orig_qty", Decimal(0))
-            ) or Decimal(0)
-            abs_qty = abs(qty_dec)
-
-            if not is_opposing_side or not is_protective_intent:
-                protection_state = PositionProtectionState.UNCONFIRMED
-            elif not close_pos and (stop_orig_qty <= 0 or stop_orig_qty < abs_qty):
-                protection_state = (
-                    PositionProtectionState.PARTIAL_STOP
-                    if stop_orig_qty > 0
-                    else PositionProtectionState.UNCONFIRMED
-                )
-            elif close_pos and stop_orig_qty > 0 and stop_orig_qty < abs_qty:
-                protection_state = PositionProtectionState.PARTIAL_STOP
-            else:
-                ref_price = mark_price if mark_price > 0 else entry_price
-                if stop_price is not None and ref_price > 0:
-                    if (side == PositionSide.LONG and stop_price >= ref_price) or (
-                        side == PositionSide.SHORT and stop_price <= ref_price
-                    ):
-                        protection_state = PositionProtectionState.UNCONFIRMED
-                    else:
-                        protection_state = PositionProtectionState.PROTECTED
-                elif stop_price is not None:
-                    protection_state = PositionProtectionState.PROTECTED
-                else:
-                    protection_state = PositionProtectionState.MISSING_STOP
-
-        risk_to_stop_usdt: Decimal | None = None
-        if (
-            is_fresh
-            and protection_state == PositionProtectionState.PROTECTED
-            and stop_price is not None
-        ):
-            distance = (
-                abs(mark_price - stop_price) if mark_price > 0 else abs(entry_price - stop_price)
-            )
-            if distance > 0:
-                per_unit_loss = distance * (Decimal(1) + fee_buffer_pct)
-                risk_to_stop_usdt = abs(qty_dec) * per_unit_loss
-
-        return PositionSummaryDTO(
-            symbol=symbol,
-            side=side,
-            qty=abs(qty_dec),
-            entry_price=entry_price,
-            mark_price=mark_price,
-            unrealized_profit=unrealized_profit,
-            leverage=leverage,
-            protection_state=protection_state,
-            stop_price=stop_price,
-            take_profit_price=tp_price,
-            risk_to_stop_usdt=risk_to_stop_usdt,
+        entry, mark = _dec0(position, "entry_price"), _dec0(position, "mark_price")
+        upnl = _dec0(position, "unrealized_profit", rv(position, "un_realized_profit", 0))
+        stop = rv(position, "stop")
+        sp = _decimal_or_none(rv(stop, "stop_price"))
+        ref, abs_qty = (mark if mark > 0 else entry), abs(qty)
+        prot = _classify_protection(
+            side, abs_qty, ref, stop, sp, rv(position, "extra_stops", ()) or ()
         )
+        risk = (
+            abs_qty * dist * (Decimal(1) + fee_buffer_pct)
+            if (
+                is_fresh
+                and prot == m.PositionProtectionState.PROTECTED
+                and sp is not None
+                and (dist := abs(ref - sp)) > 0
+            )
+            else None
+        )
+        tp = _decimal_or_none(rv(rv(position, "take_profit"), "stop_price"))
+        return m.PositionSummaryDTO(
+            str(getattr(key, "symbol", None) or rv(position, "symbol", "")),
+            side,
+            abs_qty,
+            entry,
+            mark,
+            upnl,
+            _a._int_or_none(rv(position, "leverage", 1)) or 1,
+            prot,
+            sp,
+            tp,
+            risk,
+        )
+
+    def _parse_snapshot_positions(self, snap: Any, *, is_fresh: bool) -> list[m.PositionSummaryDTO]:
+        fee = Decimal(str(getattr(getattr(self._runtime, "cfg", None), "fee_buffer_pct", "0.001")))
+        return [
+            s
+            for p in self._raw_positions(snap)
+            if (s := self._parse_position_summary(p, is_fresh=is_fresh, fee_buffer_pct=fee))
+            is not None
+        ]
 
     async def _overview_for(
         self,
         account_id: str,
         snapshot: Any,
-        snapshot_captured_at: datetime | None,
-        system_state: SystemState,
-    ) -> AccountOverview | None:
-        """Dashboard aggregate over one consistent snapshot, or None."""
+        captured_at: datetime | None,
+        system_state: m.SystemState,
+    ) -> m.AccountOverview | None:
+        del account_id
         if snapshot is None:
             return None
-        snapshot_ttl_s = self._snapshot_ttl_seconds()
-        cache_expired = snapshot_captured_at is not None and (
-            (self._now() - snapshot_captured_at).total_seconds() > snapshot_ttl_s
-        )
         fresh = (
-            snapshot_captured_at is not None
-            and not cache_expired
-            and system_state is SystemState.READY
+            self._snapshot_freshness(snapshot, captured_at) is m.SnapshotFreshness.FRESH
+            and system_state is m.SystemState.READY
         )
-        cfg = getattr(self._runtime, "cfg", None)
-        fee_buffer_pct = Decimal(str(getattr(cfg, "fee_buffer_pct", "0.001")))
-        parsed: list[PositionSummaryDTO] = []
-        for position in self._raw_positions(snapshot):
-            summary = self._parse_position_summary(
-                position, is_fresh=fresh, fee_buffer_pct=fee_buffer_pct
-            )
-            if summary is not None:
-                parsed.append(summary)
         return build_overview(
-            parsed,
+            self._parse_snapshot_positions(snapshot, is_fresh=fresh),
             available_usdt=self._available_usdt(snapshot),
-            as_of=snapshot_captured_at,
-            freshness=SnapshotFreshness.FRESH if fresh else SnapshotFreshness.STALE,
+            as_of=captured_at,
+            freshness=m.SnapshotFreshness.FRESH if fresh else m.SnapshotFreshness.STALE,
         )
 
     async def _dashboard_for(
         self,
-        context: UserContext,
-        account_row: Any | None,
+        ctx: m.UserContext,
+        row: Any | None,
         *,
         account_id: str | None,
         snapshot: Any = None,
         snapshot_captured_at: datetime | None = None,
-    ) -> DashboardDTO:
-        system_state = await self._presentation_state()
-        user_row = await self._user_row(context.user_id)
-        enabled = bool(_row_value(user_row, "notifications_enabled", 1))
-        if account_id is None or account_row is None:
-            return DashboardDTO(
-                system_state=system_state,
-                account_id=None,
-                notification_enabled=enabled,
-                is_admin=context.role is UserRole.ADMIN,
+    ) -> m.DashboardDTO:
+        sys_st = await self._presentation_state()
+        notif = bool(_row_value(await self._user_row(ctx.user_id), "notifications_enabled", 1))
+        if account_id is None or row is None:
+            return m.DashboardDTO(
+                system_state=sys_st,
+                notification_enabled=notif,
+                is_admin=ctx.role is m.UserRole.ADMIN,
                 message="account is not connected",
             )
-        permission, _ = await self._permission(account_id)
-        policy = await self._call_optional(self._settings, "get_policy", account_id)
-        copy_state, message = await self._copy_state_and_message(
-            account_id, account_row, system_state
-        )
+        perm, _ = await self._permission(account_id)
+        pol = await self._call_optional(self._settings, "get_policy", account_id)
+        cstate, msg = await self._copy_state_and_message(account_id, row, sys_st)
         if snapshot is None:
             snapshot, _ = await self._snapshot(account_id, refresh=False)
-        identity = await self._identity(account_id)
-        return DashboardDTO(
-            copy_state=copy_state,
-            system_state=system_state,
-            account_id=account_id,
-            account_masked=mask_address(str(_row_value(account_row, "user_address", ""))),
-            signer_masked=identity,
-            risk_percent=_decimal_or_none(_row_value(policy, "risk_percent")),
-            max_leverage=_int_or_none(_row_value(policy, "max_leverage")),
-            open_positions=self._position_count(snapshot),
-            updated_at=_as_datetime(
-                _row_value(account_row, "updated_at", _row_value(account_row, "created_at"))
-            ),
-            snapshot_captured_at=snapshot_captured_at,
-            message=message,
-            permission=permission,
-            notification_enabled=enabled,
-            is_admin=context.role is UserRole.ADMIN,
-            builder_verified=await self._builder_verified(account_id),
-            overview=await self._overview_for(
-                account_id, snapshot, snapshot_captured_at, system_state
-            ),
+        upd = _a._as_datetime(_row_value(row, "updated_at", _row_value(row, "created_at")))
+        return m.DashboardDTO(
+            cstate,
+            sys_st,
+            account_id,
+            mask_address(str(_row_value(row, "user_address", ""))),
+            await self._identity(account_id),
+            _decimal_or_none(_row_value(pol, "risk_percent")),
+            _a._int_or_none(_row_value(pol, "max_leverage")),
+            self._position_count(snapshot),
+            upd,
+            snapshot_captured_at,
+            msg,
+            perm,
+            notif,
+            ctx.role is m.UserRole.ADMIN,
+            await self._builder_verified(account_id),
+            await self._overview_for(account_id, snapshot, snapshot_captured_at, sys_st),
         )
 
-    async def positions(self, user_id: int, refresh: bool = False) -> PositionPageDTO:
-        try:
-            context = await self._context(user_id)
-            account_id = str(context.account_id) if context.account_id else None
-            system_state = await self._presentation_state()
-            if account_id is None:
-                return PositionPageDTO(
-                    positions=(),
-                    count=0,
-                    system_state=system_state,
-                    message="account is not connected",
-                )
-            context, _, _ = await self._owned_account(
-                user_id,
-                account_id,
-                allow_disabled=True,
+    @safe_boundary("positions are unavailable")
+    async def positions(self, user_id: int, refresh: bool = False) -> m.PositionPageDTO:
+        _, aid, _, sys_st = await self._account_view_context(user_id)
+        if aid is None:
+            return m.PositionPageDTO((), 0, sys_st, message="account is not connected")
+        snap, ts, failed = await self._snapshot_with_fallback(aid, refresh=refresh)
+        stale = (
+            failed
+            or snap is None
+            or sys_st is not m.SystemState.READY
+            or self._snapshot_cache_expired(ts)
+        )
+        parsed = self._parse_snapshot_positions(snap, is_fresh=not stale and ts is not None)
+        assets = await self._quantity_assets(aid, [i.symbol for i in parsed])
+        ordered = tuple(
+            sorted(
+                (replace(i, quantity_asset=assets.get(i.symbol)) for i in parsed),
+                key=lambda i: (i.symbol, i.side),
             )
-            snapshot = None
-            message = None
-            captured_at = None
-            refresh_failed = False
-            if refresh:
-                try:
-                    snapshot, captured_at = await self._snapshot(account_id, refresh=True)
-                except _SAFE_ERRORS:
-                    raise
-                except Exception:
-                    refresh_failed = True
-                    message = "Aster positions are temporarily unavailable"
-                    snapshot, captured_at = await self._snapshot(account_id, refresh=False)
-            else:
-                snapshot, captured_at = await self._snapshot(account_id, refresh=False)
-            snapshot_ttl_s = self._snapshot_ttl_seconds()
-            cache_expired = captured_at is not None and (
-                (self._now() - captured_at).total_seconds() > snapshot_ttl_s
-            )
-            is_stale = (
-                system_state is SystemState.STALE
-                or refresh_failed
-                or snapshot is None
-                or system_state is not SystemState.READY
-                or cache_expired
-            )
-            is_fresh = (
-                not is_stale
-                and system_state is SystemState.READY
-                and captured_at is not None
-                and not cache_expired
-            )
+        )
+        msg = "Aster positions are temporarily unavailable" if failed else None
+        return m.PositionPageDTO(ordered, len(ordered), sys_st, ts, stale, msg)
 
-            cfg = getattr(self._runtime, "cfg", None)
-            fee_buffer_pct = Decimal(str(getattr(cfg, "fee_buffer_pct", "0.001")))
-            parsed_list: list[PositionSummaryDTO] = []
-            for p in self._raw_positions(snapshot):
-                summary = self._parse_position_summary(
-                    p, is_fresh=is_fresh, fee_buffer_pct=fee_buffer_pct
-                )
-                if summary is not None:
-                    parsed_list.append(summary)
-
-            assets = await self._quantity_assets(account_id, [item.symbol for item in parsed_list])
-            parsed_list = [
-                replace(item, quantity_asset=assets.get(item.symbol)) for item in parsed_list
-            ]
-            parsed_list.sort(key=lambda item: (item.symbol, item.side))
-
-            return PositionPageDTO(
-                positions=tuple(parsed_list),
-                count=len(parsed_list),
-                system_state=system_state,
-                snapshot_captured_at=captured_at,
-                is_stale=is_stale,
-                message=message,
-            )
-        except _SAFE_ERRORS:
-            raise
-        except Exception:
-            raise ServiceUnavailableError("positions are unavailable") from None
-
-    async def dashboard(self, user_id: int, refresh: bool = False) -> DashboardDTO:
-        try:
-            context = await self._context(user_id)
-            account_id = str(context.account_id) if context.account_id else None
-            row = None
-            if account_id is not None:
-                context, row, _ = await self._owned_account(
-                    user_id,
-                    account_id,
-                    allow_disabled=True,
-                )
-            snapshot = None
-            captured_at = None
-            if account_id is not None:
-                snapshot, captured_at = await self._snapshot(account_id, refresh=refresh)
-            return await self._dashboard_for(
-                context,
-                row,
-                account_id=account_id,
-                snapshot=snapshot,
-                snapshot_captured_at=captured_at,
-            )
-        except _SAFE_ERRORS:
-            raise
-        except Exception:
-            raise ServiceUnavailableError("dashboard is unavailable") from None
+    @safe_boundary("dashboard is unavailable")
+    async def dashboard(self, user_id: int, refresh: bool = False) -> m.DashboardDTO:
+        ctx = await self._context(user_id)
+        aid = str(ctx.account_id) if ctx.account_id else None
+        row = snap = ts = None
+        if aid is not None:
+            ctx, row, _ = await self._owned_account(user_id, aid, allow_disabled=True)
+            snap, ts = await self._snapshot(aid, refresh=refresh)
+        return await self._dashboard_for(
+            ctx, row, account_id=aid, snapshot=snap, snapshot_captured_at=ts
+        )

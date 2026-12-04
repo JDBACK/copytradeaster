@@ -1,116 +1,39 @@
-"""Telegram inline-menu presenter package (re-export facade)."""
+"""Telegram inline-menu presenter package."""
 
-from copytradeaster.telegram.menu.callbacks import (
-    MenuAction,
-    MenuCallback,
-    Screen,
-    _cb,
-    callback_bytes,
-    follower_selection_key,
-)
-from copytradeaster.telegram.menu.engine import MenuEngine, _is_narrow_edit_failure
-from copytradeaster.telegram.menu.sessions import (
-    DEFAULT_MAX_MENU_SESSIONS,
-    DEFAULT_MENU_SESSION_TTL_S,
-    MenuSession,
-    MenuSessionStore,
-    MenuView,
-)
-from copytradeaster.telegram.menu.views_admin import (
-    render_admin,
-    render_admin_access_requests,
-    render_admin_followers,
-    render_admin_user_confirmation,
-    render_admin_users,
-)
-from copytradeaster.telegram.menu.views_onboarding import (
-    _ONBOARDING_ERROR_COPY,
-    access_decision_text,
-    access_request_card,
-    render_access_captcha,
-    render_access_pending,
-    render_access_rejected,
-    render_access_wait,
-    render_onboarding_error,
-    render_onboarding_expired,
-    render_onboarding_intro,
-)
-from copytradeaster.telegram.menu.views_user import (
-    _aster_label,
-    _builder,
-    _copy_label,
-    _notice,
-    _percent,
-    _permissions_label,
-    _status_label,
-    _status_reason_notice,
-    _status_remediation_notice,
-    _system_icon,
-    _system_label,
-    _tri_state,
-    _when,
-    render_account,
-    render_activity,
-    render_confirmation,
-    render_dashboard,
-    render_error,
-    render_help,
-    render_notifications,
-    render_prompt,
-    render_risk,
-    render_status,
-)
-
-__all__ = [
-    "DEFAULT_MAX_MENU_SESSIONS",
-    "DEFAULT_MENU_SESSION_TTL_S",
-    "MenuAction",
-    "MenuCallback",
-    "MenuEngine",
-    "MenuSession",
-    "MenuSessionStore",
-    "MenuView",
-    "Screen",
-    "_ONBOARDING_ERROR_COPY",
-    "_aster_label",
-    "_builder",
-    "_cb",
-    "_copy_label",
-    "_is_narrow_edit_failure",
-    "_notice",
-    "_percent",
-    "_permissions_label",
-    "_status_label",
-    "_status_reason_notice",
-    "_status_remediation_notice",
-    "_system_icon",
-    "_system_label",
-    "_tri_state",
-    "_when",
-    "access_decision_text",
-    "access_request_card",
-    "callback_bytes",
-    "follower_selection_key",
-    "render_access_captcha",
-    "render_access_pending",
-    "render_access_rejected",
-    "render_access_wait",
-    "render_account",
-    "render_activity",
-    "render_admin",
-    "render_admin_access_requests",
-    "render_admin_followers",
-    "render_admin_user_confirmation",
-    "render_admin_users",
-    "render_confirmation",
-    "render_dashboard",
-    "render_error",
-    "render_help",
-    "render_notifications",
-    "render_onboarding_error",
-    "render_onboarding_expired",
-    "render_onboarding_intro",
-    "render_prompt",
-    "render_risk",
-    "render_status",
-]
+from .callbacks import MenuAction as MenuAction
+from .callbacks import MenuCallback as MenuCallback
+from .callbacks import Screen as Screen
+from .callbacks import _cb as _cb
+from .callbacks import callback_bytes as callback_bytes
+from .callbacks import follower_selection_key as follower_selection_key
+from .engine import MenuEngine as MenuEngine
+from .engine import _is_narrow_edit_failure as _is_narrow_edit_failure
+from .sessions import DEFAULT_MAX_MENU_SESSIONS as DEFAULT_MAX_MENU_SESSIONS
+from .sessions import DEFAULT_MENU_SESSION_TTL_S as DEFAULT_MENU_SESSION_TTL_S
+from .sessions import MenuSession as MenuSession
+from .sessions import MenuSessionStore as MenuSessionStore
+from .sessions import MenuView as MenuView
+from .views_admin import render_admin as render_admin
+from .views_admin import render_admin_access_requests as render_admin_access_requests
+from .views_admin import render_admin_followers as render_admin_followers
+from .views_admin import render_admin_user_confirmation as render_admin_user_confirmation
+from .views_admin import render_admin_users as render_admin_users
+from .views_onboarding import access_decision_text as access_decision_text
+from .views_onboarding import access_request_card as access_request_card
+from .views_onboarding import render_access_captcha as render_access_captcha
+from .views_onboarding import render_access_pending as render_access_pending
+from .views_onboarding import render_access_rejected as render_access_rejected
+from .views_onboarding import render_access_wait as render_access_wait
+from .views_onboarding import render_onboarding_error as render_onboarding_error
+from .views_onboarding import render_onboarding_expired as render_onboarding_expired
+from .views_onboarding import render_onboarding_intro as render_onboarding_intro
+from .views_user import render_account as render_account
+from .views_user import render_activity as render_activity
+from .views_user import render_confirmation as render_confirmation
+from .views_user import render_dashboard as render_dashboard
+from .views_user import render_error as render_error
+from .views_user import render_help as render_help
+from .views_user import render_notifications as render_notifications
+from .views_user import render_prompt as render_prompt
+from .views_user import render_risk as render_risk
+from .views_user import render_status as render_status

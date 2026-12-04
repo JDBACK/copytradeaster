@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -39,32 +39,12 @@ def _money(
     result_state: str = "gross_only",
     issues: tuple[str, ...] = (),
 ) -> EpisodeMoneyView:
-    comp = MoneyComponent(known_amount="0", state=MoneyState.COMPLETE)
-    return EpisodeMoneyView(
-        gross=gross,
-        net=net,
-        commission=comp,
-        funding=comp,
-        builder=comp,
-        result_state=result_state,
-        issues=issues,
-    )
+    c = MoneyComponent(known_amount="0", state=MoneyState.COMPLETE)
+    return EpisodeMoneyView(gross, net, c, c, c, result_state, issues)
 
 
-def _event(kind: str, facts: dict, trade_ref: str | None = "ref-1") -> UserEvent:
-    return UserEvent(
-        event_ref=f"evt-{kind}",
-        kind=kind,  # type: ignore[arg-type]
-        trade_ref=trade_ref,
-        occurred_at=1_000,
-        recorded_at=2_000,
-        facts=facts,
-        dedup_key=f"dedup-{kind}",
-        notify_eligible=True,
-    )
-
-
-# --- P0-NET-PNL & Seam C: rewrite_closed_card_with_net & non_usdt_cost -------
+def _event(kind: Any, facts: dict[str, Any], trade_ref: str | None = "ref-1") -> UserEvent:
+    return UserEvent(f"evt-{kind}", kind, trade_ref, 1_000, 2_000, facts, f"dedup-{kind}", True)
 
 
 @pytest.mark.parametrize(
@@ -88,26 +68,17 @@ def test_seam_c_rewrite_closed_card_strips_all_four_prefixes_and_preserves_order
             "В позиции: 2 ч 18 мин",
         ]
     )
-    rewritten = rewrite_closed_card_with_net(
-        stored,
-        _money(net="1234.5600", result_state="net_complete"),
-    )
+    proven = _money(net="1234.5600", result_state="net_complete")
+    rewritten = rewrite_closed_card_with_net(stored, proven)
     assert rewritten is not None
-    lines = rewritten.splitlines()
-    assert lines == [
+    assert rewritten.splitlines() == [
         "Закрыта BTCUSDT · LONG",
         "Средний вход: 62 400",
         "Средний выход: 64 100",
         "Итог сделки: 1 234,56 USDT",
         "В позиции: 2 ч 18 мин",
     ]
-    # Idempotent: calling again never duplicates the net line
-    assert (
-        rewrite_closed_card_with_net(
-            rewritten, _money(net="1234.5600", result_state="net_complete")
-        )
-        == rewritten
-    )
+    assert rewrite_closed_card_with_net(rewritten, proven) == rewritten
 
 
 def test_seam_c_rewrite_returns_none_when_unproven_or_empty() -> None:
@@ -129,23 +100,14 @@ def test_p0_non_usdt_cost_renders_honest_gross_fallback_not_permanent_pending() 
     text = format_user_event(
         _event(
             "POSITION_CLOSED",
-            {
-                "symbol": "SOLUSDT",
-                "side": "LONG",
-                "realized_gross": "12.5",
-                "duration_ms": 60_000,
-            },
+            {"symbol": "SOLUSDT", "side": "LONG", "realized_gross": "12.5", "duration_ms": 60_000},
         ),
-        money=_money(
-            gross="12.5",
-            net=None,
-            result_state="gross_only",
-            issues=("non_usdt_cost",),
-        ),
+        money=_money(gross="12.5", net=None, result_state="gross_only", issues=("non_usdt_cost",)),
     )
     lines = text.splitlines()
-    assert "PnL до комиссий: 12,5 USDT" in lines
-    assert not any("Итог уточняется" in line for line in lines)
+    assert "PnL до комиссий: 12,5 USDT" in lines and not any(
+        "Итог уточняется" in ln for ln in lines
+    )
 
 
 def test_formatter_decimal_guards_non_finite_values() -> None:
@@ -155,24 +117,13 @@ def test_formatter_decimal_guards_non_finite_values() -> None:
     assert _format_decimal("12345.6700") == "12 345.67"
 
 
-# --- SEC-02 & P1-NOTIF-DB: access_enabled=1, POSITION_CLOSED guard, batch SELECT, lease cadence ---
-
-
-@pytest.fixture
-async def db(tmp_path: Path):
-    database = Database(tmp_path / "notif_sec02.sqlite3")
-    await database.connect()
-    await database.migrate()
-    yield database
-    await database.close()
-
-
-async def test_sec02_revoked_user_blocked_in_router_delivery_and_worker(db: Database) -> None:
+async def test_sec02_revoked_user_blocked_in_router_delivery_and_worker(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await AccountRepo(db).upsert("a1", "follower", "a1", "0x1111")
     users = TelegramUserRepo(db)
     await users.upsert(1, 101, account_id="a1")
     await users.upsert(10, 110, role="ADMIN")
-    # Revoke access_enabled=0 while leaving notifications_enabled=1 and blocked_at=NULL!
     await users.set_access_enabled(1, False)
     await users.set_access_enabled(10, False)
 
@@ -186,13 +137,11 @@ async def test_sec02_revoked_user_blocked_in_router_delivery_and_worker(db: Data
             text="should not enqueue",
         )
     )
-    row_count = await db.fetchone("SELECT COUNT(*) AS n FROM notification_outbox")
-    assert row_count is not None and row_count["n"] == 0
+    row = await db.fetchone("SELECT COUNT(*) AS n FROM notification_outbox")
+    assert row is not None and row["n"] == 0
 
-    # Delivery commit rechecks access_enabled=1 inside transaction (single deduplicated query)
     await users.set_access_enabled(1, True)
-    events = EventRepository(db)
-    scope = HistoryScope("a1", "testnet")
+    events, scope = EventRepository(db), HistoryScope("a1", "testnet")
     base_ms = int(datetime(2026, 9, 10, tzinfo=UTC).timestamp() * 1000)
     await ensure_user_event_rollout_floor(db, now=datetime(2026, 9, 10, tzinfo=UTC))
     await events.record(
@@ -205,90 +154,82 @@ async def test_sec02_revoked_user_blocked_in_router_delivery_and_worker(db: Data
         trade_ref="ref-sec02",
         notify_eligible=True,
     )
-    orig_prepare = router.prepare_user_event_notification
+    orig = router.prepare_user_event_notification
 
     async def prepare_then_revoke(stored, *, scope=None):
-        planned = await orig_prepare(stored, scope=scope)
+        planned = await orig(stored, scope=scope)
         await users.set_access_enabled(1, False)
         return planned
 
-    router.prepare_user_event_notification = prepare_then_revoke  # type: ignore[method-assign]
+    monkeypatch.setattr(router, "prepare_user_event_notification", prepare_then_revoke)
     await recover_user_events_durable(db, router, events, [scope])
-    row_count2 = await db.fetchone("SELECT COUNT(*) AS n FROM notification_outbox")
-    assert row_count2 is not None and row_count2["n"] == 0
+    row2 = await db.fetchone("SELECT COUNT(*) AS n FROM notification_outbox")
+    assert row2 is not None and row2["n"] == 0
 
-    # Outbox worker fails already-enqueued row if access_enabled was revoked before send
     await NotificationOutboxRepo(db).enqueue(
         "ev-pre-revoked", 1, 101, "status", "INFO", "secret fill", account_id="a1"
     )
     sent: list[tuple[int, str]] = []
 
-    async def sender(chat_id: int, text: str) -> None:
-        sent.append((chat_id, text))
+    async def sender(cid: int, text: str) -> None:
+        sent.append((cid, text))
 
-    worker = TelegramOutboxWorker(sender=sender, db=db, per_chat_interval=0)
-    assert await worker.process_once() is True
+    assert (
+        await TelegramOutboxWorker(sender=sender, db=db, per_chat_interval=0).process_once() is True
+    )
     assert sent == []
     outbox_row = await db.fetchone(
         "SELECT status, last_error FROM notification_outbox WHERE event_key='ev-pre-revoked'"
     )
-    assert outbox_row is not None
-    assert (outbox_row["status"], outbox_row["last_error"]) == ("FAILED", "recipient_disabled")
+    assert outbox_row is not None and (outbox_row["status"], outbox_row["last_error"]) == (
+        "FAILED",
+        "recipient_disabled",
+    )
 
 
 async def test_p1_router_only_queries_money_for_position_closed(db: Database) -> None:
     await AccountRepo(db).upsert("a1", "follower", "a1", "0x1111")
     await TelegramUserRepo(db).upsert(1, 101, account_id="a1")
-
     money_calls: list[str] = []
 
     class SpyMoneyReader:
-        async def money_for(self, scope: HistoryScope, trade_ref: str):
-            del scope
+        async def money_for(self, _scope: HistoryScope, trade_ref: str):
             money_calls.append(trade_ref)
             return {trade_ref: _money(net="9.5", result_state="net_complete")}
 
-    router = NotificationRouter(
-        db,
-        console=lambda _e: asyncio.sleep(0),
-        money=SpyMoneyReader(),  # type: ignore[arg-type]
-    )
+    spy: Any = SpyMoneyReader()
+    router = NotificationRouter(db, console=lambda _e: asyncio.sleep(0), money=spy)
     scope = HistoryScope("a1", "testnet")
     for seq, kind in enumerate(
-        ("POSITION_OPENED", "POSITION_INCREASED", "POSITION_REDUCED", "PROTECTION_SET"), start=1
+        ("POSITION_OPENED", "POSITION_INCREASED", "POSITION_REDUCED", "PROTECTION_SET"), 1
     ):
-        stored = StoredEvent(
-            scope=scope,
-            event=_event(kind, {"symbol": "BTCUSDT"}, trade_ref=f"ref-{kind}"),
-            seq=seq,
+        await router.prepare_user_event_notification(
+            StoredEvent(scope, _event(kind, {"symbol": "BTCUSDT"}, f"ref-{kind}"), seq), scope=scope
         )
-        await router.prepare_user_event_notification(stored, scope=scope)
     assert money_calls == []
 
     closed = StoredEvent(
-        scope=scope,
-        event=_event(
-            "POSITION_CLOSED", {"symbol": "BTCUSDT", "realized_gross": "10"}, trade_ref="ref-closed"
-        ),
-        seq=5,
+        scope,
+        _event("POSITION_CLOSED", {"symbol": "BTCUSDT", "realized_gross": "10"}, "ref-closed"),
+        5,
     )
     planned = await router.prepare_user_event_notification(closed, scope=scope)
-    assert planned is not None
-    assert money_calls == ["ref-closed"]
+    assert planned is not None and money_calls == ["ref-closed"]
     assert "Итог сделки: 9,5 USDT" in planned[0].text
 
 
-async def test_p1_worker_does_not_hammer_recover_expired_on_every_idle_poll(db: Database) -> None:
-    outbox = NotificationOutboxRepo(db)
-    recover_calls = 0
-    orig_recover = outbox.recover_expired
+async def test_p1_worker_does_not_hammer_recover_expired_on_every_idle_poll(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox, calls = NotificationOutboxRepo(db), 0
+    orig = outbox.recover_expired
 
-    async def spy_recover(*args, **kwargs):
-        nonlocal recover_calls
-        recover_calls += 1
-        return await orig_recover(*args, **kwargs)
+    async def spy(*a: Any, **kw: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return await orig(*a, **kw)
 
-    outbox.recover_expired = spy_recover  # type: ignore[method-assign]
+    monkeypatch.setattr(outbox, "recover_expired", spy)
     worker = TelegramOutboxWorker(
         sender=lambda _c, _t: asyncio.sleep(0),
         db=db,
@@ -300,9 +241,7 @@ async def test_p1_worker_does_not_hammer_recover_expired_on_every_idle_poll(db: 
     )
     await worker.start()
     try:
-        # 2 workers polling every 10ms over 80ms (~16 ticks),
-        # yet recover_expired runs only once (on startup).
         await asyncio.sleep(0.08)
-        assert recover_calls == 1
+        assert calls == 1
     finally:
         await worker.stop(timeout=1.0)

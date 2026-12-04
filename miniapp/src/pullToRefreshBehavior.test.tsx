@@ -1,9 +1,4 @@
-/** Pull-to-refresh in jsdom: the gesture, the indicator and the one refresh
- * it performs. This is the app's only manual refresh path, so it is asserted
- * end to end against the real shell and the real resource owner. */
-
 // @vitest-environment jsdom
-
 import '@testing-library/jest-dom/vitest'
 import { useRef } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,7 +7,7 @@ import { api, ApiError } from './api'
 import { AppShell } from './components/AppShell'
 import { PullToRefresh } from './components/PullToRefresh'
 import { MiniAppResources } from './resources'
-import type { DashboardDTO } from './types'
+import { AUTH, installTelegramSession, makeDashboard, makePositionPage, makeStatus, noop } from '../test/fixtures'
 
 afterEach(() => {
   cleanup()
@@ -20,42 +15,23 @@ afterEach(() => {
   delete (window as unknown as { Telegram?: unknown }).Telegram
 })
 
-const AUTH = { initData: 'test' }
-const noop = () => {}
-
-function dashboard(): DashboardDTO {
-  return {
-    copy_state: 'active',
-    system_state: 'ready',
-    account_masked: '0xABC…DEF',
-    signer_masked: '0x111…222',
-    risk_percent: '0.01',
-    open_positions: 0,
-    notification_enabled: true,
-    is_admin: false,
-    snapshot_captured_at: '2026-09-10T00:00:00Z',
-    overview: {
-      as_of: '2026-09-10T00:00:00Z',
-      freshness: 'fresh',
-      open_count: 0,
-      unrealized_pnl_usdt: '0',
-      available_usdt: '100',
-      protected_count: 0,
-      risk_coverage: 'complete',
-    },
-  }
-}
-
-function Harness({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
+function PullView({ onRefresh }: { onRefresh: () => Promise<unknown> }) {
   const scroller = useRef<HTMLDivElement | null>(null)
   return (
     <div className="shell">
       <PullToRefresh scroller={scroller} onRefresh={onRefresh} />
-      <div className="shell-content" ref={scroller}>
-        <p>content</p>
-      </div>
+      <div className="shell-content" ref={scroller}><p>content</p></div>
     </div>
   )
+}
+
+function renderPull(onRefresh: () => Promise<unknown> = async () => {}) {
+  const { container } = render(<PullView onRefresh={onRefresh} />)
+  return {
+    scroller: container.querySelector('.shell-content') as HTMLElement,
+    indicator: container.querySelector('.pull-refresh') as HTMLElement,
+    shell: container.querySelector('.shell') as HTMLElement,
+  }
 }
 
 function pull(element: HTMLElement, distance: number) {
@@ -64,22 +40,11 @@ function pull(element: HTMLElement, distance: number) {
 }
 
 describe('pull-to-refresh behavior', () => {
-  it('stays invisible until the surface is actually pulled', () => {
-    const { container } = render(<Harness onRefresh={async () => {}} />)
-    const indicator = container.querySelector('.pull-refresh')
-    const shell = container.querySelector('.shell') as HTMLElement
-    expect(indicator?.getAttribute('data-phase')).toBe('idle')
-    // The shell owns the pull variables: they open the gap the indicator sits
-    // in, so a full-width band never slides over the content it belongs to.
+  it('stays invisible at rest, tracks distance live, and becomes ready at threshold', () => {
+    const { scroller, indicator, shell } = renderPull()
+    expect(indicator.getAttribute('data-phase')).toBe('idle')
     expect(shell.style.getPropertyValue('--pull-distance')).toBe('0px')
     expect(shell.style.getPropertyValue('--pull-progress')).toBe('0')
-  })
-
-  it('teaches the gesture: distance follows the finger, ready only at the threshold', () => {
-    const { container } = render(<Harness onRefresh={async () => {}} />)
-    const scroller = container.querySelector('.shell-content') as HTMLElement
-    const indicator = container.querySelector('.pull-refresh') as HTMLElement
-    const shell = container.querySelector('.shell') as HTMLElement
 
     pull(scroller, 30)
     expect(indicator.getAttribute('data-phase')).toBe('pulling')
@@ -93,36 +58,33 @@ describe('pull-to-refresh behavior', () => {
     expect(screen.getByText('Отпустите для обновления')).toBeDefined()
   })
 
-  it('taps the finger once at the threshold and eases the gap shut afterwards', () => {
+  it('triggers haptic at threshold, eases gap shut on release, and hands vertical swipes back to Telegram', () => {
     const impact = vi.fn()
-    ;(window as unknown as { Telegram?: unknown }).Telegram = {
-      WebApp: { initData: 't', HapticFeedback: { impactOccurred: impact } },
-    }
-    const onRefresh = vi.fn().mockResolvedValue(undefined)
-    const { container } = render(<Harness onRefresh={onRefresh} />)
-    const scroller = container.querySelector('.shell-content') as HTMLElement
-    const shell = container.querySelector('.shell') as HTMLElement
+    const disableVerticalSwipes = vi.fn()
+    const enableVerticalSwipes = vi.fn()
+    installTelegramSession('t', {
+      HapticFeedback: { impactOccurred: impact },
+      disableVerticalSwipes,
+      enableVerticalSwipes,
+    })
+    const { scroller, shell } = renderPull(vi.fn().mockResolvedValue(undefined))
 
     pull(scroller, 80)
+    expect(disableVerticalSwipes).toHaveBeenCalled()
     expect(impact).toHaveBeenCalledTimes(1)
     expect(impact).toHaveBeenCalledWith('light')
-    // The arc holds its full turn while the finger rests at the threshold.
     expect(shell.style.getPropertyValue('--pull-progress')).toBe('1')
     expect(shell.style.getPropertyValue('--pull-ease')).toBe('0ms')
 
     fireEvent.touchEnd(scroller)
-    // Releasing switches the gap to its easing curve so it folds shut smoothly.
+    expect(enableVerticalSwipes).toHaveBeenCalled()
     expect(shell.style.getPropertyValue('--pull-ease')).toBe('260ms')
-    // The gap rests at the spinner's own height while the read is in flight
-    // instead of keeping the whole travel on screen.
     expect(shell.style.getPropertyValue('--pull-distance')).toBe('44px')
   })
 
-  it('refreshes once on release past the threshold and folds back afterwards', async () => {
+  it('refreshes once on release past threshold and folds back afterwards', async () => {
     const onRefresh = vi.fn().mockResolvedValue(undefined)
-    const { container } = render(<Harness onRefresh={onRefresh} />)
-    const scroller = container.querySelector('.shell-content') as HTMLElement
-    const indicator = container.querySelector('.pull-refresh') as HTMLElement
+    const { scroller, indicator } = renderPull(onRefresh)
 
     pull(scroller, 80)
     fireEvent.touchEnd(scroller)
@@ -134,77 +96,35 @@ describe('pull-to-refresh behavior', () => {
     expect(onRefresh).toHaveBeenCalledTimes(1)
   })
 
-  it('a short pull does nothing at all', () => {
+  it('ignores short pulls and never arms when scrolled away from the top', () => {
     const onRefresh = vi.fn()
-    const { container } = render(<Harness onRefresh={onRefresh} />)
-    const scroller = container.querySelector('.shell-content') as HTMLElement
+    const { scroller, indicator } = renderPull(onRefresh)
     pull(scroller, 20)
     fireEvent.touchEnd(scroller)
     expect(onRefresh).not.toHaveBeenCalled()
-    expect((container.querySelector('.pull-refresh') as HTMLElement).getAttribute('data-phase')).toBe('idle')
-  })
+    expect(indicator.getAttribute('data-phase')).toBe('idle')
 
-  it('never arms while the surface is scrolled away from the top', () => {
-    const onRefresh = vi.fn()
-    const { container } = render(<Harness onRefresh={onRefresh} />)
-    const scroller = container.querySelector('.shell-content') as HTMLElement
     scroller.scrollTop = 240
     pull(scroller, 120)
     fireEvent.touchEnd(scroller)
     expect(onRefresh).not.toHaveBeenCalled()
   })
 
-  it('hands the vertical gesture back to Telegram on release', () => {
-    const disable = vi.fn()
-    const enable = vi.fn()
-    ;(window as unknown as { Telegram?: unknown }).Telegram = {
-      WebApp: { initData: 't', disableVerticalSwipes: disable, enableVerticalSwipes: enable },
-    }
-    const { container } = render(<Harness onRefresh={vi.fn()} />)
-    const scroller = container.querySelector('.shell-content') as HTMLElement
-    pull(scroller, 40)
-    expect(disable).toHaveBeenCalled()
-    fireEvent.touchEnd(scroller)
-    expect(enable).toHaveBeenCalled()
-  })
-
-  it('the shell pull re-reads mounted screens authoritatively', async () => {
+  it('the shell pull re-reads mounted screens authoritatively and reports failures', async () => {
     const resources = new MiniAppResources(AUTH, 'pull-shell')
-    const loader = vi.spyOn(api, 'dashboard').mockResolvedValue(dashboard())
-    vi.spyOn(api, 'positions').mockResolvedValue({ positions: [], count: 0, system_state: 'ready', is_stale: false, snapshot_captured_at: null } as never)
-    vi.spyOn(api, 'status').mockResolvedValue({} as never)
-    const { container } = render(
-      <AppShell auth={AUTH} resources={resources} onNotConnected={noop} accountMasked={null} />,
-    )
+    const loader = vi.spyOn(api, 'dashboard').mockResolvedValue(makeDashboard({ copy_state: 'active', open_positions: 0 }))
+    vi.spyOn(api, 'positions').mockResolvedValue(makePositionPage({ snapshot_captured_at: null }))
+    vi.spyOn(api, 'status').mockResolvedValue(makeStatus())
+    const { container } = render(<AppShell auth={AUTH} resources={resources} onNotConnected={noop} accountMasked={null} />)
     await waitFor(() => expect(loader).toHaveBeenCalledTimes(1))
 
     const scroller = container.querySelector('.shell-content') as HTMLElement
     pull(scroller, 90)
-    await act(async () => {
-      fireEvent.touchEnd(scroller)
-    })
+    await act(async () => { fireEvent.touchEnd(scroller) })
     await waitFor(() => expect(loader.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 3000 })
-    // The pull forces the authoritative read regardless of cache age.
     expect(loader.mock.calls.at(-1)?.[1]).toBe(true)
-  })
 
-  it('a failed pull reports failure instead of a false success', async () => {
-    const resources = new MiniAppResources(AUTH, 'pull-failure')
-    vi.spyOn(api, 'dashboard').mockResolvedValue(dashboard())
-    vi.spyOn(api, 'positions').mockResolvedValue({
-      positions: [],
-      count: 0,
-      system_state: 'ready',
-      is_stale: false,
-      snapshot_captured_at: null,
-    } as never)
-    vi.spyOn(api, 'status').mockResolvedValue({} as never)
-    render(<AppShell auth={AUTH} resources={resources} onNotConnected={noop} accountMasked={null} />)
-    await waitFor(() => expect(resources.hasSubscribers('dashboard')).toBe(true))
-
-    vi.spyOn(api, 'dashboard').mockRejectedValue(new ApiError(0, 'network_error', 'down'))
-    // The indicator and the haptic read the outcome: a pull whose reads failed
-    // must not settle as success while the numbers on screen never changed.
+    loader.mockRejectedValue(new ApiError(0, 'network_error', 'down'))
     await expect(resources.pullRefresh()).rejects.toThrow('pull refresh incomplete')
   })
 })

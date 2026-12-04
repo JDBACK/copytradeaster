@@ -1,12 +1,6 @@
-/** Session-scoped mutation lock store extracted from MiniAppResources.
- *
- * Keeps synchronous double-tap protection and cross-remount ambiguous-write
- * uncertainty completely separated from the DTO read/fencing engine. */
-
 import type { ResourceKey } from './resources'
 
 export type MutationKey = 'pause-resume' | 'risk' | 'notifications' | 'account-builder'
-
 export type MutationUnknownReason =
   | 'pause'
   | 'resume'
@@ -28,9 +22,7 @@ const MUTATION_RESOURCE_KEY: Record<MutationKey, ResourceKey> = {
   'account-builder': 'accountBuilder',
 }
 
-export function mutationResourceKey(key: MutationKey): ResourceKey {
-  return MUTATION_RESOURCE_KEY[key]
-}
+export const mutationResourceKey = (key: MutationKey): ResourceKey => MUTATION_RESOURCE_KEY[key]
 
 export class MutationLockStore {
   private readonly locks = new Map<MutationKey, MutationLock>()
@@ -51,13 +43,8 @@ export class MutationLockStore {
     }
   }
 
-  isLocked(key: MutationKey): boolean {
-    return this.locks.has(key)
-  }
-
-  state(key: MutationKey): MutationLockState | null {
-    return this.locks.get(key)?.state ?? null
-  }
+  isLocked = (key: MutationKey): boolean => this.locks.has(key)
+  state = (key: MutationKey): MutationLockState | null => this.locks.get(key)?.state ?? null
 
   unknownReason(key: MutationKey): MutationUnknownReason | null {
     const current = this.locks.get(key)
@@ -75,16 +62,14 @@ export class MutationLockStore {
     sinceRevision: number,
     onChange: (resourceKey: ResourceKey) => void,
   ): boolean {
-    const current = this.locks.get(key)
-    if (current?.state !== 'active') return false
+    if (this.locks.get(key)?.state !== 'active') return false
     this.locks.set(key, { state: 'unknown', reason, sinceRevision })
     onChange(mutationResourceKey(key))
     return true
   }
 
   resolveUnknown(key: MutationKey, onChange: (resourceKey: ResourceKey) => void): boolean {
-    const current = this.locks.get(key)
-    if (current?.state !== 'unknown') return false
+    if (this.locks.get(key)?.state !== 'unknown') return false
     this.locks.delete(key)
     onChange(mutationResourceKey(key))
     return true

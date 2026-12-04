@@ -1,11 +1,4 @@
-"""Read one episode's proven money for notification copy.
-
-The close card must not print a second competing number: when every cost is
-proven it prints the net result, and while the costs are still unproven it says
-so instead of showing a gross figure the user would read as final. This module
-is the read port behind that decision, so the notification layer never talks to
-history repositories itself.
-"""
+"""Proven episode money read port for notification copy."""
 
 from __future__ import annotations
 
@@ -22,18 +15,11 @@ from copytradeaster.storage.history import HistoryRepository, HistoryScope
 class EpisodeMoneyReader(Protocol):
     async def money_for(
         self, scope: HistoryScope, trade_ref: str
-    ) -> Mapping[str, EpisodeMoneyView]:
-        """Proven money for one owned trade ref; empty when it is not provable."""
-        ...
+    ) -> Mapping[str, EpisodeMoneyView]: ...
 
 
 class SqliteEpisodeMoneyReader:
-    """Batch accountant over durable storage; never guesses a missing component.
-
-    ``load_episode_money`` raises when the durable facts moved under the read, so
-    a concurrent publication falls back to the honest gross copy instead of
-    printing mixed-revision money.
-    """
+    """Batch accountant over durable storage; returns empty on stale/unprovable money."""
 
     def __init__(
         self,
@@ -42,34 +28,27 @@ class SqliteEpisodeMoneyReader:
         *,
         quantity_assets: Mapping[str, str | None] | None = None,
     ) -> None:
-        self._episodes = episodes
-        self._history = history
+        self._episodes, self._history = episodes, history
         self._quantity_assets = dict(quantity_assets or {})
 
     async def money_for(
         self, scope: HistoryScope, trade_ref: str
     ) -> Mapping[str, EpisodeMoneyView]:
-        if not isinstance(trade_ref, str) or not trade_ref:
+        if (
+            not isinstance(trade_ref, str)
+            or not trade_ref
+            or (stored := await self._episodes.get(scope, trade_ref)) is None
+        ):
             return {}
-        stored = await self._episodes.get(scope, trade_ref)
-        if stored is None:
-            return {}
+        ref = stored.episode.public_ref
         try:
             batch = await load_episode_money(
-                scope,
-                (stored.episode.public_ref,),
-                history_repo=self._history,
-                episodes_repo=self._episodes,
+                scope, (ref,), history_repo=self._history, episodes_repo=self._episodes
             )
         except (EpisodeMoneyStale, ValueError):
-            # Concurrent publication or an unusable ref: the card falls back to
-            # the honest gross copy rather than printing mixed-revision money.
             return {}
-        money = batch.money.get(stored.episode.public_ref)
-        if money is None:
+        if (money := batch.money.get(ref)) is None:
             return {}
-        # Imported here, not at module scope: trade_views imports the
-        # notification cards, which import this package's router.
         from copytradeaster.application.trade_views import present_trade
 
         view = present_trade(
@@ -78,9 +57,4 @@ class SqliteEpisodeMoneyReader:
             money=money,
             revision=stored.revision,
         ).money
-        if view is None:
-            return {}
-        return {stored.episode.public_ref: view, trade_ref: view}
-
-
-__all__ = ["EpisodeMoneyReader", "SqliteEpisodeMoneyReader"]
+        return {} if view is None else {ref: view, trade_ref: view}

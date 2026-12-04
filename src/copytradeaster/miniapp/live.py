@@ -5,54 +5,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from websockets.asyncio.client import connect as default_ws_factory
 
 from copytradeaster.aster.user_stream import StreamEvent, UserStream
 from copytradeaster.logging_utils import get_logger
-from copytradeaster.miniapp.live_hub import (
-    EVICT_SENTINEL,
-    LIVE_QUEUE_MAX,
-    LIVE_TICKET_TTL_S,
-    MAX_CONNECTIONS_GLOBAL,
-    MAX_CONNECTIONS_PER_USER,
-    MAX_PRE_AUTH_CONNECTIONS,
-    MAX_TICKETS_GLOBAL,
-    MAX_TICKETS_PER_USER,
-    LiveGrant,
-    LiveTicketRateLimitError,
-    LiveTicketStore,
-    MiniAppLiveHub,
-    _ticket_digest,
-)
-from copytradeaster.miniapp.live_quotes import (
-    LIVE_MARK_ACK_TIMEOUT_S,
-    MARK_FALLBACK_FRESH_S,
-    MARK_FALLBACK_INTERVAL_S,
-    MARK_FRAME_FRESH_S,
-    MARK_RENDER_CADENCE_S,
-    MARKET_BACKOFF_INITIAL_S,
-    MARKET_BACKOFF_MAX_S,
-    MarkPriceCoordinator,
-    MarkQuoteTimings,
-    _fresh,
-    _mark_prices,
-)
+from copytradeaster.miniapp import live_hub as _hub
+from copytradeaster.miniapp import live_quotes as _q
 from copytradeaster.storage.repositories import TelegramUserRepo
-from copytradeaster.trading.coordinator import FollowerRuntime
 
 if TYPE_CHECKING:
     from copytradeaster.app import App
+    from copytradeaster.trading.coordinator import FollowerRuntime
 
 log = get_logger(__name__)
-
-FOLLOWER_SYNC_INTERVAL_S = 1.0
-FOLLOWER_EVENT_DEBOUNCE_S = 0.2
-FOLLOWER_IDLE_DETACH_TTL_S = 60.0
+LiveGrant, LiveTicketRateLimitError = _hub.LiveGrant, _hub.LiveTicketRateLimitError
+LiveTicketStore, MiniAppLiveHub = _hub.LiveTicketStore, _hub.MiniAppLiveHub
+_mark_prices, LIVE_MARK_ACK_TIMEOUT_S = _q._mark_prices, _q.LIVE_MARK_ACK_TIMEOUT_S
+MARK_FALLBACK_FRESH_S = _q.MARK_FALLBACK_FRESH_S
+MARK_FALLBACK_INTERVAL_S = _q.MARK_FALLBACK_INTERVAL_S
+MARK_FRAME_FRESH_S, MARK_RENDER_CADENCE_S = _q.MARK_FRAME_FRESH_S, _q.MARK_RENDER_CADENCE_S
+MARKET_BACKOFF_INITIAL_S = _q.MARKET_BACKOFF_INITIAL_S
+MARKET_BACKOFF_MAX_S = _q.MARKET_BACKOFF_MAX_S
+FOLLOWER_SYNC_INTERVAL_S, FOLLOWER_EVENT_DEBOUNCE_S, FOLLOWER_IDLE_DETACH_TTL_S = 1.0, 0.2, 60.0
 FOLLOWER_EVENT_TYPES = frozenset(
     {"ACCOUNT_UPDATE", "ORDER_TRADE_UPDATE", "ACCOUNT_CONFIG_UPDATE", "MARGIN_CALL"}
 )
@@ -65,7 +43,20 @@ class _FollowerHandle:
     task: asyncio.Task[None]
 
 
-class MiniAppLiveRuntime:
+def _is_real(rt: Any) -> bool:
+    return getattr(rt, "execution_mode", "REAL") == "REAL"
+
+
+async def _wait_events(*events: asyncio.Event, timeout: float | None = None) -> set[asyncio.Event]:
+    tasks = {asyncio.create_task(ev.wait()): ev for ev in events}
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await _q.cancel_tasks(tuple(tasks))
+    return {tasks[t] for t in done}
+
+
+class MiniAppLiveRuntime(_q.MarkQuoteMixin):
     """Own on-demand follower private streams, shared mark stream, tickets and fan-out."""
 
     def __init__(
@@ -79,151 +70,66 @@ class MiniAppLiveRuntime:
     ) -> None:
         if follower_idle_ttl_s < 0:
             raise ValueError("follower_idle_ttl_s must be non-negative")
-        self.app = app
-        self._clock = clock
-        self._follower_idle_ttl_s = float(follower_idle_ttl_s)
-        self._wake_supervisor = asyncio.Event()
+        self.app, self._clock, self._follower_idle_ttl_s = app, clock, float(follower_idle_ttl_s)
+        self._wake_supervisor, self._stop = asyncio.Event(), asyncio.Event()
         self.hub = MiniAppLiveHub(on_subscriber_change=self._on_subscriber_change)
-        self.tickets = LiveTicketStore()
-        self._users = TelegramUserRepo(app.db)
-        self._user_stream_factory = user_stream_factory
-        self._market_ws_factory = market_ws_factory
-        self._stop = asyncio.Event()
-        self._supervisor_task: asyncio.Task[None] | None = None
-        self._market_task: asyncio.Task[None] | None = None
-        self._fallback_task: asyncio.Task[None] | None = None
+        self.tickets, self._users = LiveTicketStore(), TelegramUserRepo(app.db)
+        self._user_stream_factory, self._market_ws_factory = user_stream_factory, market_ws_factory
+        self._tasks: tuple[asyncio.Task[None], ...] = ()
         self._followers: dict[str, _FollowerHandle] = {}
         self._idle_since: dict[str, float] = {}
         self._private_health: dict[str, bool] = {}
-        self._quotes = MarkPriceCoordinator(timings=self._quote_timings)
+        self._init_quote_state()
         self._unsubscribe = app.follower_snapshots.subscribe(self.hub.publish_snapshot)
 
-    def _ensure_quotes(self) -> MarkPriceCoordinator:
-        quotes = self.__dict__.get("_quotes")
-        if quotes is None:
-            quotes = MarkPriceCoordinator(timings=self._quote_timings)
-            self.__dict__["_quotes"] = quotes
-        return quotes
-
-    @staticmethod
-    def _quote_timings() -> MarkQuoteTimings:
-        return MarkQuoteTimings(
-            ack_timeout_s=LIVE_MARK_ACK_TIMEOUT_S,
-            backoff_initial_s=MARKET_BACKOFF_INITIAL_S,
-            backoff_max_s=MARKET_BACKOFF_MAX_S,
-            fallback_interval_s=MARK_FALLBACK_INTERVAL_S,
-            fallback_fresh_s=MARK_FALLBACK_FRESH_S,
-            frame_fresh_s=MARK_FRAME_FRESH_S,
-            render_cadence_s=MARK_RENDER_CADENCE_S,
-        )
-
-    @property
-    def _market_frames(self) -> dict[str, float]:
-        return self._ensure_quotes().market_frames
-
-    @_market_frames.setter
-    def _market_frames(self, value: dict[str, float]) -> None:
-        self._ensure_quotes().market_frames = value
-
-    @property
-    def _fallback_quotes_at(self) -> dict[str, float]:
-        return self._ensure_quotes().fallback_quotes_at
-
-    @_fallback_quotes_at.setter
-    def _fallback_quotes_at(self, value: dict[str, float]) -> None:
-        self._ensure_quotes().fallback_quotes_at = value
-
-    @property
-    def _pending_marks(self) -> dict[str, Decimal]:
-        return self._ensure_quotes().pending_marks
-
-    @_pending_marks.setter
-    def _pending_marks(self, value: dict[str, Decimal]) -> None:
-        self._ensure_quotes().pending_marks = value
-
-    @property
-    def _marks_flushed_at(self) -> float:
-        return self._ensure_quotes().marks_flushed_at
-
-    @_marks_flushed_at.setter
-    def _marks_flushed_at(self, value: float) -> None:
-        self._ensure_quotes().marks_flushed_at = value
-
-    @property
-    def _quotes_live(self) -> bool:
-        return self._ensure_quotes().quotes_live
-
-    @_quotes_live.setter
-    def _quotes_live(self, value: bool) -> None:
-        self._ensure_quotes().quotes_live = value
-
     async def start(self) -> None:
-        if self._supervisor_task is not None:
+        if self._tasks:
             return
         self._stop.clear()
-        self._supervisor_task = asyncio.create_task(
-            self._supervise_followers(), name="miniapp-follower-streams"
+        specs = (
+            ("miniapp-follower-streams", self._supervise_followers),
+            ("miniapp-mark-price-stream", self._run_market_stream),
+            ("miniapp-mark-price-fallback", self._run_mark_fallback),
         )
-        self._market_task = asyncio.create_task(
-            self._run_market_stream(), name="miniapp-mark-price-stream"
-        )
-        self._fallback_task = asyncio.create_task(
-            self._run_mark_fallback(), name="miniapp-mark-price-fallback"
-        )
+        self._tasks = tuple(asyncio.create_task(fn(), name=name) for name, fn in specs)
 
     async def stop(self) -> None:
         self._stop.set()
         self._wake_supervisor.set()
-        self._ensure_quotes().cancel_flush_timer()
-        tasks = [
-            task
-            for task in (self._supervisor_task, self._market_task, self._fallback_task)
-            if task is not None
-        ]
-        self._supervisor_task = None
-        self._market_task = None
-        self._fallback_task = None
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        for account_id in tuple(self._followers):
-            await self._stop_follower(account_id, drop_hub=True)
-        self._ensure_quotes().cancel_flush_timer()
+        self.cancel_flush_timer()
+        tasks, self._tasks = self._tasks, ()
+        await _q.cancel_tasks(tasks)
+        for aid in tuple(self._followers):
+            await self._stop_follower(aid, drop_hub=True)
+        self.cancel_flush_timer()
         self._unsubscribe()
 
-    async def issue_ticket(self, user_id: int) -> dict[str, Any] | None:
+    async def _authorized_account(self, user_id: int, expected: str | None = None) -> str | None:
         # access_enabled is the sole interactive auth boundary (never blocked_at).
         row = await self._users.get(user_id)
         if row is None or not int(row["access_enabled"]) or row["account_id"] is None:
             return None
-        account_id = str(row["account_id"])
-        if self.app.follower_registry.get(account_id) is None:
+        aid = str(row["account_id"])
+        if (expected is not None and aid != expected) or not self.app.follower_registry.get(aid):
             return None
-        token = await self.tickets.issue(LiveGrant(int(user_id), account_id))
-        return {"ticket": token, "expires_in": int(self.tickets.ttl_s)}
+        return aid
+
+    async def issue_ticket(self, user_id: int) -> dict[str, Any] | None:
+        if (aid := await self._authorized_account(user_id)) is None:
+            return None
+        tok = await self.tickets.issue(LiveGrant(int(user_id), aid))
+        return {"ticket": tok, "expires_in": int(self.tickets.ttl_s)}
 
     async def consume_ticket(self, token: str) -> LiveGrant | None:
-        grant = await self.tickets.consume(token)
-        if grant is None:
+        if (g := await self.tickets.consume(token)) is None:
             return None
-        row = await self._users.get(grant.user_id)
-        if (
-            row is None
-            or not int(row["access_enabled"])
-            or str(row["account_id"] or "") != grant.account_id
-            or self.app.follower_registry.get(grant.account_id) is None
-        ):
-            return None
-        return grant
+        return g if await self._authorized_account(g.user_id, g.account_id) else None
 
     async def evict_user(self, user_id: int, close_code: int = 4003) -> int:
-        """Close active sockets and purge pending tickets for a revoked user."""
         await self.tickets.purge_user(user_id)
         return await self.hub.evict_user(user_id, close_code=close_code)
 
     async def evict_account(self, account_id: str, close_code: int = 4003) -> int:
-        """Close active sockets, purge pending tickets and stop streams for an account."""
         await self.tickets.purge_account(account_id)
         evicted = await self.hub.evict_account(account_id, close_code=close_code)
         await self._stop_follower(account_id, drop_hub=True)
@@ -232,13 +138,15 @@ class MiniAppLiveRuntime:
     def publish_history(self, account_id: str) -> None:
         self.hub.publish_history(account_id)
 
+    def _set_private_health(self, account_id: str, live: bool) -> None:
+        self._private_health[account_id] = live
+        self._publish_health(account_id)
+
     def _on_subscriber_change(self, account_id: str, count: int) -> None:
         if count > 0:
             self._idle_since.pop(account_id, None)
-            runtime = self.app.follower_registry.get(account_id)
-            if runtime is not None and getattr(runtime, "execution_mode", "REAL") != "REAL":
-                self._private_health[account_id] = True
-                self._publish_health(account_id)
+            if (rt := self.app.follower_registry.get(account_id)) is not None and not _is_real(rt):
+                self._set_private_health(account_id, True)
             self._wake_supervisor.set()
         elif account_id in self._followers:
             self._idle_since.setdefault(account_id, self._clock())
@@ -250,78 +158,42 @@ class MiniAppLiveRuntime:
             while not self._stop.is_set():
                 await self._sync_followers_once()
                 self._wake_supervisor.clear()
-                stop_wait = asyncio.create_task(self._stop.wait())
-                wake_wait = asyncio.create_task(self._wake_supervisor.wait())
-                try:
-                    await asyncio.wait(
-                        {stop_wait, wake_wait},
-                        timeout=FOLLOWER_SYNC_INTERVAL_S,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    for task in (stop_wait, wake_wait):
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+                await _wait_events(
+                    self._stop, self._wake_supervisor, timeout=FOLLOWER_SYNC_INTERVAL_S
+                )
         finally:
-            for account_id in tuple(self._followers):
-                await self._stop_follower(account_id, drop_hub=True)
+            for aid in tuple(self._followers):
+                await self._stop_follower(aid, drop_hub=True)
 
     async def _sync_followers_once(self) -> None:
-        now = self._clock()
-        registry_by_id = {
-            runtime.account_id: runtime for runtime in self.app.follower_registry.snapshot()
-        }
-        active_accounts = self.hub.active_accounts()
-
-        # 1. Evict removed accounts (`4003`), restart replaced/mode-changed streams
-        #    without closing active WS sessions, and detach streams past idle TTL.
-        for account_id, handle in tuple(self._followers.items()):
-            current = registry_by_id.get(account_id)
-            if current is None:
-                await self.evict_account(account_id, close_code=4003)
-                continue
-            if (
-                current is not handle.runtime
-                or getattr(current, "execution_mode", "REAL") != "REAL"
-            ):
-                await self._stop_follower(account_id, drop_hub=False)
-                continue
-            if account_id in active_accounts:
-                self._idle_since.pop(account_id, None)
-                continue
-            idle_started = self._idle_since.setdefault(account_id, now)
-            if now - idle_started >= self._follower_idle_ttl_s:
-                await self._stop_follower(account_id, drop_hub=False)
-
-        # 2. Attach on-demand streams (REAL) or mark live health (SHADOW) for subscribed accounts.
-        for account_id in active_accounts:
-            runtime = registry_by_id.get(account_id)
-            if runtime is None:
-                await self.evict_account(account_id, close_code=4003)
-                continue
-            if getattr(runtime, "execution_mode", "REAL") == "REAL":
-                if account_id not in self._followers:
-                    self._start_follower(runtime)
-            else:
-                self._private_health[account_id] = True
-                self._publish_health(account_id)
-
-        # 3. Clean stale SHADOW private health entries once unsubscribed or removed.
-        for account_id in tuple(self._private_health):
-            if account_id not in self._followers and account_id not in active_accounts:
-                self._private_health.pop(account_id, None)
-
-    def _start_follower(self, runtime: FollowerRuntime) -> None:
-        stop = asyncio.Event()
-        task = asyncio.create_task(
-            self._run_follower(runtime, stop),
-            name=f"miniapp-follower-stream:{runtime.account_id}",
-        )
-        self._followers[runtime.account_id] = _FollowerHandle(runtime, stop, task)
-        self._idle_since.pop(runtime.account_id, None)
-        self._private_health[runtime.account_id] = False
-        self._publish_health(runtime.account_id)
+        now, active = self._clock(), self.hub.active_accounts()
+        reg = {rt.account_id: rt for rt in self.app.follower_registry.snapshot()}
+        for aid, h in tuple(self._followers.items()):
+            cur = reg.get(aid)
+            if cur is None:
+                await self.evict_account(aid, close_code=4003)
+            elif cur is not h.runtime or not _is_real(cur):
+                await self._stop_follower(aid, drop_hub=False)
+            elif aid in active:
+                self._idle_since.pop(aid, None)
+            elif now - self._idle_since.setdefault(aid, now) >= self._follower_idle_ttl_s:
+                await self._stop_follower(aid, drop_hub=False)
+        for aid in active:
+            if (rt := reg.get(aid)) is None:
+                await self.evict_account(aid, close_code=4003)
+            elif not _is_real(rt):
+                self._set_private_health(aid, True)
+            elif aid not in self._followers:
+                stop = asyncio.Event()
+                t = asyncio.create_task(
+                    self._run_follower(rt, stop), name=f"miniapp-follower-stream:{aid}"
+                )
+                self._followers[aid] = _FollowerHandle(rt, stop, t)
+                self._idle_since.pop(aid, None)
+                self._set_private_health(aid, False)
+        for aid in tuple(self._private_health):
+            if aid not in self._followers and aid not in active:
+                self._private_health.pop(aid, None)
 
     async def _stop_follower(self, account_id: str, *, drop_hub: bool = True) -> None:
         handle = self._followers.pop(account_id, None)
@@ -332,214 +204,86 @@ class MiniAppLiveRuntime:
         if handle is None:
             return
         handle.stop.set()
-        handle.task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await handle.task
-        close_key = getattr(handle.runtime.client, "close_listen_key", None)
-        if callable(close_key):
+        await _q.cancel_tasks((handle.task,))
+        if callable(close_key := getattr(handle.runtime.client, "close_listen_key", None)):
             with contextlib.suppress(Exception):
                 await close_key(account_id)
 
     async def _run_follower(self, runtime: FollowerRuntime, stop: asyncio.Event) -> None:
-        dirty = asyncio.Event()
-        refresh_lock = asyncio.Lock()
-        stream_state = {"socket_live": False}
+        aid, dirty, lock, live_sock = runtime.account_id, asyncio.Event(), asyncio.Lock(), False
 
-        async def refresh(*, connected_boundary: bool = False) -> None:
-            async with refresh_lock:
-                if self.app.follower_registry.get(runtime.account_id) is not runtime:
+        async def refresh(*, boundary: bool = False) -> None:
+            async with lock:
+                if self.app.follower_registry.get(aid) is not runtime:
                     return
                 try:
                     await self.app.coordinator.snapshot_follower(runtime)
                 except Exception as exc:
-                    self._private_health[runtime.account_id] = False
-                    self._publish_health(runtime.account_id)
+                    self._set_private_health(aid, False)
                     log.warning(
                         "follower live snapshot failed account_id=%s class=%s",
-                        runtime.account_id,
+                        aid,
                         type(exc).__name__,
                     )
-                    if connected_boundary:
+                    if boundary:
                         raise
                     return
-                self._private_health[runtime.account_id] = stream_state["socket_live"]
-                self._publish_health(runtime.account_id)
+                self._set_private_health(aid, live_sock)
 
-        async def on_event(event: StreamEvent) -> None:
-            if str(event.raw.get("e") or "") in FOLLOWER_EVENT_TYPES:
+        async def on_event(ev: StreamEvent) -> None:
+            if str(ev.raw.get("e") or "") in FOLLOWER_EVENT_TYPES:
                 dirty.set()
 
-        async def on_reconnect() -> None:
-            stream_state["socket_live"] = False
-            self._private_health[runtime.account_id] = False
-            self._publish_health(runtime.account_id)
-
         async def on_connected() -> None:
-            stream_state["socket_live"] = True
-            await refresh(connected_boundary=True)
+            nonlocal live_sock
+            live_sock = True
+            await refresh(boundary=True)
 
-        async def on_disconnected() -> None:
-            stream_state["socket_live"] = False
-            self._private_health[runtime.account_id] = False
-            self._publish_health(runtime.account_id)
+        async def on_lost() -> None:
+            nonlocal live_sock
+            live_sock = False
+            self._set_private_health(aid, False)
 
         async def refresh_worker() -> None:
-            while not stop.is_set():
-                dirty_wait = asyncio.create_task(dirty.wait())
-                stop_wait = asyncio.create_task(stop.wait())
-                try:
-                    done, _ = await asyncio.wait(
-                        {dirty_wait, stop_wait}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    for task in (dirty_wait, stop_wait):
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(dirty_wait, stop_wait, return_exceptions=True)
-                if stop_wait in done:
-                    return
+            while not stop.is_set() and stop not in await _wait_events(dirty, stop):
                 dirty.clear()
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=FOLLOWER_EVENT_DEBOUNCE_S)
+                if await _q._sleep_or_stop(stop, FOLLOWER_EVENT_DEBOUNCE_S):
                     return
-                except TimeoutError:
-                    pass
                 dirty.clear()
                 await refresh()
 
+        cfg = self.app.cfg
         stream = self._user_stream_factory(
             client=runtime.client,
-            account_id=runtime.account_id,
-            ws_base=self.app.cfg.ws_user_base,
-            keepalive_min=self.app.cfg.listenkey_keepalive_min,
+            account_id=aid,
+            ws_base=cfg.ws_user_base,
+            keepalive_min=cfg.listenkey_keepalive_min,
             on_event=on_event,
-            on_reconnect=on_reconnect,
+            on_reconnect=on_lost,
             on_connected=on_connected,
-            on_disconnected=on_disconnected,
+            on_disconnected=on_lost,
         )
-        stream_task = asyncio.create_task(stream.run(stop))
-        refresh_task = asyncio.create_task(refresh_worker())
+        st, rt = asyncio.create_task(stream.run(stop)), asyncio.create_task(refresh_worker())
         try:
-            done, pending = await asyncio.wait(
-                {stream_task, refresh_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            done, pending = await asyncio.wait({st, rt}, return_when=asyncio.FIRST_COMPLETED)
+            await _q.cancel_tasks(tuple(pending))
             for task in done:
-                if not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None:
-                        raise exc
+                if not task.cancelled() and (exc := task.exception()) is not None:
+                    raise exc
         finally:
-            for task in (stream_task, refresh_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(stream_task, refresh_task, return_exceptions=True)
-
-    async def _run_market_stream(self) -> None:
-        await self._ensure_quotes().run_market_stream(
-            ws_user_base=self.app.cfg.ws_user_base,
-            whitelist_fn=lambda: self.app.cfg.symbol_whitelist,
-            stop=self._stop,
-            ws_factory=self._market_ws_factory,
-            apply_fn=self.app.follower_snapshots.apply_mark_prices,
-            on_health_change=self._publish_all_health,
-        )
-
-    async def _run_mark_fallback(self) -> None:
-        await self._ensure_quotes().run_mark_fallback(
-            whitelist_fn=lambda: self.app.cfg.symbol_whitelist,
-            stop=self._stop,
-            fetch_fn=self._fetch_mark_prices,
-            apply_fn=self.app.follower_snapshots.apply_mark_prices,
-            on_health_change=self._publish_all_health,
-        )
-
-    async def _fetch_mark_prices(self, symbols: Sequence[str]) -> dict[str, Decimal]:
-        client = getattr(self.app, "master_client", None)
-        fetch = getattr(client, "mark_prices", None)
-        if fetch is None:
-            return {}
-        return await fetch(list(symbols))
-
-    def _record_market_frames(
-        self, prices: Mapping[str, Decimal], *, at: float | None = None
-    ) -> None:
-        self._ensure_quotes().record_market_frames(prices, at=at)
-
-    def _queue_mark_prices(self, prices: Mapping[str, Decimal], *, at: float | None = None) -> None:
-        self._ensure_quotes().queue_mark_prices(
-            prices, apply_fn=self.app.follower_snapshots.apply_mark_prices, at=at
-        )
-
-    def _flush_mark_prices(self, *, at: float | None = None) -> None:
-        self._ensure_quotes().flush_mark_prices(
-            apply_fn=self.app.follower_snapshots.apply_mark_prices, at=at
-        )
-
-    def _record_fallback_quotes(
-        self, prices: Mapping[str, Decimal], *, at: float | None = None
-    ) -> None:
-        self._ensure_quotes().record_fallback_quotes(prices, at=at)
-
-    def _needs_fallback_symbols(self, *, at: float | None = None) -> list[str]:
-        return self._ensure_quotes().needs_fallback_symbols(self.app.cfg.symbol_whitelist, at=at)
-
-    def _unhealthy_quote_symbols(self, *, at: float | None = None) -> list[str]:
-        return self._ensure_quotes().unhealthy_quote_symbols(self.app.cfg.symbol_whitelist, at=at)
-
-    def _silent_symbols(self, *, at: float | None = None) -> list[str]:
-        return self._unhealthy_quote_symbols(at=at)
-
-    def _refresh_health(self) -> None:
-        self._ensure_quotes().refresh_health(
-            self.app.cfg.symbol_whitelist, on_change=self._publish_all_health
-        )
+            await _q.cancel_tasks((st, rt))
 
     def _publish_all_health(self) -> None:
-        for account_id in tuple(self._private_health):
-            self._publish_health(account_id)
+        for aid in tuple(self._private_health):
+            self._publish_health(aid)
 
     def _publish_health(self, account_id: str) -> None:
-        health = (
-            "live" if self._private_health.get(account_id) and self._quotes_live else "reconnecting"
-        )
+        priv = self._private_health.get(account_id)
+        health = "live" if priv and self._quotes_live else "reconnecting"
         if self.hub.publish_health(account_id, health) and health != "live":
             log.info(
                 "live health dropped account_id=%s private=%s quotes=%s",
                 account_id,
-                self._private_health.get(account_id),
+                priv,
                 self._quotes_live,
             )
-
-
-__all__ = [
-    "EVICT_SENTINEL",
-    "FOLLOWER_IDLE_DETACH_TTL_S",
-    "LIVE_MARK_ACK_TIMEOUT_S",
-    "LIVE_QUEUE_MAX",
-    "LIVE_TICKET_TTL_S",
-    "MARK_FALLBACK_FRESH_S",
-    "MARK_FALLBACK_INTERVAL_S",
-    "MARK_FRAME_FRESH_S",
-    "MARK_RENDER_CADENCE_S",
-    "MARKET_BACKOFF_INITIAL_S",
-    "MARKET_BACKOFF_MAX_S",
-    "MAX_CONNECTIONS_GLOBAL",
-    "MAX_CONNECTIONS_PER_USER",
-    "MAX_PRE_AUTH_CONNECTIONS",
-    "MAX_TICKETS_GLOBAL",
-    "MAX_TICKETS_PER_USER",
-    "LiveGrant",
-    "LiveTicketRateLimitError",
-    "LiveTicketStore",
-    "MarkPriceCoordinator",
-    "MarkQuoteTimings",
-    "MiniAppLiveHub",
-    "MiniAppLiveRuntime",
-    "_fresh",
-    "_mark_prices",
-    "_ticket_digest",
-]

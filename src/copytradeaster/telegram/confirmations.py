@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from copytradeaster.application.models import Confirmation
+from copytradeaster.domain.coercion import BoundedTTLMap, as_utc_datetime
 
 DEFAULT_CONFIRMATION_TTL_S = 60.0
 DEFAULT_MAX_CONFIRMATIONS_PER_USER = 5
 DEFAULT_MAX_CONFIRMATIONS_TOTAL = 256
+_Entry = tuple[Confirmation, int | None, int | None, int | None]
+
+
+def _utc_now() -> float:
+    return datetime.now(UTC).timestamp()
 
 
 class SingleUseConfirmationStore:
@@ -25,18 +30,12 @@ class SingleUseConfirmationStore:
     ) -> None:
         if ttl_seconds <= 0 or max_per_user <= 0 or max_total <= 0:
             raise ValueError("confirmation bounds and TTL must be positive")
-        self.ttl_seconds = float(ttl_seconds)
-        self._max_per_user = int(max_per_user)
-        self._max_total = int(max_total)
-        self._items: OrderedDict[
-            str, tuple[Confirmation, datetime, int | None, int | None, int | None]
-        ] = OrderedDict()
+        self.ttl_seconds, self._max_per_user = float(ttl_seconds), int(max_per_user)
+        self._store: BoundedTTLMap[str, _Entry] = BoundedTTLMap(
+            ttl_s=self.ttl_seconds, max_entries=int(max_total), clock=_utc_now
+        )
+        self._items = self._store._entries
         self._lock = asyncio.Lock()
-
-    def _purge_unlocked(self, now: datetime) -> None:
-        expired = [token for token, (_, expires, _, _, _) in self._items.items() if expires <= now]
-        for token in expired:
-            self._items.pop(token, None)
 
     async def put(
         self,
@@ -46,31 +45,18 @@ class SingleUseConfirmationStore:
         chat_id: int | None = None,
         message_id: int | None = None,
     ) -> None:
-        now = datetime.now(UTC)
-        expires = confirmation.expires_at or (now + timedelta(seconds=self.ttl_seconds))
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=UTC)
+        now = _utc_now()
+        exp = as_utc_datetime(confirmation.expires_at)
+        ttl_s = exp.timestamp() - now if exp is not None else self.ttl_seconds
         async with self._lock:
-            self._purge_unlocked(now)
-            self._items.pop(confirmation.token, None)
+            self._store.prune(now)
+            self._store.pop(confirmation.token, None)
             if user_id is not None:
-                user_tokens = [
-                    token
-                    for token, (_, _, bound_user, _, _) in self._items.items()
-                    if bound_user == user_id
-                ]
-                overflow = len(user_tokens) - self._max_per_user + 1
-                for stale_token in user_tokens[: max(0, overflow)]:
-                    self._items.pop(stale_token, None)
-            while len(self._items) >= self._max_total:
-                self._items.popitem(last=False)
-            self._items[confirmation.token] = (
-                confirmation,
-                expires,
-                user_id,
-                chat_id,
-                message_id,
-            )
+                tokens = [t for t, ((_, bu, _, _), _) in self._items.items() if bu == user_id]
+                for stale in tokens[: max(0, len(tokens) - self._max_per_user + 1)]:
+                    self._store.pop(stale, None)
+            entry = (confirmation, user_id, chat_id, message_id)
+            self._store.set(confirmation.token, entry, ttl_s=ttl_s, now=now)
 
     async def consume(
         self,
@@ -80,35 +66,17 @@ class SingleUseConfirmationStore:
         chat_id: int | None = None,
         message_id: int | None = None,
     ) -> Confirmation | None:
-        now = datetime.now(UTC)
+        now = _utc_now()
         async with self._lock:
-            self._purge_unlocked(now)
-            item = self._items.get(token)
-            if item is not None:
-                _, _, bound_user, bound_chat, bound_message = item
-                if bound_user is not None and (user_id, chat_id, message_id) != (
-                    bound_user,
-                    bound_chat,
-                    bound_message,
-                ):
-                    return None
-                self._items.pop(token, None)
-        if item is None:
-            return None
-        confirmation, expires, _, _, _ = item
-        if expires <= now:
-            return None
-        return confirmation
+            self._store.prune(now)
+            if (entry := self._store.get(token, now=now)) is None:
+                return None
+            confirmation, bu, bc, bm = entry
+            if bu is not None and (user_id, chat_id, message_id) != (bu, bc, bm):
+                return None
+            self._store.pop(token, None)
+            return confirmation
 
     async def purge(self) -> None:
-        now = datetime.now(UTC)
         async with self._lock:
-            self._purge_unlocked(now)
-
-
-__all__ = [
-    "DEFAULT_CONFIRMATION_TTL_S",
-    "DEFAULT_MAX_CONFIRMATIONS_PER_USER",
-    "DEFAULT_MAX_CONFIRMATIONS_TOTAL",
-    "SingleUseConfirmationStore",
-]
+            self._store.prune(_utc_now())

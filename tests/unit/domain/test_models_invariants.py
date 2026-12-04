@@ -15,21 +15,13 @@ from copytradeaster.domain.models import (
 class TestQtyDecisionInvariant:
     def test_qty_only(self):
         d = QtyDecision(Decimal("0.5"), None)
-        assert d.qty == Decimal("0.5")
-        assert d.reason is None
+        assert d.qty == Decimal("0.5") and d.reason is None
 
     def test_reason_only(self):
         d = QtyDecision(None, SkipReason.NO_STOP)
-        assert d.qty is None
-        assert d.reason == SkipReason.NO_STOP
+        assert d.qty is None and d.reason == SkipReason.NO_STOP
 
-    @pytest.mark.parametrize(
-        "qty,reason",
-        [
-            (None, None),
-            (Decimal("1"), SkipReason.BELOW_MIN_QTY),
-        ],
-    )
+    @pytest.mark.parametrize("qty,reason", [(None, None), (Decimal("1"), SkipReason.BELOW_MIN_QTY)])
     def test_exactly_one_field(self, qty, reason):
         with pytest.raises(ValueError):
             QtyDecision(qty, reason)
@@ -37,13 +29,12 @@ class TestQtyDecisionInvariant:
 
 class TestPositionKey:
     def test_hashable_and_eq(self):
-        k1 = PositionKey("BTCUSDT", PosSide.BOTH)
-        k2 = PositionKey("BTCUSDT", PosSide.BOTH)
-        k3 = PositionKey("BTCUSDT", PosSide.LONG)
-        assert k1 == k2
-        assert hash(k1) == hash(k2)
-        assert k1 != k3
-        assert len({k1, k2, k3}) == 2
+        k1, k2, k3 = (
+            PositionKey("BTCUSDT", PosSide.BOTH),
+            PositionKey("BTCUSDT", PosSide.BOTH),
+            PositionKey("BTCUSDT", PosSide.LONG),
+        )
+        assert k1 == k2 and hash(k1) == hash(k2) and k1 != k3 and len({k1, k2, k3}) == 2
 
     def test_default_pos_side(self):
         assert PositionKey("ETHUSDT").pos_side == PosSide.BOTH
@@ -51,24 +42,18 @@ class TestPositionKey:
 
 class TestDecimalOnly:
     def test_accepts_str_int_decimal(self):
-        f = SymbolFilters(
-            symbol="BTCUSDT",
-            tick_size="0.1",
-            step_size=1,
-            min_qty=Decimal("0.001"),
-            max_qty=Decimal(1000),
-            market_max_qty=Decimal("120"),
-            min_notional="5",
+        f = SymbolFilters("BTCUSDT", "0.1", 1, Decimal("0.001"), Decimal(1000), Decimal("120"), "5")
+        assert (f.tick_size, f.step_size, f.min_notional) == (
+            Decimal("0.1"),
+            Decimal(1),
+            Decimal("5"),
         )
-        assert f.tick_size == Decimal("0.1")
-        assert f.step_size == Decimal(1)
-        assert f.min_notional == Decimal("5")
 
     @pytest.mark.parametrize(
         "field", ["tick_size", "step_size", "min_qty", "max_qty", "market_max_qty", "min_notional"]
     )
     def test_rejects_float(self, field):
-        kwargs = dict(
+        kw = dict(
             symbol="BTCUSDT",
             tick_size="0.1",
             step_size="1",
@@ -77,9 +62,9 @@ class TestDecimalOnly:
             market_max_qty="120",
             min_notional="5",
         )
-        kwargs[field] = 0.5
+        kw[field] = 0.5
         with pytest.raises(TypeError, match="float is forbidden"):
-            SymbolFilters(**kwargs)
+            SymbolFilters(**kw)
 
     def test_policy_rejects_float(self):
         with pytest.raises(TypeError, match="float is forbidden"):

@@ -1,15 +1,7 @@
-/** Snap-strip risk ruler (S2.5 input lifecycle + S3.4 motion).
- *
- * Thin React wrapper over RiskRulerController: renders one labelled radio
- * button per backend policy step and delegates scroll/drag/wheel/settle
- * mechanics to the imperative controller. */
-
 import { useEffect, useRef, useState } from 'react'
 import { RiskRulerController } from '../riskRulerController'
 import { formatRiskPercent } from '../riskView'
 
-/** Horizontal snap ruler: swipe / mouse drag / wheel / arrow keys.
- *  Pure: positions and the active value come from props, no fetching. */
 export function RiskRuler({
   steps,
   active,
@@ -19,8 +11,6 @@ export function RiskRuler({
   steps: string[]
   active: string
   onPick: (fraction: string, opts?: { silent?: boolean }) => void
-  /** Frozen while a save is in flight: no re-pick can land mid-POST and get
-   *  overwritten by the server response. */
   disabled?: boolean
 }) {
   const stripRef = useRef<HTMLDivElement | null>(null)
