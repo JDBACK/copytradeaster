@@ -1,41 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { sessionDestination } from './session'
-import type { MiniAppSessionDTO } from './types'
-
-function session(overrides: Partial<MiniAppSessionDTO> = {}): MiniAppSessionDTO {
-  return {
-    user_id: 777,
-    access_state: 'approved',
-    environment: 'testnet',
-    connection_state: 'empty',
-    account_connected: false,
-    ...overrides,
-  }
-}
+import { makeSession } from '../test/fixtures'
 
 describe('Mini App session routing', () => {
-  it.each(['APPROVAL_SENT', 'APPROVED'] as const)(
-    'routes %s to server-owned attempt recovery',
-    (onboardingState) => {
-      expect(
-        sessionDestination(
-          session({ connection_state: 'onboarding', onboarding_state: onboardingState }),
-        ),
-      ).toBe('attempt_recovery')
-    },
-  )
-
-  it('keeps PREPARED in the wallet-signing wizard', () => {
-    expect(
-      sessionDestination(
-        session({ connection_state: 'onboarding', onboarding_state: 'PREPARED' }),
-      ),
-    ).toBe('wizard')
-  })
-
-  it('routes committed runtime recovery separately', () => {
-    expect(sessionDestination(session({ connection_state: 'recovery_required' }))).toBe(
-      'runtime_recovery',
-    )
+  it.each([
+    [{ connection_state: 'onboarding' as const, onboarding_state: 'APPROVAL_SENT' as const }, 'attempt_recovery'],
+    [{ connection_state: 'onboarding' as const, onboarding_state: 'APPROVED' as const }, 'attempt_recovery'],
+    [{ connection_state: 'onboarding' as const, onboarding_state: 'PREPARED' as const }, 'wizard'],
+    [{ connection_state: 'recovery_required' as const }, 'runtime_recovery'],
+  ])('routes %j -> %s', (overrides, expected) => {
+    expect(sessionDestination(makeSession(overrides))).toBe(expected)
   })
 })

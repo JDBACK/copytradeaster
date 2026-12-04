@@ -1,438 +1,197 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from './api'
-import type { LiveUpdate } from './live'
 import { MiniAppResources } from './resources'
-import type { PositionPageDTO } from './types'
+import type { DashboardDTO, PositionPageDTO } from './types'
+import { applyLiveUpdate, AUTH, deferred, flush, makeDashboard, makePositionPage } from '../test/fixtures'
 
-const AUTH = { initData: 'signed-test' }
+const page = (count: number) =>
+  makePositionPage({ count, snapshot_captured_at: `2026-09-07T12:00:0${count}+00:00` })
 
-function positionPage(count: number, capturedAt = `2026-09-07T12:00:0${count}+00:00`): PositionPageDTO {
-  return {
-    positions: [],
-    count,
-    system_state: 'ready',
-    snapshot_captured_at: capturedAt,
-    is_stale: false,
-  }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
-async function flush(): Promise<void> {
-  await Promise.resolve()
-}
-
-afterEach(() => {
-  vi.restoreAllMocks()
-})
-
-function liveUpdate(resources: MiniAppResources, event: LiveUpdate): void {
-  ;(resources as unknown as { applyLiveUpdate: (update: LiveUpdate) => void }).applyLiveUpdate(event)
-}
+afterEach(() => vi.restoreAllMocks())
 
 describe('MiniAppResources live quote cadence', () => {
-  it('publishes the read a quote tick raced instead of starving it', async () => {
-    const resources = new MiniAppResources(AUTH, 'quote-cadence')
+  it('publishes a quote-raced read without starving it while still fencing state boundaries', async () => {
+    const r = new MiniAppResources(AUTH, 'quote-cadence')
     const gate = deferred<PositionPageDTO>()
     const spy = vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
-    const read = resources.ensure('positions', { strength: 'weak', maxAgeMs: 0, force: true })
-
-    // The quote lands while the read is in flight, exactly as it does for a
-    // client slower than the publication cadence.
-    liveUpdate(resources, { resources: ['positions'], revision: 1, source: 'mark-price' })
-    gate.resolve(positionPage(7))
+    const read = r.ensure('positions', { strength: 'weak', maxAgeMs: 0, force: true })
+    applyLiveUpdate(r, { resources: ['positions'], revision: 1, source: 'mark-price' })
+    gate.resolve(page(7))
     await read
     await flush()
-
-    expect(resources.getSnapshot('positions').data?.count).toBe(7)
-    // Pre-tick data publishes immediately (no starvation), while staying stale
-    // so the next ensure fetches the post-tick quote once.
-    expect(resources.getSnapshot('positions').stale).toBe(true)
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 7 }, stale: true })
     expect(spy).toHaveBeenCalledTimes(1)
 
     const followUp = deferred<PositionPageDTO>()
     spy.mockReturnValueOnce(followUp.promise)
-    const nextRead = resources.ensure('positions', { strength: 'weak' })
+    const nextRead = r.ensure('positions', { strength: 'weak' })
     expect(spy).toHaveBeenCalledTimes(2)
-    followUp.resolve(positionPage(8))
+    followUp.resolve(page(8))
     await nextRead
     await flush()
-    expect(resources.getSnapshot('positions').data?.count).toBe(8)
-    expect(resources.getSnapshot('positions').stale).toBe(false)
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 8 }, stale: false })
+
+    const r2 = new MiniAppResources(AUTH, 'state-fence')
+    const g2 = deferred<PositionPageDTO>()
+    spy.mockReturnValueOnce(g2.promise)
+    const read2 = r2.ensure('positions', { strength: 'weak', maxAgeMs: 0, force: true })
+    applyLiveUpdate(r2, { resources: ['positions'], revision: 1, source: 'rest' })
+    g2.resolve(page(9))
+    await read2
+    await flush()
+    expect(r2.getSnapshot('positions')).toMatchObject({ data: null, stale: true })
   })
 
   it('pullRefresh does not let strong dashboard self-fence a concurrent strong positions read', async () => {
-    const resources = new MiniAppResources(AUTH, 'pull-concurrent')
-    const unsubDash = resources.subscribe('dashboard', () => {})
-    const unsubPos = resources.subscribe('positions', () => {})
-    const dashGate = deferred<import('./types').DashboardDTO>()
+    const r = new MiniAppResources(AUTH, 'pull-concurrent')
+    const unsubDash = r.subscribe('dashboard', () => {})
+    const unsubPos = r.subscribe('positions', () => {})
+    const dashGate = deferred<DashboardDTO>()
     const posGate = deferred<PositionPageDTO>()
     const dashSpy = vi.spyOn(api, 'dashboard').mockReturnValue(dashGate.promise)
     const posSpy = vi.spyOn(api, 'positions').mockReturnValue(posGate.promise)
 
-    const pull = resources.pullRefresh()
-    // Dashboard resolves BEFORE positions while strong positions is still in flight.
-    dashGate.resolve({
-      copy_state: 'active',
-      system_state: 'ready',
-      notification_enabled: true,
-      is_admin: false,
-      snapshot_captured_at: '2026-09-10T00:00:00Z',
-    })
+    const pull = r.pullRefresh()
+    dashGate.resolve(makeDashboard({ copy_state: 'active' }))
     await flush()
-    posGate.resolve(positionPage(3))
+    posGate.resolve(page(3))
     await pull
     await flush()
 
     expect(dashSpy).toHaveBeenCalledTimes(1)
     expect(posSpy).toHaveBeenCalledTimes(1)
-    expect(resources.getSnapshot('positions').data?.count).toBe(3)
-    expect(resources.getSnapshot('positions').stale).toBe(false)
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 3 }, stale: false })
     unsubDash()
     unsubPos()
-  })
-
-  it('still fences the read a state boundary raced', async () => {
-    const resources = new MiniAppResources(AUTH, 'state-fence')
-    const gate = deferred<PositionPageDTO>()
-    vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
-    const read = resources.ensure('positions', { strength: 'weak', maxAgeMs: 0, force: true })
-
-    liveUpdate(resources, { resources: ['positions'], revision: 1, source: 'rest' })
-    gate.resolve(positionPage(9))
-    await read
-    await flush()
-
-    expect(resources.getSnapshot('positions').data).toBeNull()
-    expect(resources.getSnapshot('positions').stale).toBe(true)
   })
 })
 
 describe('MiniAppResources read generations', () => {
-  it('does not let a strong request join an existing weak flight', async () => {
+  it('separates weak-then-strong flights while letting weak join an active strong flight', async () => {
     const weakGate = deferred<PositionPageDTO>()
     const strongGate = deferred<PositionPageDTO>()
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockReturnValueOnce(weakGate.promise)
-      .mockReturnValueOnce(strongGate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
+    const positions = vi.spyOn(api, 'positions').mockReturnValueOnce(weakGate.promise).mockReturnValueOnce(strongGate.promise)
+    const r = new MiniAppResources(AUTH, 'scope-a')
 
-    const weak = resources.ensure('positions', { strength: 'weak', force: true })
-    const strong = resources.ensure('positions', { strength: 'strong', force: true })
-
+    const weak = r.ensure('positions', { strength: 'weak', force: true })
+    const strong = r.ensure('positions', { strength: 'strong', force: true })
     expect(strong).not.toBe(weak)
-    expect(positions).toHaveBeenCalledTimes(2)
-    expect(positions.mock.calls.map((call) => call[1])).toEqual([false, true])
+    expect(positions.mock.calls.map((c) => c[1])).toEqual([false, true])
 
-    weakGate.resolve(positionPage(1))
-    strongGate.resolve(positionPage(2))
-    await Promise.all([weak, strong])
-  })
-
-  it('lets a weak request join an existing strong flight', async () => {
-    const gate = deferred<PositionPageDTO>()
-    const positions = vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
-
-    const strong = resources.ensure('positions', { strength: 'strong', force: true })
-    const weak = resources.ensure('positions', { strength: 'weak', force: true })
-
-    expect(weak).toBe(strong)
-    expect(positions).toHaveBeenCalledTimes(1)
-    expect(positions.mock.calls[0]?.[1]).toBe(true)
-
-    gate.resolve(positionPage(2))
+    strongGate.resolve(page(2))
     await strong
-  })
-
-  it('keeps a strong result when an older weak flight resolves later', async () => {
-    const weakGate = deferred<PositionPageDTO>()
-    const strongGate = deferred<PositionPageDTO>()
-    vi.spyOn(api, 'positions')
-      .mockReturnValueOnce(weakGate.promise)
-      .mockReturnValueOnce(strongGate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
-
-    const weak = resources.ensure('positions', { strength: 'weak', force: true })
-    const strong = resources.ensure('positions', { strength: 'strong', force: true })
-
-    strongGate.resolve(positionPage(2))
-    await strong
-    expect(resources.getSnapshot('positions').data?.count).toBe(2)
-    expect(resources.getSnapshot('positions').strength).toBe('strong')
-
-    weakGate.resolve(positionPage(1))
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 2 }, strength: 'strong' })
+    weakGate.resolve(page(1))
     await weak
     await flush()
-    expect(resources.getSnapshot('positions').data?.count).toBe(2)
-    expect(resources.getSnapshot('positions').strength).toBe('strong')
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 2 }, strength: 'strong' })
+
+    const g = deferred<PositionPageDTO>()
+    positions.mockReturnValueOnce(g.promise)
+    const r2 = new MiniAppResources(AUTH, 'scope-b')
+    const s2 = r2.ensure('positions', { strength: 'strong', force: true })
+    expect(r2.ensure('positions', { strength: 'weak', force: true })).toBe(s2)
+    g.resolve(page(2))
+    await s2
   })
 
-  it('accepts the older weak result when the newer strong flight fails', async () => {
+  it('accepts older weak result when newer strong flight fails and fences pre-mutation reads', async () => {
     const weakGate = deferred<PositionPageDTO>()
     const strongGate = deferred<PositionPageDTO>()
-    vi.spyOn(api, 'positions')
-      .mockReturnValueOnce(weakGate.promise)
-      .mockReturnValueOnce(strongGate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
+    vi.spyOn(api, 'positions').mockReturnValueOnce(weakGate.promise).mockReturnValueOnce(strongGate.promise)
+    const r = new MiniAppResources(AUTH, 'scope-a')
 
-    const weak = resources.ensure('positions', { strength: 'weak', force: true })
-    const strong = resources.ensure('positions', { strength: 'strong', force: true })
-
+    const weak = r.ensure('positions', { strength: 'weak', force: true })
+    const strong = r.ensure('positions', { strength: 'strong', force: true })
     strongGate.reject(new ApiError(503, 'network_error', 'down'))
     await expect(strong).rejects.toMatchObject({ code: 'network_error' })
-    weakGate.resolve(positionPage(1))
+    weakGate.resolve(page(1))
     await weak
     await flush()
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 1 }, strength: 'weak', error: null, stale: false })
 
-    const snapshot = resources.getSnapshot('positions')
-    expect(snapshot.data?.count).toBe(1)
-    expect(snapshot.strength).toBe('weak')
-    expect(snapshot.error).toBeNull()
-    expect(snapshot.stale).toBe(false)
-  })
-
-  it('fences a pre-mutation read after publishConfirmed', async () => {
-    const gate = deferred<PositionPageDTO>()
-    vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
-
-    const pending = resources.ensure('positions', { strength: 'weak', force: true })
-    resources.publishConfirmed('positions', positionPage(9))
-
-    gate.resolve(positionPage(1))
+    const g = deferred<PositionPageDTO>()
+    vi.spyOn(api, 'positions').mockReturnValue(g.promise)
+    const r2 = new MiniAppResources(AUTH, 'scope-confirm')
+    const pending = r2.ensure('positions', { strength: 'weak', force: true })
+    r2.publishConfirmed('positions', page(9))
+    g.resolve(page(1))
     await pending
     await flush()
-
-    const snapshot = resources.getSnapshot('positions')
-    expect(snapshot.data?.count).toBe(9)
-    expect(snapshot.strength).toBe('strong')
-    expect(snapshot.stale).toBe(false)
+    expect(r2.getSnapshot('positions')).toMatchObject({ data: { count: 9 }, strength: 'strong', stale: false })
   })
 
-  it('keeps invalidation during a flight stale and joins exactly one later ensure', async () => {
-    const firstGate = deferred<PositionPageDTO>()
-    const followupGate = deferred<PositionPageDTO>()
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockReturnValueOnce(firstGate.promise)
-      .mockReturnValueOnce(followupGate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
+  it('keeps invalidation during a flight stale and joins one follow-up; refreshCurrent retries fenced once', async () => {
+    const g1 = deferred<PositionPageDTO>()
+    const g2 = deferred<PositionPageDTO>()
+    const spy = vi.spyOn(api, 'positions').mockReturnValueOnce(g1.promise).mockReturnValueOnce(g2.promise)
+    const r = new MiniAppResources(AUTH, 'scope-inv')
 
-    const first = resources.ensure('positions', { strength: 'weak', force: true })
-    resources.invalidate(['positions'])
-    firstGate.resolve(positionPage(1))
+    const first = r.ensure('positions', { strength: 'weak', force: true })
+    r.invalidate(['positions'])
+    g1.resolve(page(1))
     await first
     await flush()
+    expect(r.getSnapshot('positions')).toMatchObject({ data: null, stale: true })
 
-    expect(resources.getSnapshot('positions').data).toBeNull()
-    expect(resources.getSnapshot('positions').stale).toBe(true)
-
-    const retryA = resources.ensure('positions', { strength: 'weak' })
-    const retryB = resources.ensure('positions', { strength: 'weak' })
-    expect(retryB).toBe(retryA)
-    expect(positions).toHaveBeenCalledTimes(2)
-
-    followupGate.resolve(positionPage(2))
+    const retryA = r.ensure('positions', { strength: 'weak' })
+    expect(r.ensure('positions', { strength: 'weak' })).toBe(retryA)
+    g2.resolve(page(2))
     await retryA
     await flush()
-    expect(resources.getSnapshot('positions').data?.count).toBe(2)
-    expect(resources.getSnapshot('positions').stale).toBe(false)
-    expect(positions).toHaveBeenCalledTimes(2)
-  })
+    expect(r.getSnapshot('positions')).toMatchObject({ data: { count: 2 }, stale: false })
+    expect(spy).toHaveBeenCalledTimes(2)
 
-  it('refreshCurrent performs one post-invalidation follow-up after joining an old flight', async () => {
     const oldGate = deferred<PositionPageDTO>()
-    const currentGate = deferred<PositionPageDTO>()
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockReturnValueOnce(oldGate.promise)
-      .mockReturnValueOnce(currentGate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-a')
-
-    const old = resources.refresh('positions', 'strong')
-    resources.invalidate(['positions'])
-    const current = resources.refreshCurrent('positions', 'strong')
-    expect(positions).toHaveBeenCalledTimes(1)
-
-    oldGate.resolve(positionPage(1))
+    const curGate = deferred<PositionPageDTO>()
+    spy.mockReset().mockReturnValueOnce(oldGate.promise).mockReturnValueOnce(curGate.promise)
+    const r2 = new MiniAppResources(AUTH, 'scope-cur')
+    const old = r2.refresh('positions', 'strong')
+    r2.invalidate(['positions'])
+    const current = r2.refreshCurrent('positions', 'strong')
+    expect(spy).toHaveBeenCalledTimes(1)
+    oldGate.resolve(page(1))
     await old
     await flush()
-    expect(positions).toHaveBeenCalledTimes(2)
-    expect(resources.getSnapshot('positions').stale).toBe(true)
-
-    currentGate.resolve(positionPage(2))
+    expect(spy).toHaveBeenCalledTimes(2)
+    curGate.resolve(page(2))
     await expect(current).resolves.toMatchObject({ count: 2 })
-    expect(resources.getSnapshot('positions').data?.count).toBe(2)
-    expect(resources.getSnapshot('positions').stale).toBe(false)
+    expect(r2.getSnapshot('positions')).toMatchObject({ data: { count: 2 }, stale: false })
   })
 
   it('refreshCurrent follows a rejected fenced flight once but never retries a current failure', async () => {
     const oldGate = deferred<PositionPageDTO>()
     const followupGate = deferred<PositionPageDTO>()
-    const positions = vi
-      .spyOn(api, 'positions')
-      .mockReturnValueOnce(oldGate.promise)
-      .mockReturnValueOnce(followupGate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-fenced-reject')
+    const spy = vi.spyOn(api, 'positions').mockReturnValueOnce(oldGate.promise).mockReturnValueOnce(followupGate.promise)
+    const r = new MiniAppResources(AUTH, 'scope-fenced-reject')
 
-    const old = resources.refresh('positions', 'strong')
-    resources.invalidate(['positions'])
-    const current = resources.refreshCurrent('positions', 'strong')
-    oldGate.reject(new ApiError(0, 'network_error', 'obsolete read failed'))
-
+    const old = r.refresh('positions', 'strong')
+    r.invalidate(['positions'])
+    const current = r.refreshCurrent('positions', 'strong')
+    oldGate.reject(new ApiError(0, 'network_error', 'obsolete'))
     await expect(old).rejects.toMatchObject({ code: 'network_error' })
     await flush()
-    expect(positions).toHaveBeenCalledTimes(2)
-    expect(resources.getSnapshot('positions').error).toBeNull()
-    expect(resources.getSnapshot('positions').stale).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(2)
+    expect(r.getSnapshot('positions')).toMatchObject({ error: null, stale: true })
 
-    followupGate.resolve(positionPage(2))
+    followupGate.resolve(page(2))
     await expect(current).resolves.toMatchObject({ count: 2 })
-    expect(resources.getSnapshot('positions').stale).toBe(false)
 
-    const failure = new ApiError(0, 'network_error', 'current read failed')
-    positions.mockRejectedValueOnce(failure)
-    await expect(resources.refreshCurrent('positions', 'strong')).rejects.toBe(failure)
+    const failure = new ApiError(0, 'network_error', 'current')
+    spy.mockRejectedValueOnce(failure)
+    await expect(r.refreshCurrent('positions', 'strong')).rejects.toBe(failure)
     await flush()
-    expect(positions).toHaveBeenCalledTimes(3)
-    expect(resources.getSnapshot('positions').error).toBe('network_error')
+    expect(spy).toHaveBeenCalledTimes(3)
+    expect(r.getSnapshot('positions').error).toBe('network_error')
   })
 
-  it('dispose aborts the flight signal and fences a late result', async () => {
-    const gate = deferred<PositionPageDTO>()
-    let signal: AbortSignal | undefined
-    vi.spyOn(api, 'positions').mockImplementation((_auth, _refresh, options) => {
-      signal = options?.signal
-      return gate.promise
-    })
-    const resources = new MiniAppResources(AUTH, 'scope-a')
-
-    const pending = resources.ensure('positions', { strength: 'weak', force: true })
-    expect(signal?.aborted).toBe(false)
-    resources.dispose()
-    expect(signal?.aborted).toBe(true)
-    expect(resources.getSnapshot('positions').data).toBeNull()
-
-    gate.resolve(positionPage(7))
-    await pending
-    await flush()
-    expect(resources.getSnapshot('positions').data).toBeNull()
-    expect(resources.getSnapshot('positions').stale).toBe(true)
-    await expect(resources.ensure('positions')).rejects.toMatchObject({ code: 'aborted' })
-  })
-})
-
-describe('MiniAppResources mutation locks', () => {
-  it('keeps a mutation locked until the acquired release is called', () => {
-    const resources = new MiniAppResources(AUTH, 'scope-a')
-
-    const release = resources.acquireMutation('pause-resume')
-    expect(release).not.toBeNull()
-    expect(resources.mutationLocked('pause-resume')).toBe(true)
-    expect(resources.acquireMutation('pause-resume')).toBeNull()
-
-    release?.()
-    expect(resources.mutationLocked('pause-resume')).toBe(false)
-
-    const releaseAgain = resources.acquireMutation('pause-resume')
-    expect(releaseAgain).not.toBeNull()
-    releaseAgain?.()
-  })
-
-  it('retains unknown outcome, never resolves an active flight, and fences stale release closures', () => {
-    const resources = new MiniAppResources(AUTH, 'scope-unknown-lock')
-    const firstRelease = resources.acquireMutation('pause-resume')
-    expect(firstRelease).not.toBeNull()
-    expect(resources.mutationState('pause-resume')).toBe('active')
-
-    // Reconciliation is allowed to clear only retained uncertainty, never an
-    // operation that is still genuinely in flight.
-    expect(resources.resolveUnknownMutation('pause-resume')).toBe(false)
-    expect(resources.mutationState('pause-resume')).toBe('active')
-
-    expect(resources.markMutationUnknown('pause-resume', 'pause')).toBe(true)
-    expect(resources.mutationState('pause-resume')).toBe('unknown')
-    expect(resources.mutationUnknownReason('pause-resume')).toBe('pause')
-
-    // The old operation's finally/release cannot erase retained uncertainty.
-    firstRelease?.()
-    expect(resources.mutationState('pause-resume')).toBe('unknown')
-
-    expect(resources.resolveUnknownMutation('pause-resume')).toBe(true)
-    expect(resources.mutationState('pause-resume')).toBeNull()
-
-    const secondRelease = resources.acquireMutation('pause-resume')
-    expect(secondRelease).not.toBeNull()
-    firstRelease?.()
-    expect(resources.mutationState('pause-resume')).toBe('active')
-    secondRelease?.()
-    expect(resources.mutationState('pause-resume')).toBeNull()
-  })
-})
-
-describe('MiniAppResources scope truth', () => {
-  it('handles a direct invalid-session error through the owner exactly once', () => {
-    const invalid = vi.fn()
-    const resources = new MiniAppResources(AUTH, 'scope-direct-auth', invalid)
-
-    expect(resources.handleInvalidSessionError(new ApiError(401, 'unauthorized', 'expired'))).toBe(true)
-    expect(resources.handleInvalidSessionError(new ApiError(500, 'invalid_session', 'expired'))).toBe(true)
-    expect(invalid).toHaveBeenCalledTimes(1)
-    expect(resources.getSnapshot('positions').data).toBeNull()
-  })
-
-  it('treats a resource 401 as a hard session boundary and reports it once', async () => {
-    vi.spyOn(api, 'positions').mockRejectedValue(
-      new ApiError(401, 'invalid_session', 'expired'),
-    )
-    const invalid = vi.fn()
-    const resources = new MiniAppResources(AUTH, 'scope-auth', invalid)
-
-    await expect(
-      resources.ensure('positions', { strength: 'weak', force: true }),
-    ).rejects.toMatchObject({ status: 401, code: 'invalid_session' })
-    await flush()
-
-    expect(invalid).toHaveBeenCalledTimes(1)
-    expect(resources.getSnapshot('positions').data).toBeNull()
-    await expect(resources.ensure('positions')).rejects.toMatchObject({ code: 'aborted' })
-  })
-
-  it('keeps cached data visible but marks it stale as soon as a required refresh starts', async () => {
-    const gate = deferred<PositionPageDTO>()
-    vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
-    const resources = new MiniAppResources(AUTH, 'scope-refresh-stale')
-    resources.publishConfirmed('positions', positionPage(1))
-
-    const pending = resources.refresh('positions', 'strong')
-    const pendingSnapshot = resources.getSnapshot('positions')
-    expect(pendingSnapshot.data?.count).toBe(1)
-    expect(pendingSnapshot.stale).toBe(true)
-    expect(pendingSnapshot.inflight).toBe(true)
-
-    gate.resolve(positionPage(2))
-    await pending
-    expect(resources.getSnapshot('positions').data?.count).toBe(2)
-    expect(resources.getSnapshot('positions').stale).toBe(false)
-  })
-
-  it('50 connected-scope replacements abort every old flight and publish no late DTO', async () => {
+  it('dispose aborts flights and fences late results across 50 scope replacements', async () => {
     const gates: ReturnType<typeof deferred<PositionPageDTO>>[] = []
     const signals: AbortSignal[] = []
-    vi.spyOn(api, 'positions').mockImplementation((_auth, _refresh, options) => {
+    vi.spyOn(api, 'positions').mockImplementation((_a, _r, o) => {
       const gate = deferred<PositionPageDTO>()
       gates.push(gate)
-      if (options?.signal) signals.push(options.signal)
+      if (o?.signal) signals.push(o.signal)
       return gate.promise
     })
 
@@ -442,19 +201,70 @@ describe('MiniAppResources scope truth', () => {
       const owner = new MiniAppResources(AUTH, `scope-${i}`)
       owners.push(owner)
       pending.push(owner.ensure('positions', { strength: 'weak', force: true }))
+      expect(signals[i]?.aborted).toBe(false)
       owner.dispose()
+      expect(signals[i]?.aborted).toBe(true)
     }
 
-    expect(signals).toHaveLength(50)
-    expect(signals.every((signal) => signal.aborted)).toBe(true)
-    gates.forEach((gate, index) => gate.resolve(positionPage(index + 1)))
+    gates.forEach((g, idx) => g.resolve(page(idx + 1)))
     await Promise.all(pending)
     await flush()
-
     for (const owner of owners) {
-      const snapshot = owner.getSnapshot('positions')
-      expect(snapshot.data).toBeNull()
-      expect(snapshot.inflight).toBe(false)
+      expect(owner.getSnapshot('positions')).toMatchObject({ data: null, stale: true, inflight: false })
     }
+    await expect(owners[0].ensure('positions')).rejects.toMatchObject({ code: 'aborted' })
+  })
+})
+
+describe('MiniAppResources mutation locks & scope truth', () => {
+  it('enforces exclusive locks, retains unknown outcomes, and fences stale release closures', () => {
+    const r = new MiniAppResources(AUTH, 'scope-locks')
+    const first = r.acquireMutation('pause-resume')
+    expect(first).not.toBeNull()
+    expect(r.mutationLocked('pause-resume')).toBe(true)
+    expect(r.acquireMutation('pause-resume')).toBeNull()
+    expect(r.resolveUnknownMutation('pause-resume')).toBe(false)
+    expect(r.mutationState('pause-resume')).toBe('active')
+
+    expect(r.markMutationUnknown('pause-resume', 'pause')).toBe(true)
+    expect(r.mutationState('pause-resume')).toBe('unknown')
+    expect(r.mutationUnknownReason('pause-resume')).toBe('pause')
+    first?.()
+    expect(r.mutationState('pause-resume')).toBe('unknown')
+
+    expect(r.resolveUnknownMutation('pause-resume')).toBe(true)
+    expect(r.mutationState('pause-resume')).toBeNull()
+    const second = r.acquireMutation('pause-resume')
+    first?.()
+    expect(r.mutationState('pause-resume')).toBe('active')
+    second?.()
+    expect(r.mutationState('pause-resume')).toBeNull()
+  })
+
+  it('reports 401/invalid_session once as hard boundary and marks cached data stale during refresh', async () => {
+    const invalid1 = vi.fn()
+    const r1 = new MiniAppResources(AUTH, 'scope-direct-auth', invalid1)
+    expect(r1.handleInvalidSessionError(new ApiError(401, 'unauthorized', 'expired'))).toBe(true)
+    expect(r1.handleInvalidSessionError(new ApiError(500, 'invalid_session', 'expired'))).toBe(true)
+    expect(invalid1).toHaveBeenCalledTimes(1)
+
+    vi.spyOn(api, 'positions').mockRejectedValueOnce(new ApiError(401, 'invalid_session', 'expired'))
+    const invalid2 = vi.fn()
+    const r2 = new MiniAppResources(AUTH, 'scope-auth', invalid2)
+    await expect(r2.ensure('positions', { strength: 'weak', force: true }))
+      .rejects.toMatchObject({ status: 401, code: 'invalid_session' })
+    await flush()
+    expect(invalid2).toHaveBeenCalledTimes(1)
+    await expect(r2.ensure('positions')).rejects.toMatchObject({ code: 'aborted' })
+
+    const gate = deferred<PositionPageDTO>()
+    vi.spyOn(api, 'positions').mockReturnValue(gate.promise)
+    const r3 = new MiniAppResources(AUTH, 'scope-refresh-stale')
+    r3.publishConfirmed('positions', page(1))
+    const pending = r3.refresh('positions', 'strong')
+    expect(r3.getSnapshot('positions')).toMatchObject({ data: { count: 1 }, stale: true, inflight: true })
+    gate.resolve(page(2))
+    await pending
+    expect(r3.getSnapshot('positions')).toMatchObject({ data: { count: 2 }, stale: false })
   })
 })

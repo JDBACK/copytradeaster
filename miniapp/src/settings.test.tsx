@@ -1,28 +1,15 @@
-/** Tests for the Settings root (эталон 06-settings, P2.3): pure view-model
- * mappings plus the static render contract of the production SettingsView
- * (rows, chevrons only on real navigation, no fake attestation). */
-
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { makeDashboard, noop } from '../test/fixtures'
 import { SettingsView } from './screens/SettingsScreen'
 import { notificationsValue, systemStatusValue } from './settingsView'
-import type { DashboardDTO } from './types'
 
-function makeDashboard(overrides: Partial<DashboardDTO> = {}): DashboardDTO {
-  return {
-    copy_state: 'active',
-    system_state: 'ready',
-    account_masked: '0x3c45…F975',
-    risk_percent: '0.01',
-    open_positions: 0,
-    snapshot_captured_at: '2026-09-02T12:00:00+00:00',
-    notification_enabled: true,
-    is_admin: false,
-    ...overrides,
-  }
-}
+const dash = (o = {}) => makeDashboard({
+  copy_state: 'active', account_masked: '0x3c45…F975', open_positions: 0,
+  snapshot_captured_at: '2026-09-02T12:00:00+00:00', ...o,
+})
 
-describe('systemStatusValue', () => {
+describe('systemStatusValue & notificationsValue', () => {
   const SNAPSHOT = '2026-09-02T12:00:00+00:00'
 
   it('reads «Всё работает» only for ready with a captured snapshot', () => {
@@ -31,144 +18,75 @@ describe('systemStatusValue', () => {
 
   it('shows «Ожидание данных» for ready without a snapshot (missing/null/empty)', () => {
     for (const snapshot of [undefined, null, '']) {
-      const waiting = systemStatusValue('ready', snapshot)
-      expect(waiting.label).toBe('Ожидание данных')
-      expect(waiting.tone).toBe('muted')
-      expect(waiting.label).not.toBe('Всё работает')
+      expect(systemStatusValue('ready', snapshot)).toEqual({ label: 'Ожидание данных', tone: 'muted' })
     }
   })
 
   it('keeps stale honest even when a snapshot exists', () => {
-    const stale = systemStatusValue('stale', SNAPSHOT)
-    expect(stale).toEqual({ label: 'Данные устарели', tone: 'warning' })
-    // Real degradation (routine windows are filtered out before presentation)
-    // reads in the same words as everywhere else; danger stays for blocked,
-    // which is the state that actually needs the user.
-    expect(systemStatusValue('degraded', SNAPSHOT)).toEqual({
-      label: 'Требует проверки',
-      tone: 'warning',
-    })
+    expect(systemStatusValue('stale', SNAPSHOT)).toEqual({ label: 'Данные устарели', tone: 'warning' })
+    expect(systemStatusValue('degraded', SNAPSHOT)).toEqual({ label: 'Требует проверки', tone: 'warning' })
     expect(systemStatusValue('blocked', SNAPSHOT).tone).toBe('danger')
     expect(systemStatusValue('unknown', SNAPSHOT).tone).toBe('muted')
   })
-})
 
-describe('notificationsValue', () => {
   it('maps the dashboard flag to Включены/Отключены', () => {
     expect(notificationsValue(true)).toEqual({ label: 'Включены', tone: 'success' })
     expect(notificationsValue(false)).toEqual({ label: 'Отключены', tone: 'muted' })
   })
 })
 
-describe('SettingsView render (эталон 06-settings)', () => {
-  const onOpen = () => {}
-
+describe('SettingsView render', () => {
   it('renders all capability rows with sections in the reference order', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked="0x3c45…F975" onOpen={onOpen} environment="testnet" />,
-    )
-    expect(html).toContain('Настройки')
-    expect(html).toContain('Настройки копирования')
-    expect(html).toContain('Риск на сделку')
-    expect(html).toContain('Уведомления')
-    expect(html).toContain('Статус подключения')
-    expect(html).toContain('Подключение и безопасность')
-    expect(html).toContain('Подключение Aster')
-    expect(html).toContain('Безопасность')
-    expect(html).toContain('Поддержка')
-    expect(html).toContain('Помощь')
-    expect(html).toContain('Среда')
-    expect(html).toContain('Aster testnet')
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked="0x3c45…F975" onOpen={noop} environment="testnet" />)
+    for (const text of [
+      'Настройки', 'Настройки копирования', 'Риск на сделку', 'Уведомления', 'Статус подключения',
+      'Подключение и безопасность', 'Подключение Aster', 'Безопасность', 'Поддержка', 'Помощь', 'Среда', 'Aster testnet',
+    ]) expect(html).toContain(text)
   })
 
   it('derives values from the authoritative dashboard DTO, not hardcode', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked={null} onOpen={onOpen} />,
-    )
-    // risk_percent 0.01 → 1% via the shared formatter.
-    expect(html).toContain('1%')
-    expect(html).toContain('Включены')
-    expect(html).toContain('Всё работает')
-    expect(html).toContain('0x3c45…F975')
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked={null} onOpen={noop} />)
+    for (const text of ['1%', 'Включены', 'Всё работает', '0x3c45…F975']) expect(html).toContain(text)
   })
 
   it('never paints stale/degraded as «Всё работает»', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView
-        dashboard={makeDashboard({ system_state: 'stale' })}
-        accountMasked={null}
-        onOpen={onOpen}
-      />,
-    )
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash({ system_state: 'stale' })} accountMasked={null} onOpen={noop} />)
     expect(html).toContain('Данные устарели')
     expect(html).not.toContain('Всё работает')
   })
 
   it('never claims «Всё работает» for ready without a captured snapshot', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView
-        dashboard={makeDashboard({ snapshot_captured_at: null })}
-        accountMasked={null}
-        onOpen={onOpen}
-      />,
-    )
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash({ snapshot_captured_at: null })} accountMasked={null} onOpen={noop} />)
     expect(html).toContain('Ожидание данных')
     expect(html).not.toContain('Всё работает')
   })
 
   it('shows the neutral Builder state, not «Проверено»', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked="0x3c45…F975" onOpen={onOpen} />,
-    )
-    expect(html).not.toContain('Проверено')
+    expect(renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked="0x3c45…F975" onOpen={noop} />)).not.toContain('Проверено')
   })
 
   it('gives chevrons (buttons) only to the six navigable rows', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked={null} onOpen={onOpen} />,
-    )
-    // Риск, Уведомления, Статус Aster, Аккаунт и Builder, Безопасность,
-    // Помощь — и никаких других кнопок в списке.
-    const buttons = html.match(/<button[^>]*class="settings-row"/g) ?? []
-    expect(buttons).toHaveLength(6)
-    // The static environment row stays a div.
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked={null} onOpen={noop} />)
+    expect(html.match(/<button[^>]*class="settings-row"/g) ?? []).toHaveLength(6)
     expect(html).toContain('class="settings-row"')
   })
 
   it('keeps the environment row static without a chevron', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked={null} onOpen={onOpen} />,
-    )
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked={null} onOpen={noop} />)
     expect(html).toContain('Среда')
     expect(html).toContain('Не определена')
     expect(html).not.toContain('Aster testnet')
-    // The three buttons are exactly Уведомления/Безопасность/Помощь (see the
-    // chevron test), so «Среда» cannot be a navigation affordance.
   })
 
   it('keeps copying summary on Home and exposes settings row labels', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked={null} onOpen={onOpen} />,
-    )
+    const html = renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked={null} onOpen={noop} />)
     expect(html).not.toContain('aria-label="Копирование: Включено"')
     expect(html).toContain('Риск на сделку')
     expect(html).toContain('Уведомления в Telegram')
   })
 
   it('leaks no internal identifiers into the markup', () => {
-    const html = renderToStaticMarkup(
-      <SettingsView dashboard={makeDashboard()} accountMasked={null} onOpen={onOpen} />,
-    )
-    const lower = html.toLowerCase()
-    for (const forbidden of [
-      'account_id',
-      'command_key',
-      'client_order_id',
-      'private_key',
-      'nonce',
-      'payload',
-    ]) {
-      expect(lower).not.toContain(forbidden)
-    }
+    const lower = renderToStaticMarkup(<SettingsView dashboard={dash()} accountMasked={null} onOpen={noop} />).toLowerCase()
+    for (const key of ['account_id', 'command_key', 'client_order_id', 'private_key', 'nonce', 'payload']) expect(lower).not.toContain(key)
   })
 })

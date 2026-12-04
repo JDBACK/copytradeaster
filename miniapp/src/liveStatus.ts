@@ -1,32 +1,25 @@
-import type { LiveSnapshot } from './live'
+import type { LiveHealth, LiveSnapshot } from './live'
 import { formatAge } from './statusTones'
+
+const LIVE_LABELS: Record<Exclude<LiveHealth, 'stale'>, string> = {
+  live: 'LIVE',
+  connecting: 'Подключаем live…',
+  reconnecting: 'Восстанавливаем связь…',
+}
 
 function ageLabel(lastUpdatedAt: number, now: number): string {
   if (!lastUpdatedAt) return 'последняя сверка неизвестна'
-  const seconds = Math.max(0, Math.floor((now - lastUpdatedAt) / 1000))
-  return formatAge(seconds, { showJustNow: false, capMinutes: false })
+  return formatAge(Math.max(0, Math.floor((now - lastUpdatedAt) / 1000)), { showJustNow: false, capMinutes: false })
 }
 
 export function liveStatusLabel(snapshot: LiveSnapshot, now: number): string {
-  switch (snapshot.health) {
-    case 'live':
-      return 'LIVE'
-    case 'connecting':
-      return 'Подключаем live…'
-    case 'reconnecting':
-      return 'Восстанавливаем связь…'
-    case 'stale':
-      return `Нет связи · ${ageLabel(snapshot.lastUpdatedAt, now)}`
-  }
+  return snapshot.health === 'stale'
+    ? `Нет связи · ${ageLabel(snapshot.lastUpdatedAt, now)}`
+    : LIVE_LABELS[snapshot.health]
 }
 
-/** The verdict half of the stale label: announced once, never ticking. */
-export function liveStatusVerdict(snapshot: LiveSnapshot): string {
-  return snapshot.health === 'stale' ? 'Нет связи' : liveStatusLabel(snapshot, 0)
-}
+export const liveStatusVerdict = (snapshot: LiveSnapshot): string =>
+  snapshot.health === 'stale' ? 'Нет связи' : LIVE_LABELS[snapshot.health]
 
-/** The measurement half: it changes every second and stays outside the live
- * region, so a screen reader is not woken by a clock. */
-export function liveStatusAge(snapshot: LiveSnapshot, now: number): string {
-  return ageLabel(snapshot.lastUpdatedAt, now)
-}
+export const liveStatusAge = (snapshot: LiveSnapshot, now: number): string =>
+  ageLabel(snapshot.lastUpdatedAt, now)

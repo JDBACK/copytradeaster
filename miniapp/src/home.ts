@@ -1,7 +1,5 @@
-/** Pure Home view-model (over DashboardDTO). */
-
-import type { CopyState, DashboardDTO, ResumeContextDTO } from './types'
 import { formatTime } from './format'
+import type { CopyState, DashboardDTO, ResumeContextDTO } from './types'
 
 export type HomeTone = 'active' | 'paused' | 'empty' | 'attention'
 
@@ -9,35 +7,14 @@ export interface HomeViewModel {
   title: string
   subtitle: string
   tone: HomeTone
-  /** Primary action label; null when the action lives in the bot. */
   actionLabel: 'pause' | 'resume' | null
 }
 
 const STATIC_HOME_STATES: Record<Exclude<CopyState, 'blocked'>, HomeViewModel> = {
-  active: {
-    title: 'Копирование включено',
-    subtitle: 'Копирование включено',
-    tone: 'active',
-    actionLabel: 'pause',
-  },
-  paused: {
-    title: 'Новые входы на паузе',
-    subtitle: 'Защита и закрытия продолжают работать',
-    tone: 'paused',
-    actionLabel: 'resume',
-  },
-  empty: {
-    title: 'Аккаунт не подключён',
-    subtitle: 'Подключите Aster, чтобы начать копирование',
-    tone: 'empty',
-    actionLabel: null,
-  },
-  degraded: {
-    title: 'Требуется проверка',
-    subtitle: 'Обнаружены расхождения — проверка уже идёт',
-    tone: 'attention',
-    actionLabel: null,
-  },
+  active: { title: 'Копирование включено', subtitle: 'Копирование включено', tone: 'active', actionLabel: 'pause' },
+  paused: { title: 'Новые входы на паузе', subtitle: 'Защита и закрытия продолжают работать', tone: 'paused', actionLabel: 'resume' },
+  empty: { title: 'Аккаунт не подключён', subtitle: 'Подключите Aster, чтобы начать копирование', tone: 'empty', actionLabel: null },
+  degraded: { title: 'Требуется проверка', subtitle: 'Обнаружены расхождения — проверка уже идёт', tone: 'attention', actionLabel: null },
 }
 
 const UNKNOWN_HOME_STATE: HomeViewModel = {
@@ -59,12 +36,9 @@ export function homeViewModel(dashboard: DashboardDTO): HomeViewModel {
   return STATIC_HOME_STATES[dashboard.copy_state] ?? UNKNOWN_HOME_STATE
 }
 
-/** Timestamp of the last exchange snapshot, or null while there is none yet. */
-export function snapshotLabel(capturedAt: string | null | undefined): string | null {
-  return capturedAt ? formatTime(capturedAt) : null
-}
+export const snapshotLabel = (capturedAt: string | null | undefined): string | null =>
+  capturedAt ? formatTime(capturedAt) : null
 
-/** Resume confirmation copy, without inaccurate safety claims. */
 export const RESUME_CONFIRM_TITLE = 'Возобновить копирование?'
 export const RESUME_CONFIRM_BODY =
   'Мастер сейчас в позиции. При возобновлении система может открыть позицию по текущей рыночной цене ' +

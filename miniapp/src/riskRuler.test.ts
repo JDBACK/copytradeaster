@@ -1,124 +1,58 @@
-/** Pure RiskRuler interaction helpers (S2.5/S3.4): wheel gating and
- *  normalization, settle animation easing/duration, scroll clamping and the
- *  selection-haptic rate limit.  No DOM, no React — decisions only. */
-
 import { describe, expect, it } from 'vitest'
 import {
-  RULER_CELL_PX,
-  SELECTION_HAPTIC_MIN_MS,
-  animationDurationMs,
-  clampScroll,
-  easeOutCubic,
-  normalizeWheelDelta,
-  shouldSelectionHaptic,
-  wheelIntent,
+  animationDurationMs, clampScroll, easeOutCubic, normalizeWheelDelta,
+  RULER_CELL_PX, SELECTION_HAPTIC_MIN_MS, shouldSelectionHaptic, wheelIntent,
 } from './riskRuler'
 
-describe('clampScroll', () => {
-  it('clamps to both edges', () => {
-    expect(clampScroll(50, 0, 100)).toBe(50)
-    expect(clampScroll(-5, 0, 100)).toBe(0)
-    expect(clampScroll(150, 0, 100)).toBe(100)
-  })
-})
-
-describe('easeOutCubic', () => {
-  it('hits the exact endpoints and stays monotonic', () => {
-    expect(easeOutCubic(0)).toBe(0)
-    expect(easeOutCubic(1)).toBe(1)
+describe('riskRuler pure helpers', () => {
+  it('clamps scroll, eases monotonically, scales duration, and rate-limits haptics', () => {
+    expect([clampScroll(50, 0, 100), clampScroll(-5, 0, 100), clampScroll(150, 0, 100)]).toEqual([50, 0, 100])
+    expect([easeOutCubic(0), easeOutCubic(1), easeOutCubic(-0.5), easeOutCubic(1.5)]).toEqual([0, 1, 0, 1])
     let prev = 0
     for (let i = 1; i <= 20; i++) {
       const value = easeOutCubic(i / 20)
       expect(value).toBeGreaterThan(prev)
       prev = value
     }
-  })
-
-  it('clamps out-of-range input instead of overshooting', () => {
-    expect(easeOutCubic(-0.5)).toBe(0)
-    expect(easeOutCubic(1.5)).toBe(1)
-  })
-})
-
-describe('animationDurationMs (140–220 ms by distance)', () => {
-  it('is fastest for a single step and caps long jumps', () => {
-    expect(animationDurationMs(0)).toBe(140)
-    expect(animationDurationMs(RULER_CELL_PX)).toBe(160)
-    expect(animationDurationMs(RULER_CELL_PX * 4)).toBe(220)
-    expect(animationDurationMs(RULER_CELL_PX * 12)).toBe(220)
-  })
-
-  it('grows monotonically with distance', () => {
-    expect(animationDurationMs(RULER_CELL_PX * 2)).toBeGreaterThan(
-      animationDurationMs(RULER_CELL_PX),
-    )
-  })
-})
-
-describe('shouldSelectionHaptic (rate limit, no queue)', () => {
-  it('allows the first crossing, then throttles', () => {
+    expect([
+      animationDurationMs(0), animationDurationMs(RULER_CELL_PX),
+      animationDurationMs(RULER_CELL_PX * 4), animationDurationMs(RULER_CELL_PX * 12),
+    ]).toEqual([140, 160, 220, 220])
+    expect(animationDurationMs(RULER_CELL_PX * 2)).toBeGreaterThan(animationDurationMs(RULER_CELL_PX))
     expect(shouldSelectionHaptic(null, 1000)).toBe(true)
     expect(shouldSelectionHaptic(1000, 1000 + SELECTION_HAPTIC_MIN_MS - 1)).toBe(false)
     expect(shouldSelectionHaptic(1000, 1000 + SELECTION_HAPTIC_MIN_MS)).toBe(true)
   })
-})
 
-describe('normalizeWheelDelta (deltaMode → px)', () => {
-  it('passes pixel deltas through', () => {
-    expect(normalizeWheelDelta(42, 0)).toBe(42)
-    expect(normalizeWheelDelta(-7.5, 0)).toBe(-7.5)
+  it.each([
+    [42, 0, undefined, undefined, 42],
+    [-7.5, 0, undefined, undefined, -7.5],
+    [3, 1, undefined, undefined, 48],
+    [1, 2, undefined, undefined, 480],
+    [1, 2, 16, 300, 300],
+  ] as const)('normalizeWheelDelta(%s, %s) -> %s', (d, mode, line, page, expected) => {
+    expect(normalizeWheelDelta(d, mode, line, page)).toBe(expected)
   })
 
-  it('scales line and page modes instead of jumping per unit', () => {
-    expect(normalizeWheelDelta(3, 1)).toBe(48)
-    expect(normalizeWheelDelta(1, 2)).toBe(480)
-    expect(normalizeWheelDelta(1, 2, 16, 300)).toBe(300)
-  })
-})
-
-describe('wheelIntent (§21.3 gating)', () => {
   const base = {
-    deltaX: 0,
-    deltaY: 100,
-    deltaMode: 0,
-    ctrlKey: false,
-    metaKey: false,
-    activated: true,
-    scrollLeft: 50,
-    maxScroll: 500,
+    deltaX: 0, deltaY: 100, deltaMode: 0, ctrlKey: false, metaKey: false,
+    activated: true, scrollLeft: 50, maxScroll: 500,
   }
 
-  it('converts an activated vertical wheel into ruler travel', () => {
-    expect(wheelIntent(base)).toEqual({ action: 'convert', px: 100 })
-  })
-
-  it('never intercepts plain hover: activation is required', () => {
-    expect(wheelIntent({ ...base, activated: false })).toEqual({ action: 'native' })
-  })
-
-  it('leaves horizontal-dominant trackpad deltas fully native', () => {
-    expect(wheelIntent({ ...base, deltaX: 150 })).toEqual({ action: 'native' })
-    expect(wheelIntent({ ...base, deltaX: -100 })).toEqual({ action: 'native' }) // equal = not dominant-Y
-    expect(wheelIntent({ ...base, deltaY: 0, deltaX: 0 })).toEqual({ action: 'native' })
-  })
-
-  it('never touches zoom gestures (ctrl/cmd + wheel)', () => {
-    expect(wheelIntent({ ...base, ctrlKey: true })).toEqual({ action: 'native' })
-    expect(wheelIntent({ ...base, metaKey: true })).toEqual({ action: 'native' })
-  })
-
-  it('normalizes line mode before converting', () => {
-    expect(wheelIntent({ ...base, deltaY: 2, deltaMode: 1 })).toEqual({ action: 'convert', px: 32 })
-  })
-
-  it('releases outward scroll at the boundaries back to the page', () => {
-    expect(wheelIntent({ ...base, deltaY: -80, scrollLeft: 0 })).toEqual({ action: 'release' })
-    expect(wheelIntent({ ...base, deltaY: 80, scrollLeft: 500 })).toEqual({ action: 'release' })
-    // Inward from a boundary is still consumed.
-    expect(wheelIntent({ ...base, deltaY: 80, scrollLeft: 0 })).toEqual({ action: 'convert', px: 80 })
-    expect(wheelIntent({ ...base, deltaY: -80, scrollLeft: 500, maxScroll: 500 })).toEqual({
-      action: 'convert',
-      px: -80,
-    })
+  it.each([
+    ['activated vertical', {}, { action: 'convert', px: 100 }],
+    ['plain hover', { activated: false }, { action: 'native' }],
+    ['horizontal trackpad', { deltaX: 150 }, { action: 'native' }],
+    ['equal diagonal', { deltaX: -100 }, { action: 'native' }],
+    ['zero delta', { deltaY: 0, deltaX: 0 }, { action: 'native' }],
+    ['ctrl zoom', { ctrlKey: true }, { action: 'native' }],
+    ['meta zoom', { metaKey: true }, { action: 'native' }],
+    ['line mode', { deltaY: 2, deltaMode: 1 }, { action: 'convert', px: 32 }],
+    ['outward low edge', { deltaY: -80, scrollLeft: 0 }, { action: 'release' }],
+    ['outward high edge', { deltaY: 80, scrollLeft: 500 }, { action: 'release' }],
+    ['inward from low edge', { deltaY: 80, scrollLeft: 0 }, { action: 'convert', px: 80 }],
+    ['inward from high edge', { deltaY: -80, scrollLeft: 500 }, { action: 'convert', px: -80 }],
+  ])('wheelIntent: %s', (_label, overrides, expected) => {
+    expect(wheelIntent({ ...base, ...overrides })).toEqual(expected)
   })
 })

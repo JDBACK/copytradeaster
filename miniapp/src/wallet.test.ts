@@ -1,214 +1,126 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  createInjectedAdapter,
-  maskEvmAddress,
-  REGISTRATION_CHAIN_HEX,
-  resolveWalletAdapter,
-  validateApproveAgentTypedData,
-  WalletError,
-  walletConnectProjectId,
-  type ApproveAgentPrepareShape,
-  type WalletAdapter,
+  createInjectedAdapter, maskEvmAddress, REGISTRATION_CHAIN_HEX, resolveWalletAdapter,
+  validateApproveAgentTypedData, WalletError, walletConnectProjectId,
+  type ApproveAgentPrepareShape, type WalletAdapter,
 } from './wallet'
+import { TEST_AGENT, TEST_BUILDER, TEST_USER } from '../test/fixtures'
 
-interface ProviderMock {
-  ethereum: {
-    request: ReturnType<typeof vi.fn>
-  }
+const installProvider = (request: ReturnType<typeof vi.fn>) => {
+  vi.stubGlobal('window', { ethereum: { request } })
+  return request
 }
 
-function installProvider(request: ReturnType<typeof vi.fn>): ProviderMock {
-  const mock = { ethereum: { request } }
-  vi.stubGlobal('window', mock)
-  return mock
-}
-
-const USER = '0x111111111111111111111111111111111111abcd'
-const AGENT = '0x222222222222222222222222222222222222ef01'
-const BUILDER = '0x2576e9E40A9280721CC15c57BA2F2E1C1c536EF8'
-
-function validPrepareDto(overrides: Partial<ApproveAgentPrepareShape> = {}): ApproveAgentPrepareShape {
-  return {
-    user_masked: maskEvmAddress(USER),
-    agent_masked: maskEvmAddress(AGENT),
-    builder_masked: maskEvmAddress(BUILDER),
-    builder_name: 'copytradeaster',
-    max_fee_rate: '0.0001',
-    ...overrides,
-  }
-}
-
-function validTypedData(
-  domainOverrides: Record<string, unknown> = {},
-  messageOverrides: Record<string, unknown> = {},
-  topOverrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    primaryType: 'ApproveAgent',
-    domain: {
-      name: 'AsterSignTransaction',
-      version: '1',
-      chainId: 56,
-      verifyingContract: '0x0000000000000000000000000000000000000000',
-      ...domainOverrides,
-    },
-    message: {
-      AgentName: 'copytradeaster',
-      AgentAddress: AGENT,
-      Expired: 1_800_000_000_000,
-      CanSpotTrade: false,
-      CanPerpTrade: true,
-      CanWithdraw: false,
-      Builder: BUILDER,
-      MaxFeeRate: '0.0001',
-      BuilderName: 'copytradeaster',
-      AsterChain: 'Testnet',
-      User: USER,
-      Nonce: 123456789,
-      ...messageOverrides,
-    },
-    ...topOverrides,
-  }
-}
-
-afterEach(() => {
-  vi.unstubAllGlobals()
+const prepareDto = (overrides: Partial<ApproveAgentPrepareShape> = {}): ApproveAgentPrepareShape => ({
+  user_masked: maskEvmAddress(TEST_USER),
+  agent_masked: maskEvmAddress(TEST_AGENT),
+  builder_masked: maskEvmAddress(TEST_BUILDER),
+  builder_name: 'copytradeaster',
+  max_fee_rate: '0.0001',
+  ...overrides,
 })
 
+const typedData = (
+  domain: Record<string, unknown> = {},
+  message: Record<string, unknown> = {},
+  top: Record<string, unknown> = {},
+): Record<string, unknown> => ({
+  primaryType: 'ApproveAgent',
+  domain: {
+    name: 'AsterSignTransaction', version: '1', chainId: 56,
+    verifyingContract: '0x0000000000000000000000000000000000000000', ...domain,
+  },
+  message: {
+    AgentName: 'copytradeaster', AgentAddress: TEST_AGENT, Expired: 1_800_000_000_000,
+    CanSpotTrade: false, CanPerpTrade: true, CanWithdraw: false,
+    Builder: TEST_BUILDER, MaxFeeRate: '0.0001', BuilderName: 'copytradeaster',
+    AsterChain: 'Testnet', User: TEST_USER, Nonce: 123456789, ...message,
+  },
+  ...top,
+})
+
+afterEach(() => vi.unstubAllGlobals())
+
 describe('injected wallet adapter', () => {
-  it('returns null without window.ethereum', () => {
+  it('connects, signs, switches/adds BSC chain 56, and handles missing provider', async () => {
     vi.stubGlobal('window', {})
     expect(createInjectedAdapter()).toBeNull()
-  })
+    expect(walletConnectProjectId()).toBe('')
+    await expect(resolveWalletAdapter({ current: null })).rejects.toMatchObject({ code: 'no_wallet' })
 
-  it('connects and returns the first account', async () => {
-    const request = vi.fn(async () => ['0xabc', '0xdef'])
-    installProvider(request)
-    const adapter = createInjectedAdapter()
-    expect(adapter).not.toBeNull()
-    await expect(adapter!.connect()).resolves.toBe('0xabc')
-    expect(request).toHaveBeenCalledWith({ method: 'eth_requestAccounts' })
-  })
-
-  it('signs typed data with the JSON-stringified payload', async () => {
-    const request = vi.fn(async () => '0xsig')
-    installProvider(request)
-    const adapter = createInjectedAdapter()!
+    const req = installProvider(vi.fn(async ({ method }: { method: string }) => {
+      if (method === 'eth_requestAccounts') return [TEST_USER, '0xdef']
+      if (method === 'eth_signTypedData_v4') return '0xsig'
+      return null
+    }))
+    const ref = { current: null as WalletAdapter | null }
+    const adapter = await resolveWalletAdapter(ref)
+    expect(await resolveWalletAdapter(ref)).toBe(adapter)
+    expect(adapter.kind).toBe('injected')
+    await expect(adapter.connect()).resolves.toBe(TEST_USER)
     const typed = { primaryType: 'ApproveAgent', message: { User: '0xabc' } }
     await expect(adapter.signTypedData('0xabc', typed)).resolves.toBe('0xsig')
-    expect(request).toHaveBeenCalledWith({
-      method: 'eth_signTypedData_v4',
-      params: ['0xabc', JSON.stringify(typed)],
-    })
+    expect(req).toHaveBeenCalledWith({ method: 'eth_signTypedData_v4', params: ['0xabc', JSON.stringify(typed)] })
+
+    await adapter.switchToRegistrationChain()
+    expect(req).toHaveBeenCalledWith({ method: 'wallet_switchEthereumChain', params: [{ chainId: REGISTRATION_CHAIN_HEX }] })
   })
 
-  it('switches to the registration chain 56 (0x38)', async () => {
-    const request = vi.fn(async () => null)
-    installProvider(request)
-    const adapter = createInjectedAdapter()!
-    await adapter.switchToRegistrationChain()
-    expect(request).toHaveBeenCalledWith({
-      method: 'wallet_switchEthereumChain',
-      params: [{ chainId: REGISTRATION_CHAIN_HEX }],
-    })
-  })
-
-  it('adds the BSC chain when the wallet does not know it (4902)', async () => {
-    const request = vi
-      .fn()
-      .mockRejectedValueOnce(Object.assign(new Error('unrecognized chain'), { code: 4902 }))
-      .mockResolvedValueOnce(null)
-    installProvider(request)
-    const adapter = createInjectedAdapter()!
-    await adapter.switchToRegistrationChain()
-    expect(request).toHaveBeenLastCalledWith({
+  it('adds BSC chain on 4902 and maps 4001/RPC/empty accounts to WalletError codes', async () => {
+    const addReq = installProvider(
+      vi.fn().mockRejectedValueOnce(Object.assign(new Error('unknown'), { code: 4902 })).mockResolvedValueOnce(null),
+    )
+    await createInjectedAdapter()!.switchToRegistrationChain()
+    expect(addReq).toHaveBeenLastCalledWith({
       method: 'wallet_addEthereumChain',
       params: [expect.objectContaining({ chainId: REGISTRATION_CHAIN_HEX })],
     })
-  })
 
-  it('maps user rejection (4001) to wallet_rejected and generic RPC -32603 to wallet_unavailable', async () => {
-    const reject4001 = vi
-      .fn()
-      .mockRejectedValue(Object.assign(new Error('user rejected'), { code: 4001 }))
-    installProvider(reject4001)
-    const adapter = createInjectedAdapter()!
-    await expect(adapter.connect()).rejects.toMatchObject({ code: 'wallet_rejected' })
-    await expect(adapter.signTypedData('0xabc', {})).rejects.toBeInstanceOf(WalletError)
+    installProvider(vi.fn().mockRejectedValue(Object.assign(new Error('rejected'), { code: 4001 })))
+    await expect(createInjectedAdapter()!.connect()).rejects.toMatchObject({ code: 'wallet_rejected' })
+    await expect(createInjectedAdapter()!.signTypedData('0xabc', {})).rejects.toBeInstanceOf(WalletError)
 
-    const rpc32603 = vi
-      .fn()
-      .mockRejectedValue(Object.assign(new Error('internal rpc error'), { code: -32603 }))
-    installProvider(rpc32603)
-    const adapter2 = createInjectedAdapter()!
-    await expect(adapter2.signTypedData('0xabc', {})).rejects.toMatchObject({
-      code: 'wallet_unavailable',
-    })
-  })
+    installProvider(vi.fn().mockRejectedValue(Object.assign(new Error('rpc'), { code: -32603 })))
+    await expect(createInjectedAdapter()!.signTypedData('0xabc', {})).rejects.toMatchObject({ code: 'wallet_unavailable' })
 
-  it('throws no_wallet when the wallet returns an empty account list', async () => {
     installProvider(vi.fn(async () => []))
-    const adapter = createInjectedAdapter()!
-    await expect(adapter.connect()).rejects.toMatchObject({ code: 'no_wallet' })
-  })
-
-  it('resolveWalletAdapter caches the resolved adapter and throws no_wallet when absent', async () => {
-    vi.stubGlobal('window', {})
-    const emptyRef = { current: null as WalletAdapter | null }
-    await expect(resolveWalletAdapter(emptyRef)).rejects.toMatchObject({ code: 'no_wallet' })
-
-    installProvider(vi.fn(async () => [USER]))
-    const ref = { current: null as WalletAdapter | null }
-    const first = await resolveWalletAdapter(ref)
-    const second = await resolveWalletAdapter(ref)
-    expect(first).toBe(second)
-    expect(first.kind).toBe('injected')
+    await expect(createInjectedAdapter()!.connect()).rejects.toMatchObject({ code: 'no_wallet' })
   })
 })
 
 describe('validateApproveAgentTypedData (SEC-09 WYSIWYS)', () => {
-  it('accepts a valid testnet and mainnet ApproveAgent payload matching the DTO', () => {
-    expect(() =>
-      validateApproveAgentTypedData(validTypedData(), USER.toUpperCase().replace('0X', '0x'), validPrepareDto(), 'testnet'),
-    ).not.toThrow()
-    expect(() =>
-      validateApproveAgentTypedData(
-        validTypedData({}, { AsterChain: 'Mainnet', MaxFeeRate: '0.001' }),
-        USER,
-        validPrepareDto({ max_fee_rate: '0.0010' }),
-        'mainnet',
-      ),
-    ).not.toThrow()
+  it('accepts valid testnet and mainnet ApproveAgent payloads matching the DTO', () => {
+    expect(() => validateApproveAgentTypedData(
+      typedData(), TEST_USER.toUpperCase().replace('0X', '0x'), prepareDto(), 'testnet',
+    )).not.toThrow()
+    expect(() => validateApproveAgentTypedData(
+      typedData({}, { AsterChain: 'Mainnet', MaxFeeRate: '0.001' }),
+      TEST_USER, prepareDto({ max_fee_rate: '0.0010' }), 'mainnet',
+    )).not.toThrow()
   })
 
   it.each([
-    ['wrong primaryType', validTypedData({}, {}, { primaryType: 'WithdrawAll' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['wrong domain name', validTypedData({ name: 'EvilDomain' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['wrong chainId', validTypedData({ chainId: 1 }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['CanWithdraw enabled', validTypedData({}, { CanWithdraw: true }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['CanSpotTrade enabled', validTypedData({}, { CanSpotTrade: true }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['CanPerpTrade disabled', validTypedData({}, { CanPerpTrade: false }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['mismatched User vs connected wallet', validTypedData({}, { User: '0x9999999999999999999999999999999999999999' }), USER, validPrepareDto(), 'testnet', 'wallet_account_mismatch'],
-    ['MaxFeeRate zero', validTypedData({}, { MaxFeeRate: '0' }), USER, validPrepareDto({ max_fee_rate: '0' }), 'testnet', 'invalid_signature_payload'],
-    ['MaxFeeRate negative', validTypedData({}, { MaxFeeRate: '-0.0001' }), USER, validPrepareDto({ max_fee_rate: '-0.0001' }), 'testnet', 'invalid_signature_payload'],
-    ['MaxFeeRate exceeds 0.001 cap', validTypedData({}, { MaxFeeRate: '0.0011' }), USER, validPrepareDto({ max_fee_rate: '0.0011' }), 'testnet', 'invalid_signature_payload'],
-    ['MaxFeeRate differs from DTO', validTypedData({}, { MaxFeeRate: '0.0005' }), USER, validPrepareDto({ max_fee_rate: '0.0001' }), 'testnet', 'invalid_signature_payload'],
-    ['Builder address tampered', validTypedData({}, { Builder: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['AgentAddress tampered', validTypedData({}, { AgentAddress: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['BuilderName tampered', validTypedData({}, { BuilderName: 'evil-builder' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['AsterChain Mainnet on testnet session', validTypedData({}, { AsterChain: 'Mainnet' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['AsterChain Testnet on mainnet session', validTypedData({}, { AsterChain: 'Testnet' }), USER, validPrepareDto(), 'mainnet', 'invalid_signature_payload'],
-    ['AsterChain unknown string', validTypedData({}, { AsterChain: 'Devnet' }), USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-    ['missing message object', { primaryType: 'ApproveAgent', domain: { name: 'AsterSignTransaction', chainId: 56 } }, USER, validPrepareDto(), 'testnet', 'invalid_signature_payload'],
-  ])('rejects tampered payload: %s', (_label, typedData, signer, prepare, env, expectedCode) => {
-    expect(() => validateApproveAgentTypedData(typedData, signer, prepare, env)).toThrowError(
-      expect.objectContaining({ code: expectedCode }),
+    ['wrong primaryType', typedData({}, {}, { primaryType: 'WithdrawAll' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['wrong domain name', typedData({ name: 'EvilDomain' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['wrong chainId', typedData({ chainId: 1 }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['CanWithdraw enabled', typedData({}, { CanWithdraw: true }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['CanSpotTrade enabled', typedData({}, { CanSpotTrade: true }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['CanPerpTrade disabled', typedData({}, { CanPerpTrade: false }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['mismatched User', typedData({}, { User: '0x9999999999999999999999999999999999999999' }), prepareDto(), 'testnet', 'wallet_account_mismatch'],
+    ['MaxFeeRate zero', typedData({}, { MaxFeeRate: '0' }), prepareDto({ max_fee_rate: '0' }), 'testnet', 'invalid_signature_payload'],
+    ['MaxFeeRate negative', typedData({}, { MaxFeeRate: '-0.0001' }), prepareDto({ max_fee_rate: '-0.0001' }), 'testnet', 'invalid_signature_payload'],
+    ['MaxFeeRate > 0.001', typedData({}, { MaxFeeRate: '0.0011' }), prepareDto({ max_fee_rate: '0.0011' }), 'testnet', 'invalid_signature_payload'],
+    ['MaxFeeRate differs from DTO', typedData({}, { MaxFeeRate: '0.0005' }), prepareDto({ max_fee_rate: '0.0001' }), 'testnet', 'invalid_signature_payload'],
+    ['Builder tampered', typedData({}, { Builder: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['AgentAddress tampered', typedData({}, { AgentAddress: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['BuilderName tampered', typedData({}, { BuilderName: 'evil-builder' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['Mainnet on testnet', typedData({}, { AsterChain: 'Mainnet' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['Testnet on mainnet', typedData({}, { AsterChain: 'Testnet' }), prepareDto(), 'mainnet', 'invalid_signature_payload'],
+    ['AsterChain unknown', typedData({}, { AsterChain: 'Devnet' }), prepareDto(), 'testnet', 'invalid_signature_payload'],
+    ['missing message', { primaryType: 'ApproveAgent', domain: { name: 'AsterSignTransaction', chainId: 56 } }, prepareDto(), 'testnet', 'invalid_signature_payload'],
+  ])('rejects tampered payload: %s', (_label, payload, dto, env, code) => {
+    expect(() => validateApproveAgentTypedData(payload, TEST_USER, dto, env)).toThrowError(
+      expect.objectContaining({ code }),
     )
-  })
-})
-
-describe('walletconnect seam', () => {
-  it('stays disabled until a Reown project id is provided', () => {
-    expect(walletConnectProjectId()).toBe('')
   })
 })

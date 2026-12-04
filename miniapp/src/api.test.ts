@@ -1,33 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError, type AuthContext } from './api'
+import { makeDashboard, makeSession } from '../test/fixtures'
 
 const auth: AuthContext = { initData: 'signed-data', devUserId: 42 }
-
-const sessionDto = {
-  user_id: 42,
-  access_state: 'approved',
-  environment: 'testnet',
-  account_connected: true,
-  connection_state: 'connected',
-} as const
-
-const dashboardDto = {
-  copy_state: 'paused',
-  system_state: 'ready',
-  notification_enabled: true,
-  is_admin: false,
-} as const
-
+const sessionDto = makeSession({ user_id: 42, account_connected: true, connection_state: 'connected' })
+const dashboardDto = makeDashboard()
 const onboardedDto = {
-  account_id: 'tg-42',
-  account_masked: '0xAA…BB',
-  signer_masked: '0x11…22',
-  builder_name: 'copytradeaster',
-  max_fee_rate: '0.0001',
-  position_mode: 'ONE_WAY',
-  available_usdt: '100',
-  agent_expires_at_ms: 2_000_000_000_000,
-  paused: true,
+  account_id: 'tg-42', account_masked: '0xAA…BB', signer_masked: '0x11…22',
+  builder_name: 'copytradeaster', max_fee_rate: '0.0001', position_mode: 'ONE_WAY',
+  available_usdt: '100', agent_expires_at_ms: 2_000_000_000_000, paused: true,
 } as const
 
 function mockFetch(impl: (url?: string, init?: RequestInit) => Promise<Response>) {
@@ -36,239 +17,126 @@ function mockFetch(impl: (url?: string, init?: RequestInit) => Promise<Response>
   return fetchMock
 }
 
-afterEach(() => {
-  vi.unstubAllGlobals()
-})
+const callHeaders = (mock: ReturnType<typeof mockFetch>, index: number) =>
+  ((mock.mock.calls[index]?.[1] ?? {}) as RequestInit).headers as Record<string, string>
+
+const abortableFetch = (delayMs = 0) =>
+  mockFetch((_u, init) => new Promise<Response>((_, reject) => {
+    init?.signal?.addEventListener('abort', () => {
+      const fire = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      if (delayMs > 0) setTimeout(fire, delayMs)
+      else fire()
+    })
+  }))
+
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('api client', () => {
-  it('sends initData and dev headers and returns parsed payload', async () => {
+  it('sends initData and dev headers and omits dev header without devUserId', async () => {
     const fetchMock = mockFetch(async () => Response.json(sessionDto))
-    const result = await api.session(auth)
-    expect(result).toEqual(sessionDto)
-    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    const headers = init.headers as Record<string, string>
-    expect(headers['X-Telegram-Init-Data']).toBe('signed-data')
-    expect(headers['X-Dev-User-Id']).toBe('42')
-    expect(headers['Content-Type']).toBe('application/json')
-  })
-
-  it('omits dev header without devUserId', async () => {
-    const fetchMock = mockFetch(async () => Response.json(sessionDto))
+    expect(await api.session(auth)).toEqual(sessionDto)
+    expect(callHeaders(fetchMock, 0)).toMatchObject({
+      'X-Telegram-Init-Data': 'signed-data', 'X-Dev-User-Id': '42', 'Content-Type': 'application/json',
+    })
     await api.session({ initData: 'x' })
-    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect((init.headers as Record<string, string>)['X-Dev-User-Id']).toBeUndefined()
+    expect(callHeaders(fetchMock, 1)['X-Dev-User-Id']).toBeUndefined()
   })
 
-  it('maps server error payloads to ApiError with the typed code', async () => {
-    mockFetch(async () =>
-      Response.json({ error: 'owner_conflict', message: 'уже подключён' }, { status: 400 }),
-    )
+  it('maps JSON and non-JSON server error payloads to typed ApiError', async () => {
+    mockFetch(async () => Response.json({ error: 'owner_conflict', message: 'уже подключён' }, { status: 400 }))
     const err = await api.session(auth).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(ApiError)
-    expect((err as ApiError).code).toBe('owner_conflict')
-    expect((err as ApiError).status).toBe(400)
-    expect((err as ApiError).message).toBe('уже подключён')
-  })
+    expect(err).toMatchObject({ code: 'owner_conflict', status: 400, message: 'уже подключён' })
 
-  it('uses fallback copy when the error body is not JSON', async () => {
     mockFetch(async () => new Response('boom', { status: 500 }))
-    const err = (await api.dashboard(auth).catch((e: unknown) => e)) as ApiError
-    expect(err.code).toBe('unclassified_error')
+    await expect(api.dashboard(auth)).rejects.toMatchObject({ code: 'unclassified_error' })
   })
 
-  it('fails closed when a successful response body is not JSON', async () => {
-    mockFetch(async () => new Response('not-json', { status: 200 }))
-    const err = (await api.dashboard(auth).catch((e: unknown) => e)) as ApiError
-    expect(err.code).toBe('invalid_response')
-    expect(err.status).toBe(200)
-  })
-
-  it('fails closed when a successful response body is JSON null', async () => {
-    mockFetch(async () => Response.json(null))
-    const err = (await api.dashboard(auth).catch((e: unknown) => e)) as ApiError
-    expect(err.code).toBe('invalid_response')
-  })
-
-  it.each([{}, [], 'ok', 7, true])(
-    'fails closed when a successful response has an unexpected JSON shape: %j',
+  it.each([null, {}, [], 'ok', 7, true, { message: 'oops' }])(
+    'fails closed on unexpected JSON shape: %j',
     async (payload) => {
       mockFetch(async () => Response.json(payload))
-      const err = (await api.dashboard(auth).catch((e: unknown) => e)) as ApiError
-      expect(err.code).toBe('invalid_response')
-      expect(err.status).toBe(200)
+      await expect(api.dashboard(auth)).rejects.toMatchObject({ code: 'invalid_response', status: 200 })
     },
   )
 
-  it('fails closed on a non-empty foreign object that is not the expected DTO', async () => {
-    mockFetch(async () => Response.json({ message: 'oops' }))
-    const err = (await api.dashboard(auth).catch((e: unknown) => e)) as ApiError
-    expect(err.code).toBe('invalid_response')
-    expect(err.status).toBe(200)
-  })
+  it('fails closed on non-JSON 200, malformed nested rows, and invalid closed enums', async () => {
+    mockFetch(async () => new Response('not-json', { status: 200 }))
+    await expect(api.dashboard(auth)).rejects.toMatchObject({ code: 'invalid_response', status: 200 })
 
-  it('fails closed on malformed nested DTO rows and invalid closed enum values', async () => {
-    mockFetch(async () =>
-      Response.json({ positions: [{}], count: 1, system_state: 'ready', is_stale: false }),
-    )
-    const positionsErr = (await api.positions(auth).catch((e: unknown) => e)) as ApiError
-    expect(positionsErr.code).toBe('invalid_response')
+    mockFetch(async () => Response.json({ positions: [{}], count: 1, system_state: 'ready', is_stale: false }))
+    await expect(api.positions(auth)).rejects.toMatchObject({ code: 'invalid_response' })
 
-    mockFetch(async () =>
-      Response.json({
-        ...sessionDto,
-        access_state: 'BOGUS',
-      }),
-    )
-    const sessionErr = (await api.session(auth).catch((e: unknown) => e)) as ApiError
-    expect(sessionErr.code).toBe('invalid_response')
+    mockFetch(async () => Response.json({ ...sessionDto, access_state: 'BOGUS' }))
+    await expect(api.session(auth)).rejects.toMatchObject({ code: 'invalid_response' })
   })
 
   it('maps transport failures to network_error', async () => {
-    mockFetch(async () => {
-      throw new TypeError('offline')
-    })
-    const err = (await api.pause(auth).catch((e: unknown) => e)) as ApiError
-    expect(err.code).toBe('network_error')
-    expect(err.status).toBe(0)
+    mockFetch(async () => { throw new TypeError('offline') })
+    await expect(api.pause(auth)).rejects.toMatchObject({ code: 'network_error', status: 0 })
   })
 
-  it('sends the confirmation object on resume', async () => {
-    const fetchMock = mockFetch(async () => Response.json({ ...dashboardDto, copy_state: 'active' }))
+  it('encodes resume, dashboard refresh, builderRecover and builderResumeAttempt payloads', async () => {
+    const fetchMock = mockFetch(async (url) => {
+      if (url?.endsWith('/resume')) return Response.json({ ...dashboardDto, copy_state: 'active' })
+      if (url?.endsWith('/dashboard')) return Response.json(dashboardDto)
+      if (url?.endsWith('/builder/recover')) return Response.json(sessionDto)
+      return Response.json(onboardedDto)
+    })
+
     await api.resume(auth, { token: 'tok', action: 'resume', account_id: 'tg-1' })
-    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(JSON.parse(String(init.body))).toEqual({
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       confirmation: { token: 'tok', action: 'resume', account_id: 'tg-1' },
     })
-  })
 
-  it('requests a fresh exchange snapshot when dashboard refresh is true', async () => {
-    const fetchMock = mockFetch(async () => Response.json(dashboardDto))
     await api.dashboard(auth, true)
-    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(JSON.parse(String(init.body))).toEqual({ refresh: true })
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({ refresh: true })
+
+    expect((await api.builderRecover(auth)).connection_state).toBe('connected')
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/miniapp/api/builder/recover')
+
+    expect((await api.builderResumeAttempt(auth)).account_id).toBe('tg-42')
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/miniapp/api/builder/resume-attempt')
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({})
   })
 
-  it('calls builderRecover endpoint correctly', async () => {
-    const fetchMock = mockFetch(async () => Response.json(sessionDto))
-    const result = await api.builderRecover(auth)
-    expect(result.connection_state).toBe('connected')
-    const [url] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(url).toBe('/miniapp/api/builder/recover')
-  })
-
-  it('continues a server-owned builder attempt without client signature data', async () => {
-    const fetchMock = mockFetch(async () => Response.json(onboardedDto))
-    const result = await api.builderResumeAttempt(auth)
-    expect(result.account_id).toBe('tg-42')
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
-    expect(url).toBe('/miniapp/api/builder/resume-attempt')
-    expect(JSON.parse(String(init.body))).toEqual({})
-  })
-
-  it('aborts on timeout and throws timeout_error', async () => {
+  it('aborts on timeout for both fetch and stalled response body', async () => {
     vi.useFakeTimers()
-    try {
-      mockFetch((_url?: string, init?: RequestInit) => {
-        let rejectPromise: ((reason?: unknown) => void) | undefined
-        const promise = new Promise<Response>((_, reject) => {
-          rejectPromise = reject
-        })
-        const signal = init?.signal
-        signal?.addEventListener('abort', () => {
-          const err = new Error('aborted')
-          err.name = 'AbortError'
-          if (rejectPromise) rejectPromise(err)
-        })
-        return promise
-      })
-      const pending = api.dashboard(auth, false, { timeoutMs: 100 })
-      vi.advanceTimersByTime(150)
-      const err = (await pending.catch((e: unknown) => e)) as ApiError
-      expect(err.code).toBe('timeout_error')
-      expect(err.message).toContain('истекло')
-    } finally {
-      vi.useRealTimers()
-    }
+    abortableFetch()
+    const p1 = api.dashboard(auth, false, { timeoutMs: 100 })
+    vi.advanceTimersByTime(150)
+    const err1 = (await p1.catch((e: unknown) => e)) as ApiError
+    expect(err1.code).toBe('timeout_error')
+    expect(err1.message).toContain('истекло')
+
+    mockFetch(async () => ({ ok: true, status: 200, json: () => new Promise<unknown>(() => {}) } as Response))
+    const p2 = api.dashboard(auth, false, { timeoutMs: 100 }).catch((e: unknown) => e)
+    await vi.advanceTimersByTimeAsync(150)
+    expect((await p2) as ApiError).toMatchObject({ code: 'timeout_error' })
   })
 
-  it('keeps the timeout active while the response body is still pending', async () => {
-    vi.useFakeTimers()
-    try {
-      mockFetch(async () => {
-        return {
-          ok: true,
-          status: 200,
-          json: () => new Promise<unknown>(() => {}),
-        } as Response
-      })
-      const pending = api.dashboard(auth, false, { timeoutMs: 100 }).catch((e: unknown) => e)
-      await vi.advanceTimersByTimeAsync(150)
-      const err = (await pending) as ApiError
-      expect(err.code).toBe('timeout_error')
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('removes the caller abort listener after a successful request', async () => {
-    const controller = new AbortController()
-    const add = vi.spyOn(controller.signal, 'addEventListener')
-    const remove = vi.spyOn(controller.signal, 'removeEventListener')
+  it('removes caller abort listener on success and preserves timeout vs external-abort precedence', async () => {
+    const c = new AbortController()
+    const add = vi.spyOn(c.signal, 'addEventListener')
+    const remove = vi.spyOn(c.signal, 'removeEventListener')
     mockFetch(async () => Response.json(dashboardDto))
-
-    await api.dashboard(auth, false, { signal: controller.signal })
-
+    await api.dashboard(auth, false, { signal: c.signal })
     expect(add).toHaveBeenCalledWith('abort', expect.any(Function), { once: true })
     expect(remove).toHaveBeenCalledWith('abort', expect.any(Function))
-  })
 
-  it('preserves timeout classification if the caller aborts after the timeout already won', async () => {
     vi.useFakeTimers()
-    try {
-      const external = new AbortController()
-      mockFetch((_url?: string, init?: RequestInit) => {
-        return new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            const error = new Error('aborted')
-            error.name = 'AbortError'
-            reject(error)
-          })
-        })
-      })
-      const pending = api.dashboard(auth, false, { timeoutMs: 100, signal: external.signal })
-      vi.advanceTimersByTime(100)
-      external.abort()
-      const err = (await pending.catch((e: unknown) => e)) as ApiError
-      expect(err.code).toBe('timeout_error')
-    } finally {
-      vi.useRealTimers()
-    }
-  })
+    const ext1 = new AbortController()
+    abortableFetch()
+    const p1 = api.dashboard(auth, false, { timeoutMs: 100, signal: ext1.signal })
+    vi.advanceTimersByTime(100)
+    ext1.abort()
+    await expect(p1).rejects.toMatchObject({ code: 'timeout_error' })
 
-  it('preserves external-abort classification if the timeout fires before delayed rejection', async () => {
-    vi.useFakeTimers()
-    try {
-      const external = new AbortController()
-      mockFetch((_url?: string, init?: RequestInit) =>
-        new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            setTimeout(() => {
-              const error = new Error('aborted')
-              error.name = 'AbortError'
-              reject(error)
-            }, 20)
-          })
-        }),
-      )
-      const pending = api.dashboard(auth, false, { timeoutMs: 10, signal: external.signal }).catch(
-        (e: unknown) => e,
-      )
-      external.abort()
-      await vi.advanceTimersByTimeAsync(40)
-      const err = (await pending) as ApiError
-      expect(err.code).toBe('aborted')
-    } finally {
-      vi.useRealTimers()
-    }
+    const ext2 = new AbortController()
+    abortableFetch(20)
+    const p2 = api.dashboard(auth, false, { timeoutMs: 10, signal: ext2.signal }).catch((e: unknown) => e)
+    ext2.abort()
+    await vi.advanceTimersByTimeAsync(40)
+    expect(await p2).toMatchObject({ code: 'aborted' })
   })
 })
