@@ -577,18 +577,23 @@ class SignalBridgeSource:
                 and payload.seq == self._last_seq
                 and (self._resync_expected_seq is None or payload.seq >= self._resync_expected_seq)
             )
-            if stale_old_epoch or (
-                same_epoch
-                and (
-                    payload.seq < self._last_seq
-                    or (payload.seq == self._last_seq and not same_seq_resync)
-                )
-            ):
-                if not self._resync_required and self._pending_hb_ahead is None:
+            exact_current_duplicate = (
+                not stale_old_epoch
+                and same_epoch
+                and payload.seq == self._last_seq
+                and not same_seq_resync
+            )
+            stale_old_seq = same_epoch and payload.seq < self._last_seq
+            if stale_old_epoch or stale_old_seq or exact_current_duplicate:
+                if (
+                    exact_current_duplicate
+                    and not self._resync_required
+                    and self._pending_hb_ahead is None
+                ):
                     self._last_contact_monotonic = now_mono
                     if self._has_initial_state:
                         self.state.event_time = now_ms
-                recovered = (not was_fresh) and self.is_fresh(now_mono)
+                recovered = exact_current_duplicate and (not was_fresh) and self.is_fresh(now_mono)
                 if recovered:
                     notify_contact = (False, True)
                     pending_delta = MasterDelta(
