@@ -1,6 +1,10 @@
+"""Unit tests for NotificationRouter and TelegramOutboxWorker."""
+
+from __future__ import annotations
+
 import asyncio
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from typing import Any
 
 import pytest
 from aiogram.exceptions import (
@@ -13,7 +17,7 @@ from aiogram.methods import SendMessage
 
 from copytradeaster.notifications.models import NotificationEvent, NotificationSeverity
 from copytradeaster.notifications.router import NotificationRouter
-from copytradeaster.notifications.worker import TelegramOutboxWorker
+from copytradeaster.notifications.worker import TelegramOutboxWorker, trade_keyboard
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
@@ -23,24 +27,14 @@ from copytradeaster.storage.repositories import (
 )
 
 
-@pytest.fixture
-async def db(tmp_path: Path):
-    database = Database(tmp_path / "notifications.sqlite3")
-    await database.connect()
-    await database.migrate()
-    yield database
-    await database.close()
-
-
 class FakeBot:
-    def __init__(self, action=None):
-        self.action = action
-        self.calls: list[tuple[int, str, object]] = []
-        self.active = 0
-        self.max_active = 0
+    def __init__(self, action: Any = None) -> None:
+        self.action, self.calls, self.active, self.max_active = action, [], 0, 0
 
-    async def send_message(self, *, chat_id: int, text: str, parse_mode=None):
-        self.calls.append((chat_id, text, parse_mode))
+    async def send_message(
+        self, *, chat_id: int, text: str, parse_mode: Any = None, reply_markup: Any = None
+    ) -> dict[str, Any]:
+        self.calls.append((chat_id, text, parse_mode, reply_markup))
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         try:
@@ -51,7 +45,7 @@ class FakeBot:
             self.active -= 1
 
 
-def telegram_error(error_type, message="fake", retry_after=3):
+def telegram_error(error_type: Any, message: str = "fake", retry_after: int = 3) -> Exception:
     method = SendMessage(chat_id=1, text="notification")
     if error_type is TelegramRetryAfter:
         return error_type(method, message, retry_after)
@@ -59,12 +53,12 @@ def telegram_error(error_type, message="fake", retry_after=3):
 
 
 def event(
-    key="event-1",
+    key: str = "event-1",
     *,
-    account_id="a1",
-    severity=NotificationSeverity.INFO,
-    text="safe notification",
-):
+    account_id: str | None = "a1",
+    severity: NotificationSeverity = NotificationSeverity.INFO,
+    text: str = "safe notification",
+) -> NotificationEvent:
     return NotificationEvent(
         event_key=key,
         account_id=account_id,
@@ -75,27 +69,55 @@ def event(
     )
 
 
-async def setup_account_owner(db, *, account_id="a1", user_id=1, chat_id=101):
+def _router(db: Database, *, admin_ids: Any = ()) -> NotificationRouter:
+    return NotificationRouter(db, admin_ids=admin_ids, console=lambda _e: asyncio.sleep(0))
+
+
+def _worker(db: Database, bot: Any = None, **kw: Any) -> TelegramOutboxWorker:
+    return TelegramOutboxWorker(bot=bot or FakeBot(), db=db, **({"per_chat_interval": 0} | kw))
+
+
+async def setup_owner(
+    db: Database, *, account_id: str = "a1", user_id: int = 1, chat_id: int = 101
+) -> None:
     await AccountRepo(db).upsert(account_id, "follower", account_id, f"0x{account_id:0<4}")
     await TelegramUserRepo(db).upsert(user_id, chat_id, account_id=account_id)
 
 
-async def test_account_and_global_routing_with_critical_admins(db):
-    await setup_account_owner(db)
+async def _wait_drained(worker: TelegramOutboxWorker) -> None:
+    for _ in range(500):
+        c = await worker.status()
+        if c["PENDING"] == 0 and c["SENDING"] == 0:
+            break
+        await asyncio.sleep(0.002)
+
+
+async def _outbox_keys(db: Database) -> set[str]:
+    return {r["event_key"] for r in await db.fetchall("SELECT event_key FROM notification_outbox")}
+
+
+async def _row(db: Database, key: str) -> Any:
+    return await db.fetchone("SELECT * FROM notification_outbox WHERE event_key=?", (key,))
+
+
+async def _age_row(db: Database, key: str, status: str = "SENT", days: int = 30) -> None:
+    ts = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+    await db.execute_write(
+        "UPDATE notification_outbox SET status=?, updated_at=? WHERE event_key=?", (status, ts, key)
+    )
+
+
+async def test_account_and_global_routing_with_critical_admins(db: Database) -> None:
+    await setup_owner(db)
     users = TelegramUserRepo(db)
     await users.upsert(10, 110, role="ADMIN")
     await users.upsert(11, 111, role="ADMIN")
-    router = NotificationRouter(db, admin_ids=[10, 11], console=lambda _event: asyncio.sleep(0))
-
-    await router.emit(event("normal"))
-    await router.emit(event("critical", severity=NotificationSeverity.CRITICAL))
-    await router.emit(event("global", account_id=None))
-
-    rows = await db.fetchall(
-        "SELECT * FROM notification_outbox ORDER BY event_key, telegram_user_id"
-    )
-    routed = {(row["event_key"], row["telegram_user_id"]) for row in rows}
-    assert routed == {
+    r = _router(db, admin_ids=[10, 11])
+    await r.emit(event("normal"))
+    await r.emit(event("critical", severity=NotificationSeverity.CRITICAL))
+    await r.emit(event("global", account_id=None))
+    rows = await db.fetchall("SELECT event_key, telegram_user_id FROM notification_outbox")
+    assert {(x["event_key"], x["telegram_user_id"]) for x in rows} == {
         ("normal", 1),
         ("critical", 1),
         ("critical", 10),
@@ -105,199 +127,125 @@ async def test_account_and_global_routing_with_critical_admins(db):
     }
 
 
-async def test_owner_who_is_also_configured_admin_gets_one_critical_row(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, admin_ids=[1], console=lambda _event: asyncio.sleep(0))
-
-    await router.emit(event("owner-admin", severity=NotificationSeverity.CRITICAL))
-
+async def test_owner_who_is_also_configured_admin_gets_one_critical_row(db: Database) -> None:
+    await setup_owner(db)
+    await _router(db, admin_ids=[1]).emit(
+        event("owner-admin", severity=NotificationSeverity.CRITICAL)
+    )
     rows = await db.fetchall(
         "SELECT telegram_user_id FROM notification_outbox WHERE event_key='owner-admin'"
     )
-    assert [row["telegram_user_id"] for row in rows] == [1]
+    assert [r["telegram_user_id"] for r in rows] == [1]
 
 
-async def test_disabled_or_blocked_recipients_are_not_enqueued(db):
-    await setup_account_owner(db)
+async def test_disabled_or_blocked_recipients_are_not_enqueued(db: Database) -> None:
+    await setup_owner(db)
     users = TelegramUserRepo(db)
     await users.upsert(2, 102, role="ADMIN")
     await users.set_notifications_enabled(1, False)
     await users.disable_notifications(2)
-
-    router = NotificationRouter(
-        db,
-        admin_ids=[2],
-        console=lambda _event: asyncio.sleep(0),
-    )
-    await router.emit(event("disabled-owner"))
-    await router.emit(event("disabled-global", account_id=None))
-
-    count = await db.fetchone("SELECT COUNT(*) AS count FROM notification_outbox")
-    assert count["count"] == 0
+    r = _router(db, admin_ids=[2])
+    await r.emit(event("disabled-owner"))
+    await r.emit(event("disabled-global", account_id=None))
+    assert (await db.fetchone("SELECT COUNT(*) AS count FROM notification_outbox"))["count"] == 0
 
 
-async def test_duplicate_event_is_one_row_per_recipient(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-
-    await router.emit(event("duplicate"))
-    await router.emit(event("duplicate", text="second delivery attempt"))
-
-    count = await db.fetchone(
-        "SELECT COUNT(*) AS count FROM notification_outbox WHERE event_key='duplicate'"
-    )
-    row = await db.fetchone("SELECT text FROM notification_outbox WHERE event_key='duplicate'")
-    assert count["count"] == 1
-    assert row["text"] == "safe notification"
+async def test_duplicate_event_is_one_row_per_recipient(db: Database) -> None:
+    await setup_owner(db)
+    r = _router(db)
+    await r.emit(event("duplicate"))
+    await r.emit(event("duplicate", text="second delivery attempt"))
+    rows = await db.fetchall("SELECT text FROM notification_outbox WHERE event_key='duplicate'")
+    assert [row["text"] for row in rows] == ["safe notification"]
 
 
-async def test_retry_after_reschedules_without_terminal_failure(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event())
+async def test_retry_after_reschedules_without_terminal_failure(db: Database) -> None:
+    await setup_owner(db)
+    await _router(db).emit(event())
 
-    async def retry_after(_chat_id, _text, _parse_mode):
+    async def retry_after(_c: Any, _t: Any, _p: Any) -> None:
         raise telegram_error(TelegramRetryAfter, retry_after=4)
 
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(retry_after),
-        db=db,
-        per_chat_interval=0,
-        retry_jitter=0,
-    )
-    assert await worker.process_once()
-    row = await db.fetchone("SELECT * FROM notification_outbox WHERE event_key='event-1'")
-    assert row["status"] == "PENDING"
-    assert row["last_error"] == "telegram_retry_after"
+    assert await _worker(db, FakeBot(retry_after), retry_jitter=0).process_once()
+    row = await _row(db, "event-1")
+    assert row["status"] == "PENDING" and row["last_error"] == "telegram_retry_after"
     assert datetime.fromisoformat(row["available_at"]) > datetime.now(UTC)
 
 
-async def test_network_retry_is_bounded_and_bad_request_is_terminal(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("network", text="network"))
-    await router.emit(event("bad", text="bad"))
+async def test_network_retry_is_bounded_and_bad_request_is_terminal(db: Database) -> None:
+    await setup_owner(db)
+    r = _router(db)
+    await r.emit(event("network", text="network"))
+    await r.emit(event("bad", text="bad"))
 
-    async def sender(_chat_id, text, _parse_mode):
-        if text == "network":
-            raise telegram_error(TelegramNetworkError)
-        raise telegram_error(TelegramBadRequest)
+    async def sender(_c: Any, text: str, _p: Any) -> None:
+        raise telegram_error(TelegramNetworkError if text == "network" else TelegramBadRequest)
 
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(sender),
-        db=db,
-        max_attempts=2,
-        retry_base=0,
-        retry_jitter=0,
-        per_chat_interval=0,
-    )
-    # event order is deterministic by id; process each row twice so network
-    # reaches its bounded terminal attempt and bad request is immediate.
-    await worker.process_once()
-    await worker.process_once()
-    await worker.process_once()
-    network = await db.fetchone(
-        "SELECT status, last_error FROM notification_outbox WHERE event_key='network'"
-    )
-    bad = await db.fetchone(
-        "SELECT status, last_error FROM notification_outbox WHERE event_key='bad'"
-    )
-    assert network["status"] == "FAILED"
-    assert network["last_error"] == "transport_error"
-    assert bad["status"] == "FAILED"
-    assert bad["last_error"] == "telegram_bad_request"
+    w = _worker(db, FakeBot(sender), max_attempts=2, retry_base=0, retry_jitter=0)
+    for _ in range(3):
+        await w.process_once()
+    net, bad = await _row(db, "network"), await _row(db, "bad")
+    assert net["status"] == "FAILED" and net["last_error"] == "transport_error"
+    assert bad["status"] == "FAILED" and bad["last_error"] == "telegram_bad_request"
 
 
-async def test_forbidden_disables_only_one_recipient_and_worker_continues(db):
-    await setup_account_owner(db, account_id="a1", user_id=1, chat_id=101)
-    await AccountRepo(db).upsert("a2", "follower", "a2", "0xa2")
-    await TelegramUserRepo(db).upsert(2, 102, account_id="a2")
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("blocked", account_id="a1"))
-    await router.emit(event("healthy", account_id="a2"))
+async def test_forbidden_disables_only_one_recipient_and_worker_continues(db: Database) -> None:
+    await setup_owner(db, account_id="a1", user_id=1, chat_id=101)
+    await setup_owner(db, account_id="a2", user_id=2, chat_id=102)
+    r = _router(db)
+    await r.emit(event("blocked", account_id="a1"))
+    await r.emit(event("healthy", account_id="a2"))
 
-    async def sender(chat_id, _text, _parse_mode):
-        if chat_id == 101:
+    async def sender(cid: int, _t: Any, _p: Any) -> None:
+        if cid == 101:
             raise telegram_error(TelegramForbiddenError)
 
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(sender),
-        db=db,
-        per_chat_interval=0,
-    )
-    await worker.process_once()
-    await worker.process_once()
-    blocked = await db.fetchone("SELECT status FROM notification_outbox WHERE event_key='blocked'")
-    healthy = await db.fetchone("SELECT status FROM notification_outbox WHERE event_key='healthy'")
-    user = await TelegramUserRepo(db).get(1)
-    other = await TelegramUserRepo(db).get(2)
-    assert blocked["status"] == "FAILED"
-    assert healthy["status"] == "SENT"
-    assert user["notifications_enabled"] == 0
-    assert other["notifications_enabled"] == 1
+    w = _worker(db, FakeBot(sender))
+    await w.process_once()
+    await w.process_once()
+    assert (await _row(db, "blocked"))["status"] == "FAILED"
+    assert (await _row(db, "healthy"))["status"] == "SENT"
+    assert (await TelegramUserRepo(db).get(1))["notifications_enabled"] == 0
+    assert (await TelegramUserRepo(db).get(2))["notifications_enabled"] == 1
 
 
-async def test_worker_sends_plain_text_bounded_and_parse_mode_none(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("long", text="x" * 5000))
+async def test_worker_sends_plain_text_bounded_and_parse_mode_none(db: Database) -> None:
+    await setup_owner(db)
+    await _router(db).emit(event("long", text="x" * 5000))
     bot = FakeBot()
-    worker = TelegramOutboxWorker(bot=bot, db=db, per_chat_interval=0)
-
-    await worker.process_once()
-
-    assert len(bot.calls) == 1
-    assert len(bot.calls[0][1]) == 4096
-    assert bot.calls[0][2] is None
+    await _worker(db, bot).process_once()
+    assert len(bot.calls) == 1 and len(bot.calls[0][1]) == 4096 and bot.calls[0][2] is None
 
 
-async def test_same_chat_is_serialized_and_paced(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("paced-1", text="first"))
-    await router.emit(event("paced-2", text="second"))
+async def test_same_chat_is_serialized_and_paced(db: Database) -> None:
+    await setup_owner(db)
+    r = _router(db)
+    await r.emit(event("paced-1", text="first"))
+    await r.emit(event("paced-2", text="second"))
     sent_at: list[float] = []
 
-    async def sender(_chat_id, _text, _parse_mode):
+    async def sender(_c: Any, _t: Any, _p: Any) -> None:
         sent_at.append(asyncio.get_running_loop().time())
         await asyncio.sleep(0.005)
 
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(sender),
-        db=db,
-        concurrency=2,
-        per_chat_interval=0.02,
-        poll_interval=0.001,
-    )
-    await worker.start()
+    w = _worker(db, FakeBot(sender), concurrency=2, per_chat_interval=0.02, poll_interval=0.001)
+    await w.start()
     try:
-        for _ in range(500):
-            counts = await worker.status()
-            if counts["PENDING"] == 0 and counts["SENDING"] == 0:
-                break
-            await asyncio.sleep(0.002)
+        await _wait_drained(w)
     finally:
-        await worker.stop(timeout=2)
-
-    assert len(sent_at) == 2
-    assert sent_at[1] - sent_at[0] >= 0.018
+        await w.stop(timeout=2)
+    assert len(sent_at) == 2 and sent_at[1] - sent_at[0] >= 0.018
 
 
-async def test_recipient_outbox_summary_has_counts_and_last_sent_only(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("summary-1", text="first"))
-    await router.emit(event("summary-2", text="second"))
-
-    worker = TelegramOutboxWorker(bot=FakeBot(), db=db, per_chat_interval=0)
-    await worker.process_once()
-
+async def test_recipient_outbox_summary_has_counts_and_last_sent_only(db: Database) -> None:
+    await setup_owner(db)
+    r = _router(db)
+    await r.emit(event("summary-1", text="first"))
+    await r.emit(event("summary-2", text="second"))
+    await _worker(db).process_once()
     summary = await NotificationOutboxRepo(db).counts_for_user(1)
-    assert summary["PENDING"] == 1
-    assert summary["SENT"] == 1
-    assert summary["TOTAL"] == 2
-    assert isinstance(summary["last_sent_at"], str)
-    assert "text" not in summary
+    assert (summary["PENDING"], summary["SENT"], summary["TOTAL"]) == (1, 1, 2)
+    assert isinstance(summary["last_sent_at"], str) and "text" not in summary
     assert await NotificationOutboxRepo(db).counts_for_user(999) == {
         "PENDING": 0,
         "SENDING": 0,
@@ -308,216 +256,136 @@ async def test_recipient_outbox_summary_has_counts_and_last_sent_only(db):
     }
 
 
-async def test_worker_start_stop_is_concurrent_idempotent(db):
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(),
-        db=db,
-        concurrency=2,
-        poll_interval=0.001,
-        per_chat_interval=0,
-    )
-
-    await asyncio.gather(worker.start(), worker.start())
-    assert (await worker.status())["WORKER_TASKS"] == 2
-    await asyncio.gather(worker.stop(timeout=1), worker.stop(timeout=1))
-    status = await worker.status()
-    assert status["STARTED"] == 0
-    assert status["WORKER_TASKS"] == 0
-
-    await worker.start()
-    assert (await worker.status())["WORKER_TASKS"] == 2
-    await worker.stop(timeout=1)
+async def test_worker_start_stop_is_concurrent_idempotent(db: Database) -> None:
+    w = _worker(db, concurrency=2, poll_interval=0.001)
+    await asyncio.gather(w.start(), w.start())
+    assert (await w.status())["WORKER_TASKS"] == 2
+    await asyncio.gather(w.stop(timeout=1), w.stop(timeout=1))
+    st = await w.status()
+    assert st["STARTED"] == 0 and st["WORKER_TASKS"] == 0
+    await w.start()
+    assert (await w.status())["WORKER_TASKS"] == 2
+    await w.stop(timeout=1)
 
 
-async def test_stop_timeout_leaves_claimed_row_recoverable_by_lease(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("cancelled"))
+async def test_stop_timeout_leaves_claimed_row_recoverable_by_lease(db: Database) -> None:
+    await setup_owner(db)
+    await _router(db).emit(event("cancelled"))
     blocked = asyncio.Event()
 
-    async def sender(_chat_id, _text, _parse_mode):
+    async def sender(_c: Any, _t: Any, _p: Any) -> None:
         await blocked.wait()
 
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(sender),
-        db=db,
-        concurrency=1,
-        poll_interval=0.001,
-        lease_seconds=1,
-        per_chat_interval=0,
-    )
-    await worker.start()
+    w = _worker(db, FakeBot(sender), concurrency=1, poll_interval=0.001, lease_seconds=1)
+    await w.start()
     for _ in range(100):
-        if (await worker.status())["SENDING"] == 1:
+        if (await w.status())["SENDING"] == 1:
             break
         await asyncio.sleep(0.002)
-    assert (await worker.status())["SENDING"] == 1
+    assert (await w.status())["SENDING"] == 1
+    await w.stop(timeout=0.01)
+    assert (await _row(db, "cancelled"))["status"] == "SENDING"
 
-    await worker.stop(timeout=0.01)
-    row = await db.fetchone("SELECT status FROM notification_outbox WHERE event_key='cancelled'")
-    assert row["status"] == "SENDING"
-
-    recovery_now = datetime.now(UTC) + timedelta(seconds=2)
-    outbox = NotificationOutboxRepo(db)
-    await outbox.recover_expired(now=recovery_now)
-    recovered = await outbox.claim_one("recovery", now=recovery_now)
-    assert recovered is not None
-    assert recovered["status"] == "SENDING"
-    assert await outbox.fail(recovered["id"], "test", worker_id="recovery")
+    now2, outbox = datetime.now(UTC) + timedelta(seconds=2), NotificationOutboxRepo(db)
+    await outbox.recover_expired(now=now2)
+    rec = await outbox.claim_one("recovery", now=now2)
+    assert rec is not None and rec["status"] == "SENDING"
+    assert await outbox.fail(rec["id"], "test", worker_id="recovery")
 
 
-async def test_restart_recovers_pending_and_expired_sending(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("restart"))
-    outbox = NotificationOutboxRepo(db)
-    row = await outbox.claim_one("crashed", lease_seconds=30)
+async def test_restart_recovers_pending_and_expired_sending(db: Database) -> None:
+    await setup_owner(db)
+    await _router(db).emit(event("restart"))
+    row = await NotificationOutboxRepo(db).claim_one("crashed", lease_seconds=30)
     assert row is not None
     await db.execute_write(
-        "UPDATE notification_outbox SET lease_until=?, status='SENDING' WHERE id=?",
-        ("2020-01-01T00:00:00+00:00", row["id"]),
+        "UPDATE notification_outbox SET lease_until='2020-01-01T00:00:00+00:00', status='SENDING'"
+        " WHERE id=?",
+        (row["id"],),
     )
-
-    bot = FakeBot()
-    worker = TelegramOutboxWorker(bot=bot, db=db, per_chat_interval=0)
-    assert await worker.process_once()
-    final = await db.fetchone("SELECT status FROM notification_outbox WHERE id=?", (row["id"],))
-    assert final["status"] == "SENT"
+    assert await _worker(db).process_once()
+    assert (await _row(db, "restart"))["status"] == "SENT"
 
 
-async def test_two_workers_atomic_claim_one_row(db):
-    await setup_account_owner(db)
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("one-row"))
+async def test_two_workers_atomic_claim_one_row(db: Database) -> None:
+    await setup_owner(db)
+    await _router(db).emit(event("one-row"))
     calls = 0
 
-    async def sender(_chat_id, _text, _parse_mode):
+    async def sender(_c: Any, _t: Any, _p: Any) -> None:
         nonlocal calls
         calls += 1
         await asyncio.sleep(0.02)
 
-    worker1 = TelegramOutboxWorker(bot=FakeBot(sender), db=db, worker_id="w1", per_chat_interval=0)
-    worker2 = TelegramOutboxWorker(bot=FakeBot(sender), db=db, worker_id="w2", per_chat_interval=0)
-    await asyncio.gather(worker1.process_once(), worker2.process_once())
-
-    assert calls == 1
-    row = await db.fetchone("SELECT status FROM notification_outbox WHERE event_key='one-row'")
-    assert row["status"] == "SENT"
+    await asyncio.gather(
+        _worker(db, FakeBot(sender), worker_id="w1").process_once(),
+        _worker(db, FakeBot(sender), worker_id="w2").process_once(),
+    )
+    assert calls == 1 and (await _row(db, "one-row"))["status"] == "SENT"
 
 
-async def test_hundred_recipient_burst_is_bounded_by_worker_tasks(db):
+async def test_hundred_recipient_burst_is_bounded_by_worker_tasks(db: Database) -> None:
     users = TelegramUserRepo(db)
-    for user_id in range(100):
-        await users.upsert(user_id + 1, 10_000 + user_id, role="ADMIN")
-    router = NotificationRouter(
-        db,
-        admin_ids=range(1, 101),
-        console=lambda _event: asyncio.sleep(0),
-    )
-    await router.emit(event("burst", account_id=None))
+    for uid in range(100):
+        await users.upsert(uid + 1, 10_000 + uid, role="ADMIN")
+    await _router(db, admin_ids=range(1, 101)).emit(event("burst", account_id=None))
     bot = FakeBot()
-    worker = TelegramOutboxWorker(
-        bot=bot,
-        db=db,
-        concurrency=4,
-        per_chat_interval=0,
-        poll_interval=0.001,
-    )
-    await worker.start()
+    w = _worker(db, bot, concurrency=4, poll_interval=0.001)
+    await w.start()
     try:
-        for _ in range(500):
-            counts = await worker.status()
-            if counts["PENDING"] == 0 and counts["SENDING"] == 0:
-                break
-            await asyncio.sleep(0.002)
+        await _wait_drained(w)
     finally:
-        await worker.stop(timeout=2)
-    assert len(bot.calls) == 100
-    assert bot.max_active <= 4
+        await w.stop(timeout=2)
+    assert len(bot.calls) == 100 and bot.max_active <= 4
 
 
-async def test_confirmed_command_recovery_is_safe_and_idempotent(db):
-    await setup_account_owner(db)
-    commands = CommandRepo(db)
-    await commands.insert(
-        "cmd-1",
-        "a1",
-        None,
-        "MARKET_OPEN",
-        '{"private_key":"must-not-leak"}',
-        1,
-        "client-1",
+async def test_confirmed_command_recovery_is_safe_and_idempotent(db: Database) -> None:
+    await setup_owner(db)
+    cmds = CommandRepo(db)
+    await cmds.insert(
+        "cmd-1", "a1", None, "MARKET_OPEN", '{"private_key":"must-not-leak"}', 1, "client-1"
     )
-    await commands.set_status("cmd-1", "CONFIRMED", last_error="raw exchange error")
-    await commands.insert(
-        "cmd-old",
-        "a1",
-        None,
-        "OLD_COMMAND",
-        '{"payload":"old"}',
-        1,
-        "client-old",
-    )
-    await commands.set_status("cmd-old", "CONFIRMED")
+    await cmds.set_status("cmd-1", "CONFIRMED", last_error="raw exchange error")
+    await cmds.insert("cmd-old", "a1", None, "OLD_COMMAND", '{"payload":"old"}', 1, "client-old")
+    await cmds.set_status("cmd-old", "CONFIRMED")
     await db.execute_write(
-        "UPDATE execution_commands SET updated_at=? WHERE command_key=?",
-        ("2020-01-01T00:00:00+00:00", "cmd-old"),
+        "UPDATE execution_commands SET updated_at='2020-01-01T00:00:00+00:00'"
+        " WHERE command_key='cmd-old'"
     )
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    cutoff = datetime(2026, 1, 1, tzinfo=UTC)
-
-    assert [row["command_key"] for row in await commands.confirmed(since=cutoff)] == ["cmd-1"]
-    assert await router.recover_confirmed_commands(commands, since=cutoff) == 1
-    assert await router.recover_confirmed_commands(commands, since=cutoff) == 0
-    row = await db.fetchone("SELECT * FROM notification_outbox WHERE event_key='command:cmd-1'")
-    assert row is not None
-    assert (
-        await db.fetchone("SELECT 1 FROM notification_outbox WHERE event_key='command:cmd-old'")
-        is None
-    )
-    assert "private_key" not in row["text"]
-    assert "raw exchange error" not in row["text"]
+    r, cutoff = _router(db), datetime(2026, 1, 1, tzinfo=UTC)
+    assert [row["command_key"] for row in await cmds.confirmed(since=cutoff)] == ["cmd-1"]
+    assert await r.recover_confirmed_commands(cmds, since=cutoff) == 1
+    assert await r.recover_confirmed_commands(cmds, since=cutoff) == 0
+    row = await _row(db, "command:cmd-1")
+    assert row is not None and await _row(db, "command:cmd-old") is None
+    assert "private_key" not in row["text"] and "raw exchange error" not in row["text"]
     assert "Открыта позиция" in row["text"]
 
 
-async def test_router_enqueue_does_not_call_bot_sender(db):
-    await setup_account_owner(db)
-
-    router = NotificationRouter(db, console=lambda _event: asyncio.sleep(0))
-    await router.emit(event("outage"))
-    # The router has no Bot dependency at all; enqueue is complete while the
-    # eventual sender remains untouched.
-    assert (await router.backlog())["PENDING"] == 1
+async def test_router_enqueue_does_not_call_bot_sender(db: Database) -> None:
+    await setup_owner(db)
+    r = _router(db)
+    await r.emit(event("outage"))
+    assert (await r.backlog())["PENDING"] == 1
 
 
-def test_trade_keyboard_needs_proven_ref_known_action_and_base_url():
-    from copytradeaster.notifications.worker import trade_keyboard
-
-    assert trade_keyboard(None, None, None) is None
-    assert trade_keyboard("ref-1", None, "https://example.com") is None
-    assert trade_keyboard("ref-1", "bogus", "https://example.com") is None
-    assert trade_keyboard("", "open_trade", "https://example.com") is None
-    assert trade_keyboard("ref-1", "open_trade", None) is None
+def test_trade_keyboard_needs_proven_ref_known_action_and_base_url() -> None:
+    for args in (
+        (None, None, None),
+        ("ref-1", None, "https://example.com"),
+        ("ref-1", "bogus", "https://example.com"),
+        ("", "open_trade", "https://example.com"),
+        ("ref-1", "open_trade", None),
+    ):
+        assert trade_keyboard(*args) is None
     markup = trade_keyboard("ref-1", "open_trade", "https://example.com/")
     assert markup is not None
-    (button,) = markup.inline_keyboard[0]
-    assert button.text == "Открыть сделку"
-    assert button.web_app is not None and "ref-1" in button.web_app.url
+    (btn,) = markup.inline_keyboard[0]
+    assert btn.text == "Открыть сделку" and btn.web_app is not None and "ref-1" in btn.web_app.url
 
 
-async def test_worker_attaches_button_only_for_structured_rows(db):
-    # Web App buttons are attached only in a private recipient chat: chat_id
-    # equals the user's own Telegram ID.
-    await setup_account_owner(db, chat_id=1)
-    from copytradeaster.storage.repositories import NotificationOutboxRepo
-
-    seen: list[dict] = []
-
-    class MarkupBot:
-        async def send_message(self, *, chat_id, text, parse_mode=None, reply_markup=None):
-            seen.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
-            return {"chat_id": chat_id}
-
+async def test_worker_attaches_button_only_for_structured_rows(db: Database) -> None:
+    await setup_owner(db, chat_id=1)
     outbox = NotificationOutboxRepo(db)
     await outbox.enqueue(
         "evt-structured",
@@ -533,152 +401,73 @@ async def test_worker_attaches_button_only_for_structured_rows(db):
     await outbox.enqueue(
         "evt-legacy", 1, 1, "execution.confirmed", "INFO", "legacy text", account_id="a1"
     )
-    from copytradeaster.notifications.worker import TelegramOutboxWorker
-
-    worker = TelegramOutboxWorker(
-        bot=MarkupBot(),
-        db=db,
-        per_chat_interval=0,
-        webapp_base_url="https://example.com",
-        trade_links_enabled=True,
-    )
-    assert await worker.process_once()
-    assert await worker.process_once()
-    by_key = {call["text"]: call for call in seen}
-    assert by_key["Закрыта BTCUSDT"]["reply_markup"] is not None
-    assert by_key["legacy text"]["reply_markup"] is None
+    bot = FakeBot()
+    w = _worker(db, bot, webapp_base_url="https://example.com", trade_links_enabled=True)
+    assert await w.process_once() and await w.process_once()
+    by_text = {c[1]: c[3] for c in bot.calls}
+    assert by_text["Закрыта BTCUSDT"] is not None and by_text["legacy text"] is None
 
 
-async def test_prune_terminal_removes_only_old_terminal_rows(db):
-    from datetime import timedelta
-
-    from copytradeaster.storage.repositories import NotificationOutboxRepo
-
-    await setup_account_owner(db)
+async def test_prune_terminal_removes_only_old_terminal_rows(db: Database) -> None:
+    await setup_owner(db)
     outbox = NotificationOutboxRepo(db)
-    await outbox.enqueue("old-sent", 1, 101, "k", "INFO", "old", account_id="a1")
-    await outbox.enqueue("new-sent", 1, 101, "k", "INFO", "new", account_id="a1")
-    await outbox.enqueue("pending", 1, 101, "k", "INFO", "wait", account_id="a1")
-    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
-    await db.execute_write(
-        "UPDATE notification_outbox SET status='SENT' WHERE event_key='old-sent'"
-    )
-    await db.execute_write(
-        "UPDATE notification_outbox SET status='SENT', updated_at=? WHERE event_key='old-sent'",
-        (old,),
-    )
+    for k, text in (("old-sent", "old"), ("new-sent", "new"), ("pending", "wait")):
+        await outbox.enqueue(k, 1, 101, "k", "INFO", text, account_id="a1")
+    await _age_row(db, "old-sent", "SENT", 30)
     await db.execute_write(
         "UPDATE notification_outbox SET status='SENT' WHERE event_key='new-sent'"
     )
-
-    removed = await outbox.prune_terminal(before=datetime.now(UTC) - timedelta(days=7))
-    assert removed == 1
-    remaining = {
-        row["event_key"] for row in await db.fetchall("SELECT event_key FROM notification_outbox")
-    }
-    assert remaining == {"new-sent", "pending"}
+    assert await outbox.prune_terminal(before=datetime.now(UTC) - timedelta(days=7)) == 1
+    assert await _outbox_keys(db) == {"new-sent", "pending"}
     with pytest.raises(ValueError):
         await outbox.prune_terminal(before=datetime.now(UTC), statuses=("PENDING",))
     with pytest.raises(ValueError):
         await outbox.prune_terminal(before=datetime.now(UTC), limit=0)
 
 
-async def test_prune_terminal_applies_failed_thirty_day_floor(db):
-    from datetime import timedelta
-
-    from copytradeaster.storage.repositories import NotificationOutboxRepo
-
-    await setup_account_owner(db)
-    outbox = NotificationOutboxRepo(db)
-    now = datetime.now(UTC)
-    for key, status, age_days in (
+async def test_prune_terminal_applies_failed_thirty_day_floor(db: Database) -> None:
+    await setup_owner(db)
+    outbox, now = NotificationOutboxRepo(db), datetime.now(UTC)
+    for key, status, age in (
         ("failed-young", "FAILED", 10),
         ("failed-old", "FAILED", 40),
         ("sent-old", "SENT", 8),
     ):
         await outbox.enqueue(key, 1, 101, "k", "INFO", key, account_id="a1")
-        await db.execute_write(
-            "UPDATE notification_outbox SET status=?, updated_at=? WHERE event_key=?",
-            (status, (now - timedelta(days=age_days)).isoformat(), key),
-        )
-    removed = await outbox.prune_terminal(before=now - timedelta(days=30), statuses=("FAILED",))
-    assert removed == 1
-    remaining = {
-        row["event_key"] for row in await db.fetchall("SELECT event_key FROM notification_outbox")
-    }
-    assert remaining == {"failed-young", "sent-old"}
-    removed = await outbox.prune_terminal(before=now - timedelta(days=7), statuses=("SENT",))
-    assert removed == 1
-    remaining = {
-        row["event_key"] for row in await db.fetchall("SELECT event_key FROM notification_outbox")
-    }
-    assert remaining == {"failed-young"}
+        await _age_row(db, key, status, age)
+    assert await outbox.prune_terminal(before=now - timedelta(days=30), statuses=("FAILED",)) == 1
+    assert await _outbox_keys(db) == {"failed-young", "sent-old"}
+    assert await outbox.prune_terminal(before=now - timedelta(days=7), statuses=("SENT",)) == 1
+    assert await _outbox_keys(db) == {"failed-young"}
 
 
-async def test_worker_start_prunes_old_terminal_rows(db):
-    from datetime import timedelta
-
-    from copytradeaster.notifications.worker import TelegramOutboxWorker
-    from copytradeaster.storage.repositories import NotificationOutboxRepo
-
-    await setup_account_owner(db)
-    outbox = NotificationOutboxRepo(db)
-    await outbox.enqueue("stale-sent", 1, 101, "k", "INFO", "stale", account_id="a1")
-    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
-    await db.execute_write(
-        "UPDATE notification_outbox SET status='SENT' WHERE event_key='stale-sent'"
+async def test_worker_start_prunes_old_terminal_rows(db: Database) -> None:
+    await setup_owner(db)
+    await NotificationOutboxRepo(db).enqueue(
+        "stale-sent", 1, 101, "k", "INFO", "stale", account_id="a1"
     )
-    await db.execute_write(
-        "UPDATE notification_outbox SET status='SENT', updated_at=? WHERE event_key='stale-sent'",
-        (old,),
-    )
-    worker = TelegramOutboxWorker(bot=FakeBot(), db=db, per_chat_interval=0, concurrency=1)
-    await worker.start()
+    await _age_row(db, "stale-sent", "SENT", 30)
+    w = _worker(db, concurrency=1)
+    await w.start()
     try:
-        assert (
-            await db.fetchone(
-                "SELECT 1 AS one FROM notification_outbox WHERE event_key='stale-sent'"
-            )
-            is None
-        )
+        assert await _row(db, "stale-sent") is None
     finally:
-        await worker.stop()
+        await w.stop()
 
 
-async def test_worker_maintenance_tick_prunes_without_restart(db):
-    await setup_account_owner(db)
-    worker = TelegramOutboxWorker(
-        bot=FakeBot(),
-        db=db,
-        per_chat_interval=0,
-        concurrency=1,
-        poll_interval=3600,
-        maintenance_interval=0.02,
-    )
-    await worker.start()
+async def test_worker_maintenance_tick_prunes_without_restart(db: Database) -> None:
+    await setup_owner(db)
+    w = _worker(db, concurrency=1, poll_interval=3600, maintenance_interval=0.02)
+    await w.start()
     try:
-        # Boot prune already ran: a row enqueued afterwards can only be
-        # removed by the periodic tick, never by a restart.
-        outbox = NotificationOutboxRepo(db)
-        await outbox.enqueue("tick-sent", 1, 101, "k", "INFO", "stale", account_id="a1")
-        old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
-        await db.execute_write(
-            "UPDATE notification_outbox SET status='SENT', updated_at=? "
-            "WHERE event_key='tick-sent'",
-            (old,),
+        await NotificationOutboxRepo(db).enqueue(
+            "tick-sent", 1, 101, "k", "INFO", "stale", account_id="a1"
         )
+        await _age_row(db, "tick-sent", "SENT", 30)
         for _ in range(100):
-            row = await db.fetchone(
-                "SELECT 1 AS one FROM notification_outbox WHERE event_key='tick-sent'"
-            )
-            if row is None:
+            if await _row(db, "tick-sent") is None:
                 break
             await asyncio.sleep(0.02)
-        assert (
-            await db.fetchone(
-                "SELECT 1 AS one FROM notification_outbox WHERE event_key='tick-sent'"
-            )
-            is None
-        )
+        assert await _row(db, "tick-sent") is None
     finally:
-        await worker.stop()
+        await w.stop()

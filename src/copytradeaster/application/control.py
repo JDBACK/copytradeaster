@@ -1,29 +1,16 @@
-"""Transport-neutral emergency control workflow.
-
-The controller deliberately knows nothing about Telegram, SQLite, or an
-``App`` composition root.  A caller supplies an account lifecycle factory, the
-executor seam, and durable state callbacks.  This keeps the destructive
-workflow identical for CLI and the future application service.
-"""
+"""Transport-neutral emergency flattening workflow with flat-proof reports."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from copytradeaster.domain.models import (
-    AccountState,
-    ActionKind,
-    ExecutionAction,
-    ExecutionPlan,
-    PosSide,
-    TargetPosition,
-)
+from copytradeaster.domain import models as dm
 
 
 class EmergencyScope(StrEnum):
@@ -71,22 +58,18 @@ class EmergencyRuntime(Protocol):
 class EmergencyLifecycle(Protocol):
     runtime: EmergencyRuntime
 
-    async def snapshot(self) -> AccountState: ...
+    async def snapshot(self) -> dm.AccountState: ...
 
 
 class EmergencyExecutor(Protocol):
     async def submit_under_mutation_lock(
-        self, plan: ExecutionPlan, *, client: object
+        self, plan: dm.ExecutionPlan, *, client: object
     ) -> list[object]: ...
 
 
 class EmergencyState(Protocol):
-    """Durable state adapter; implementations must never re-enable entries."""
-
     async def pause_account(self, account_id: str) -> None: ...
-
     async def begin_global(self, operation_id: str) -> None: ...
-
     async def record_result(self, report: EmergencyReport) -> None: ...
 
 
@@ -94,118 +77,80 @@ LifecycleFactory = Callable[[str], AbstractAsyncContextManager[EmergencyLifecycl
 Sleep = Callable[[float], Awaitable[None]]
 
 
+def _protections(pos: dm.PositionState) -> Iterator[dm.ProtectiveOrder]:
+    for order in (pos.stop, pos.take_profit, *pos.extra_stops, *pos.extra_tps):
+        if order is not None:
+            yield order
+
+
 def build_close_plan(
     account_id: str,
-    actual: AccountState,
-    targets: Iterable[TargetPosition] | None = None,
+    actual: dm.AccountState,
+    targets: Iterable[dm.TargetPosition] | None = None,
     *,
     operation_id: str | None = None,
     revision: int = 0,
-) -> ExecutionPlan:
-    """Build the existing cancel-protections then reduce-only/hedge-close plan."""
-    actions: list[ExecutionAction] = []
-    sequence = 0
+) -> dm.ExecutionPlan:
+    actions: list[dm.ExecutionAction] = []
+    seq = 0
     if targets is None:
         targets = [
-            TargetPosition(
-                key=key,
-                qty=0,
-                stop_price=None,
-                tp_price=None,
-                leverage=position.leverage,
-            )
-            for key, position in actual.positions.items()
+            dm.TargetPosition(k, 0, None, None, p.leverage) for k, p in actual.positions.items()
         ]
-    for target in sorted(targets, key=lambda item: (item.key.symbol, item.key.pos_side.value)):
+    for target in sorted(targets, key=lambda t: (t.key.symbol, t.key.pos_side.value)):
         key = target.key
-        position = actual.positions.get(key)
-        if position is None:
+        if (pos := actual.positions.get(key)) is None:
             continue
-        for protection in (
-            position.stop,
-            position.take_profit,
-            *position.extra_stops,
-            *position.extra_tps,
-        ):
-            if protection is not None:
-                actions.append(
-                    ExecutionAction(
-                        kind=ActionKind.CANCEL_ORDER,
-                        symbol=key.symbol,
-                        payload={
-                            "symbol": key.symbol,
-                            "origClientOrderId": protection.client_order_id,
-                        },
-                        client_order_id=None,
-                        replaces_client_order_id=protection.client_order_id,
-                        priority=1,
-                        revision=revision,
-                        position_side=key.pos_side,
-                    )
+        for prot in _protections(pos):
+            coid = prot.client_order_id
+            actions.append(
+                dm.ExecutionAction(
+                    dm.ActionKind.CANCEL_ORDER,
+                    key.symbol,
+                    {"symbol": key.symbol, "origClientOrderId": coid},
+                    None,
+                    coid,
+                    1,
+                    revision=revision,
+                    position_side=key.pos_side,
                 )
-        if position.qty == 0:
+            )
+        if pos.qty == 0:
             continue
-        hedge = key.pos_side != PosSide.BOTH
-        quantity = abs(position.qty)
-        side = "SELL" if position.qty > 0 else "BUY"
-        if hedge:
-            side = "SELL" if key.pos_side == PosSide.LONG else "BUY"
+        hedge = key.pos_side != dm.PosSide.BOTH
+        is_long = key.pos_side == dm.PosSide.LONG if hedge else pos.qty > 0
         payload = {
             "symbol": key.symbol,
-            "side": side,
+            "side": "SELL" if is_long else "BUY",
             "type": "MARKET",
-            "quantity": format(quantity, "f"),
+            "quantity": format(abs(pos.qty), "f"),
             "newOrderRespType": "RESULT",
+            **({"positionSide": key.pos_side.value} if hedge else {"reduceOnly": "true"}),
         }
-        if hedge:
-            payload["positionSide"] = key.pos_side.value
-        else:
-            payload["reduceOnly"] = "true"
-        sequence += 1
+        seq += 1
         actions.append(
-            ExecutionAction(
-                kind=ActionKind.MARKET_CLOSE,
-                symbol=key.symbol,
-                payload=payload,
-                client_order_id=f"ct-emergency-{key.symbol}-{sequence}",
-                replaces_client_order_id=None,
-                priority=2,
+            dm.ExecutionAction(
+                dm.ActionKind.MARKET_CLOSE,
+                key.symbol,
+                payload,
+                f"ct-emergency-{key.symbol}-{seq}",
+                None,
+                2,
                 revision=revision,
                 position_side=key.pos_side,
             )
         )
-    actions.sort(key=lambda action: action.priority)
-    return ExecutionPlan(
-        account_id=account_id,
-        trade_id=None,
-        actions=actions,
-        operation_id=operation_id,
+    actions.sort(key=lambda a: a.priority)
+    return dm.ExecutionPlan(account_id, None, actions, operation_id=operation_id)
+
+
+def is_flat_without_orders(actual: dm.AccountState) -> bool:
+    return not actual.open_orders and all(
+        p.qty == 0 and next(_protections(p), None) is None for p in actual.positions.values()
     )
 
 
-def is_flat_without_orders(actual: AccountState) -> bool:
-    """Require an authoritative flat position and no exchange open orders."""
-    if actual.open_orders:
-        return False
-    for position in actual.positions.values():
-        if position.qty != 0:
-            return False
-        if any(
-            protection is not None
-            for protection in (
-                position.stop,
-                position.take_profit,
-                *position.extra_stops,
-                *position.extra_tps,
-            )
-        ):
-            return False
-    return True
-
-
 class EmergencyController:
-    """Run per-account or global emergency flattening with safe reports."""
-
     def __init__(
         self,
         *,
@@ -224,13 +169,9 @@ class EmergencyController:
             raise ValueError("required_flat_proofs must be positive")
         if pass_delay_s < 0:
             raise ValueError("pass_delay_s must not be negative")
-        self._lifecycle_factory = lifecycle_factory
-        self._executor = executor
-        self._state = state
-        self._max_passes = max_passes
-        self._required_flat_proofs = required_flat_proofs
-        self._pass_delay_s = pass_delay_s
-        self._sleep = sleep
+        self._lifecycle_factory, self._executor, self._state = lifecycle_factory, executor, state
+        self._max_passes, self._required_flat_proofs = max_passes, required_flat_proofs
+        self._pass_delay_s, self._sleep = pass_delay_s, sleep
         self._operation_id_factory = operation_id_factory or (lambda: uuid.uuid4().hex)
 
     async def emergency_account(
@@ -239,143 +180,100 @@ class EmergencyController:
         return await self._run((account_id,), EmergencyScope.ACCOUNT, operation_id=operation_id)
 
     async def emergency_global(
-        self,
-        account_ids: Iterable[str],
-        *,
-        operation_id: str | None = None,
+        self, account_ids: Iterable[str], *, operation_id: str | None = None
     ) -> EmergencyReport:
-        ids = tuple(dict.fromkeys(str(account_id) for account_id in account_ids))
+        ids = tuple(dict.fromkeys(str(aid) for aid in account_ids))
         return await self._run(ids, EmergencyScope.GLOBAL, operation_id=operation_id)
 
     async def _run(
-        self,
-        account_ids: tuple[str, ...],
-        scope: EmergencyScope,
-        *,
-        operation_id: str | None,
+        self, account_ids: tuple[str, ...], scope: EmergencyScope, *, operation_id: str | None
     ) -> EmergencyReport:
-        operation_id = operation_id or self._operation_id_factory()
-        if scope == EmergencyScope.GLOBAL:
-            await self._state.begin_global(operation_id)
+        op_id = operation_id or self._operation_id_factory()
+        is_global = scope == EmergencyScope.GLOBAL
+        if is_global:
+            await self._state.begin_global(op_id)
         else:
-            for account_id in account_ids:
-                await self._state.pause_account(account_id)
+            for aid in account_ids:
+                await self._state.pause_account(aid)
         if not account_ids:
             report = EmergencyReport(
-                operation_id=operation_id,
-                scope=scope,
-                account_ids=(),
-                success=False,
-                passes=0,
-                flat_proofs=0,
-                entries_paused=scope == EmergencyScope.GLOBAL,
-                emergency_active=scope == EmergencyScope.GLOBAL,
-                accounts=(),
-                failure=EmergencyFailure.NO_ACCOUNTS,
+                op_id,
+                scope,
+                (),
+                False,
+                0,
+                0,
+                is_global,
+                is_global,
+                (),
+                EmergencyFailure.NO_ACCOUNTS,
             )
             await self._state.record_result(report)
             return report
-
-        results = await asyncio.gather(
-            *(self._run_account(account_id, operation_id) for account_id in account_ids)
-        )
-        reports = tuple(results)
+        reps = tuple(await asyncio.gather(*(self._run_account(aid, op_id) for aid in account_ids)))
         report = EmergencyReport(
-            operation_id=operation_id,
-            scope=scope,
-            account_ids=account_ids,
-            success=all(item.success for item in reports),
-            passes=max((item.passes for item in reports), default=0),
-            flat_proofs=min((item.flat_proofs for item in reports), default=0),
-            entries_paused=True,
-            emergency_active=scope == EmergencyScope.GLOBAL,
-            accounts=reports,
+            op_id,
+            scope,
+            account_ids,
+            all(r.success for r in reps),
+            max((r.passes for r in reps), default=0),
+            min((r.flat_proofs for r in reps), default=0),
+            True,
+            is_global,
+            reps,
         )
         await self._state.record_result(report)
         return report
 
     async def _run_account(self, account_id: str, operation_id: str) -> EmergencyAccountReport:
-        passes = 0
-        flat_proofs = 0
-        commands_confirmed = 0
+        passes = proofs = confirmed = 0
         failure: EmergencyFailure | None = None
         try:
-            async with self._lifecycle_factory(account_id) as lifecycle:
-                runtime = lifecycle.runtime
-                for pass_index in range(1, self._max_passes + 1):
-                    passes = pass_index
+            async with self._lifecycle_factory(account_id) as lc:
+                for idx in range(1, self._max_passes + 1):
+                    passes = idx
                     try:
-                        actual = await lifecycle.snapshot()
-                    except Exception:  # noqa: BLE001 - safe typed report only
-                        failure = EmergencyFailure.SNAPSHOT_FAILED
-                        flat_proofs = 0
-                        await self._delay(pass_index)
+                        actual = await lc.snapshot()
+                    except Exception:
+                        failure, proofs = EmergencyFailure.SNAPSHOT_FAILED, 0
+                        await self._delay(idx)
                         continue
-
                     try:
                         plan = build_close_plan(
-                            account_id,
-                            actual,
-                            operation_id=operation_id,
-                            revision=pass_index,
+                            account_id, actual, operation_id=operation_id, revision=idx
                         )
                         if plan.actions:
-                            results = await self._executor.submit_under_mutation_lock(
-                                plan, client=runtime.client
+                            res = await self._executor.submit_under_mutation_lock(
+                                plan, client=lc.runtime.client
                             )
-                            commands_confirmed += sum(
-                                1
-                                for result in results
-                                if getattr(result, "status", None) == "CONFIRMED"
-                            )
-                            if any(
-                                getattr(result, "status", None) != "CONFIRMED" for result in results
-                            ):
+                            confirmed += sum(getattr(r, "status", None) == "CONFIRMED" for r in res)
+                            if any(getattr(r, "status", None) != "CONFIRMED" for r in res):
                                 failure = EmergencyFailure.COMMAND_FAILED
-                        verified = await lifecycle.snapshot()
-                    except Exception:  # noqa: BLE001 - safe typed report only
-                        failure = EmergencyFailure.COMMAND_FAILED
-                        flat_proofs = 0
-                        await self._delay(pass_index)
+                        verified = await lc.snapshot()
+                    except Exception:
+                        failure, proofs = EmergencyFailure.COMMAND_FAILED, 0
+                        await self._delay(idx)
                         continue
-
                     if is_flat_without_orders(verified):
-                        flat_proofs += 1
-                        failure = None
-                        if flat_proofs >= self._required_flat_proofs:
+                        proofs, failure = proofs + 1, None
+                        if proofs >= self._required_flat_proofs:
                             return EmergencyAccountReport(
-                                account_id=account_id,
-                                success=True,
-                                passes=passes,
-                                flat_proofs=flat_proofs,
-                                commands_confirmed=commands_confirmed,
+                                account_id, True, passes, proofs, confirmed
                             )
                     else:
-                        flat_proofs = 0
-                        failure = EmergencyFailure.NOT_FLAT
-                    await self._delay(pass_index)
-        except Exception:  # noqa: BLE001 - lifecycle failure is isolated
+                        proofs, failure = 0, EmergencyFailure.NOT_FLAT
+                    await self._delay(idx)
+        except Exception:
             failure = EmergencyFailure.LIFECYCLE_FAILED
         return EmergencyAccountReport(
-            account_id=account_id,
-            success=False,
-            passes=passes,
-            flat_proofs=flat_proofs,
-            commands_confirmed=commands_confirmed,
-            failure=failure or EmergencyFailure.LIFECYCLE_FAILED,
+            account_id,
+            False,
+            passes,
+            proofs,
+            confirmed,
+            failure or EmergencyFailure.LIFECYCLE_FAILED,
         )
 
     async def _delay(self, pass_index: int) -> None:
         if pass_index < self._max_passes and self._pass_delay_s:
             await self._sleep(self._pass_delay_s)
-
-
-__all__ = [
-    "EmergencyAccountReport",
-    "EmergencyController",
-    "EmergencyFailure",
-    "EmergencyReport",
-    "EmergencyScope",
-    "build_close_plan",
-    "is_flat_without_orders",
-]

@@ -19,9 +19,11 @@ SCAN = [
     ROOT / "PRODUCT.md",
     ROOT / "README.md",
     *sorted((ROOT / "docs").rglob("*.md")),
+    *(sorted((ROOT / ".agents").rglob("*.md")) if (ROOT / ".agents").is_dir() else ()),
     ROOT / "tests" / "AGENTS.md",
     ROOT / "scripts" / "AGENTS.md",
     ROOT / "miniapp" / "AGENTS.md",
+    ROOT / "miniapp" / "README.md",
 ]
 
 

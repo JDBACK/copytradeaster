@@ -25,7 +25,6 @@ from copytradeaster.domain.models import (
 )
 from copytradeaster.master.projector import MasterState
 from copytradeaster.miniapp.live import MiniAppLiveRuntime
-from copytradeaster.miniapp.live_quotes import MarkPriceCoordinator, MarkQuoteTimings
 from copytradeaster.storage.database import Database
 from copytradeaster.storage.repositories import (
     AccountRepo,
@@ -689,7 +688,8 @@ async def test_dynamic_mark_price_stream_and_snapshot_scope_expansion():
     )
     assert live._quote_symbols() == ["BTCUSDT", "CLUSDT", "XAUUSDT"]
 
-    # MarkPriceCoordinator dynamically sends a second SUBSCRIBE when CLUSDT is added live
+    # MiniAppLiveRuntime._run_market_stream dynamically sends a second SUBSCRIBE
+    # when CLUSDT is added live
     sent_frames: list[dict] = []
     symbols_box = [["BTCUSDT"]]
     stop = asyncio.Event()
@@ -716,7 +716,6 @@ async def test_dynamic_mark_price_stream_and_snapshot_scope_expansion():
             frame = self._frames[self._idx]
             self._idx += 1
             if self._idx == 1:
-                # Immediately expand active symbols after first tick
                 symbols_box[0] = ["BTCUSDT", "CLUSDT"]
             return frame
 
@@ -724,21 +723,27 @@ async def test_dynamic_mark_price_stream_and_snapshot_scope_expansion():
     async def ws_factory(_url: str):
         yield DynamicWs()
 
-    coord = MarkPriceCoordinator(
-        timings=lambda: MarkQuoteTimings(
-            ack_timeout_s=2.0,
-            fallback_interval_s=0.1,
-            render_cadence_s=0.0,
-        )
+    live_dyn = object.__new__(MiniAppLiveRuntime)
+    live_dyn._stop = stop
+    live_dyn._market_ws_factory = ws_factory
+    live_dyn._init_quote_state()
+    live_dyn.app = SimpleNamespace(
+        cfg=SimpleNamespace(ws_user_base="wss://fstream.test/ws", symbol_whitelist=[]),
+        projector=SimpleNamespace(state=MasterState()),
+        follower_snapshots=SimpleNamespace(apply_mark_prices=received_marks.append),
     )
-    await coord.run_market_stream(
-        ws_user_base="wss://fstream.test/ws",
-        whitelist_fn=lambda: symbols_box[0],
-        stop=stop,
-        ws_factory=ws_factory,
-        apply_fn=received_marks.append,
-        on_health_change=lambda: None,
-    )
+    live_dyn._quote_symbols = lambda: list(symbols_box[0])
+    live_dyn._publish_all_health = lambda: None
+    live_dyn._timing = lambda name: {
+        "LIVE_MARK_ACK_TIMEOUT_S": 2.0,
+        "MARK_FALLBACK_INTERVAL_S": 0.1,
+        "MARK_RENDER_CADENCE_S": 0.0,
+        "MARKET_BACKOFF_INITIAL_S": 0.05,
+        "MARKET_BACKOFF_MAX_S": 0.1,
+        "MARK_FRAME_FRESH_S": 5.0,
+        "MARK_FALLBACK_FRESH_S": 12.0,
+    }[name]
+    await live_dyn._run_market_stream()
     assert sent_frames[0]["params"] == ["btcusdt@markPrice@1s"]
     assert any("clusdt@markPrice@1s" in frame["params"] for frame in sent_frames[1:])
     merged = {k: v for batch in received_marks for k, v in batch.items()}

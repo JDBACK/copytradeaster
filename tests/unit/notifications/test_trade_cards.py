@@ -1,39 +1,33 @@
-"""Shared user-event presenter: one meaning for push, menu and Mini App."""
-
 from __future__ import annotations
+
+from typing import Any
 
 import pytest
 
+from copytradeaster.application.models import EpisodeMoneyView, MoneyComponent, MoneyState
+from copytradeaster.domain.models import SkipReason
 from copytradeaster.notifications.trade_cards import (
+    _SKIP_REASON_COPY,
     event_notification_action,
     format_user_event,
 )
 from copytradeaster.storage.events import UserEvent
 
 
-def _event(kind: str, facts: dict, trade_ref: str | None = "ref-1") -> UserEvent:
-    return UserEvent(
-        event_ref="evt-1",
-        kind=kind,  # type: ignore[arg-type]
-        trade_ref=trade_ref,
-        occurred_at=1_000,
-        recorded_at=2_000,
-        facts=facts,
-        dedup_key="key-1",
-        notify_eligible=True,
-    )
+def _event(kind: Any, facts: dict[str, Any], trade_ref: str | None = "ref-1") -> UserEvent:
+    return UserEvent("evt-1", kind, trade_ref, 1_000, 2_000, facts, "key-1", True)
 
 
-def test_open_close_cards_carry_numbers_without_guesses():
+def _money(*, net: str | None, result_state: str) -> EpisodeMoneyView:
+    comp = MoneyComponent(known_amount="0", state=MoneyState.COMPLETE)
+    return EpisodeMoneyView("18.42", net, comp, comp, comp, result_state)
+
+
+def test_open_close_cards_carry_numbers_without_guesses() -> None:
     opened = format_user_event(
         _event(
             "POSITION_OPENED",
-            {
-                "symbol": "BTCUSDT",
-                "side": "LONG",
-                "entry_qty": "0.016",
-                "entry_price": "62400",
-            },
+            {"symbol": "BTCUSDT", "side": "LONG", "entry_qty": "0.016", "entry_price": "62400"},
         ),
         quantity_asset="BTC",
     )
@@ -64,7 +58,7 @@ def test_open_close_cards_carry_numbers_without_guesses():
     ]
 
 
-def test_partial_close_marks_gross_as_pre_commission():
+def test_partial_close_marks_gross_as_pre_commission() -> None:
     text = format_user_event(
         _event(
             "POSITION_REDUCED",
@@ -84,14 +78,12 @@ def test_partial_close_marks_gross_as_pre_commission():
     assert "PnL закрытой части: 6,8 USDT до комиссий" in text
 
 
-def test_missing_result_is_explicit_not_zero():
+def test_missing_result_is_explicit_not_zero() -> None:
     text = format_user_event(_event("POSITION_CLOSED", {"symbol": "BTCUSDT"}))
-    assert "Закрыта BTCUSDT" in text
-    assert "Результат уточняется" in text
-    assert "0" not in text
+    assert "Закрыта BTCUSDT" in text and "Результат уточняется" in text and "0" not in text
 
 
-def test_negative_and_sub_unit_pnl_keep_their_sign():
+def test_negative_and_sub_unit_pnl_keep_their_sign() -> None:
     for gross, expected in (
         ("-0.5", "PnL до комиссий: -0,5 USDT"),
         ("-12.25", "PnL до комиссий: -12,25 USDT"),
@@ -99,26 +91,31 @@ def test_negative_and_sub_unit_pnl_keep_their_sign():
     ):
         text = format_user_event(
             _event(
-                "POSITION_CLOSED",
-                {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": gross},
+                "POSITION_CLOSED", {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": gross}
             )
         )
         assert expected in text.splitlines(), (gross, text)
 
 
-def test_unknown_side_is_omitted_not_guessed():
-    text = format_user_event(_event("POSITION_OPENED", {"symbol": "BTCUSDT", "entry_qty": "1"}))
-    assert text.splitlines()[0] == "Открыта BTCUSDT"
-
-
-def test_protection_and_system_kinds():
-    changed = format_user_event(
-        _event(
-            "PROTECTION_CHANGED",
-            {"symbol": "BTCUSDT", "slot": "stop", "old_price": "61500", "new_price": "61900"},
-        )
+def test_unknown_side_is_omitted_not_guessed() -> None:
+    assert (
+        format_user_event(
+            _event("POSITION_OPENED", {"symbol": "BTCUSDT", "entry_qty": "1"})
+        ).splitlines()[0]
+        == "Открыта BTCUSDT"
     )
-    assert changed == "Стоп BTCUSDT изменён: 61 500 → 61 900"
+
+
+def test_protection_and_system_kinds() -> None:
+    assert (
+        format_user_event(
+            _event(
+                "PROTECTION_CHANGED",
+                {"symbol": "BTCUSDT", "slot": "stop", "old_price": "61500", "new_price": "61900"},
+            )
+        )
+        == "Стоп BTCUSDT изменён: 61 500 → 61 900"
+    )
     assert (
         format_user_event(
             _event("PROTECTION_UNCONFIRMED", {"symbol": "BTCUSDT", "slot": "take_profit"})
@@ -138,23 +135,16 @@ def test_protection_and_system_kinds():
     )
 
 
-def test_entry_skip_reads_as_copy_never_as_an_engine_code():
+def test_entry_skip_reads_as_copy_never_as_an_engine_code() -> None:
     text = format_user_event(
-        _event(
-            "ENTRY_SKIPPED",
-            {"symbol": "BTCUSDT", "reason": "STALE_MASTER", "pos_side": "LONG"},
-        )
+        _event("ENTRY_SKIPPED", {"symbol": "BTCUSDT", "reason": "STALE_MASTER", "pos_side": "LONG"})
     )
     assert text == "Вход BTCUSDT (LONG) пропущен\nПричина: сигнал мастера устарел"
     assert "STALE_MASTER" not in text
 
 
-def test_entry_skip_copy_covers_every_engine_reason():
-    from copytradeaster.domain.models import SkipReason
-    from copytradeaster.notifications.trade_cards import _SKIP_REASON_COPY
-
-    covered = {reason.value for reason in SkipReason} - {"INTENTIONAL_FLAT"}
-    assert covered == set(_SKIP_REASON_COPY)
+def test_entry_skip_copy_covers_every_engine_reason() -> None:
+    assert {r.value for r in SkipReason} - {"INTENTIONAL_FLAT"} == set(_SKIP_REASON_COPY)
     for reason in SkipReason:
         text = format_user_event(
             _event("ENTRY_SKIPPED", {"symbol": "BTCUSDT", "reason": reason.value})
@@ -163,7 +153,7 @@ def test_entry_skip_copy_covers_every_engine_reason():
         assert "пропущен" in text or reason is SkipReason.INTENTIONAL_FLAT
 
 
-def test_entry_skip_without_known_reason_prints_no_code():
+def test_entry_skip_without_known_reason_prints_no_code() -> None:
     assert (
         format_user_event(_event("ENTRY_SKIPPED", {"symbol": "BTCUSDT"})) == "Вход BTCUSDT пропущен"
     )
@@ -173,7 +163,7 @@ def test_entry_skip_without_known_reason_prints_no_code():
     )
 
 
-def test_intentional_flat_is_not_phrased_as_a_skip():
+def test_intentional_flat_is_not_phrased_as_a_skip() -> None:
     assert (
         format_user_event(
             _event(
@@ -185,66 +175,40 @@ def test_intentional_flat_is_not_phrased_as_a_skip():
     )
 
 
-def test_unknown_kind_is_rejected():
+def test_unknown_kind_is_rejected() -> None:
     with pytest.raises(ValueError):
         format_user_event(_event("NOPE", {}))
 
 
-def test_keyboard_action_only_for_trade_kinds():
+def test_keyboard_action_only_for_trade_kinds() -> None:
     assert event_notification_action("POSITION_OPENED") == "open_trade"
     assert event_notification_action("POSITION_CLOSED") == "open_trade"
     assert event_notification_action("RISK_CHANGED") is None
     assert event_notification_action("COPY_PAUSED") is None
 
 
-def test_closed_card_prints_the_proven_net_as_one_result():
-    """A proven composition replaces the gross headline; no second number."""
-    money = _money_view(net="17.04", result_state="net_complete")
+def test_closed_card_prints_the_proven_net_as_one_result() -> None:
     text = format_user_event(
-        _event(
-            "POSITION_CLOSED",
-            {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": "18.42"},
-        ),
-        money=money,
+        _event("POSITION_CLOSED", {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": "18.42"}),
+        money=_money(net="17.04", result_state="net_complete"),
     )
     lines = text.splitlines()
-    assert "Итог сделки: 17,04 USDT" in lines
-    assert not any("до комиссий" in line for line in lines), lines
+    assert "Итог сделки: 17,04 USDT" in lines and not any("до комиссий" in ln for ln in lines)
 
 
-def test_closed_card_stays_honest_while_costs_are_unproven():
-    money = _money_view(net=None, result_state="gross_only")
+def test_closed_card_stays_honest_while_costs_are_unproven() -> None:
     text = format_user_event(
-        _event(
-            "POSITION_CLOSED",
-            {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": "18.42"},
-        ),
-        money=money,
+        _event("POSITION_CLOSED", {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": "18.42"}),
+        money=_money(net=None, result_state="gross_only"),
     )
     lines = text.splitlines()
-    assert "Итог уточняется: начисления ещё сверяются" in lines
-    assert not any("до комиссий" in line for line in lines), lines
+    assert "Итог уточняется: начисления ещё сверяются" in lines and not any(
+        "до комиссий" in ln for ln in lines
+    )
 
 
-def test_closed_card_keeps_gross_when_no_money_reader_is_wired():
+def test_closed_card_keeps_gross_when_no_money_reader_is_wired() -> None:
     text = format_user_event(
-        _event(
-            "POSITION_CLOSED",
-            {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": "18.42"},
-        )
+        _event("POSITION_CLOSED", {"symbol": "BTCUSDT", "side": "LONG", "realized_gross": "18.42"})
     )
     assert "PnL до комиссий: 18,42 USDT" in text.splitlines()
-
-
-def _money_view(*, net: str | None, result_state: str):
-    from copytradeaster.application.models import EpisodeMoneyView, MoneyComponent, MoneyState
-
-    component = MoneyComponent(known_amount="0", state=MoneyState.COMPLETE)
-    return EpisodeMoneyView(
-        gross="18.42",
-        net=net,
-        commission=component,
-        funding=component,
-        builder=component,
-        result_state=result_state,
-    )

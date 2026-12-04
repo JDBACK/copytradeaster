@@ -1,7 +1,3 @@
-/** Production warning copy per protection state — single source of truth for
- * the positions UI.  Extracted from the component file so view-model
- * behaviour is unit-testable without fast-refresh export warnings. */
-
 import type { PositionSummaryDTO } from './types'
 
 export type ProtectionState = PositionSummaryDTO['protection_state']

@@ -1,8 +1,10 @@
 {
-  "AGENTS.md": 300,
-  "docs/AGENTS.md": 200,
-  "docs/ARCHITECTURE.md": 1000,
-  "miniapp/AGENTS.md": 200,
-  "scripts/AGENTS.md": 120,
-  "tests/AGENTS.md": 240
+  "AGENTS.md": 80,
+  "PRODUCT.md": 110,
+  "docs/AGENTS.md": 90,
+  "docs/ARCHITECTURE.md": 750,
+  "docs/ENGINE_TEST_STATUS_2026-08.md": 280,
+  "miniapp/AGENTS.md": 150,
+  "scripts/AGENTS.md": 90,
+  "tests/AGENTS.md": 160
 }

@@ -1,23 +1,10 @@
-/** Shared Account + Builder attestation view-model (P2.6, эталон 07-account-builder).
- *
- * One authoritative Builder verdict for the Account screen, Home and System
- * Status: `done === true` only for a backend `verified` state, read from
- * the server-derived `builder_verified` flag. */
-
 import type { LabeledTone, StatusTone } from './statusTones'
 import type { AccountBuilderDTO, AccountBuilderReason, AccountBuilderState } from './types'
 
 export type AccountBuilderTone = StatusTone
 
-/** The single shared Builder verdict: true only for authoritative verified. */
-export function isBuilderVerified(dto: { builder_verified?: boolean }): boolean {
-  return dto.builder_verified === true
-}
-
-/** Same verdict over the Account screen DTO (single truth, no local policy). */
-export function isAccountBuilderVerified(dto: AccountBuilderDTO): boolean {
-  return dto.state === 'verified'
-}
+export const isBuilderVerified = (dto: { builder_verified?: boolean }): boolean => dto.builder_verified === true
+export const isAccountBuilderVerified = (dto: AccountBuilderDTO): boolean => dto.state === 'verified'
 
 const STATE_COPY_MAP: Record<AccountBuilderState, LabeledTone> = {
   verified: { label: 'Builder подтверждён', tone: 'success' },
@@ -42,17 +29,12 @@ const REASON_COPY_MAP: Record<AccountBuilderReason, string> = {
   identity_changed: 'Аккаунт изменился во время проверки. Повторите действие.',
 }
 
-export function stateCopy(state: AccountBuilderState): LabeledTone {
-  return STATE_COPY_MAP[state] ?? { label: 'Неизвестно', tone: 'muted' }
-}
+export const stateCopy = (state: AccountBuilderState): LabeledTone =>
+  STATE_COPY_MAP[state] ?? { label: 'Неизвестно', tone: 'muted' }
 
-/** Backend-controlled reason rendered as a safe one-line explanation. */
-export function reasonCopy(reason: AccountBuilderReason): string {
-  return REASON_COPY_MAP[reason] ?? 'Состояние неизвестно. Запустите перепроверку.'
-}
+export const reasonCopy = (reason: AccountBuilderReason): string =>
+  REASON_COPY_MAP[reason] ?? 'Состояние неизвестно. Запустите перепроверку.'
 
-/** Local disconnect confirmation copy: explicit that Aster-side
- * Agent/Builder authorization is NOT revoked by this action. */
 export const DISCONNECT_CONFIRM_TITLE = 'Отключить аккаунт?'
 export const DISCONNECT_CONFIRM_BODY =
   'Сервис сначала поставит аккаунт на паузу. Отключение разрешено только без открытых ' +

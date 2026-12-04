@@ -1,10 +1,3 @@
-/** Typed navigation state for the follower app shell (UX plan §6).
- *
- * Exactly four root tabs with a persistent bottom navigation; nested screens
- * (Risk, Notifications, System Status, Account + Builder, Help) live on a
- * short stack and use the Telegram BackButton.  Pure transitions only — no
- * router dependency. */
-
 export type RootTab = 'home' | 'positions' | 'activity' | 'settings'
 
 export type NestedScreen =
@@ -32,25 +25,19 @@ export const ROOT_TAB_LABELS: Record<RootTab, string> = {
   settings: 'Настройки',
 }
 
-export function initialRoute(): RouteState {
-  return { tab: 'home', nested: [] }
-}
+export const initialRoute = (): RouteState => ({ tab: 'home', nested: [] })
 
-/** Switching tabs always returns to the tab root (nested stack is dropped). */
-export function selectTab(state: RouteState, tab: RootTab): RouteState {
-  if (state.tab === tab && state.nested.length === 0) return state
-  return { tab, nested: [] }
-}
+export const selectTab = (state: RouteState, tab: RootTab): RouteState =>
+  state.tab === tab && state.nested.length === 0 ? state : { tab, nested: [] }
 
-export function pushNested(state: RouteState, screen: NestedScreen): RouteState {
-  return { ...state, nested: [...state.nested, screen] }
-}
+export const pushNested = (state: RouteState, screen: NestedScreen): RouteState =>
+  ({ ...state, nested: [...state.nested, screen] })
 
-export function popNested(state: RouteState): RouteState {
-  if (state.nested.length === 0) return state
-  return { ...state, nested: state.nested.slice(0, -1) }
-}
+export const popNested = (state: RouteState): RouteState =>
+  state.nested.length === 0 ? state : { ...state, nested: state.nested.slice(0, -1) }
 
-export function currentNested(state: RouteState): NestedScreen | undefined {
-  return state.nested[state.nested.length - 1]
-}
+export const currentNested = (state: RouteState): NestedScreen | undefined =>
+  state.nested[state.nested.length - 1]
+
+export const positionRoute = (p: { trade_ref?: string | null; symbol: string; side: 'LONG' | 'SHORT' }): NestedScreen =>
+  p.trade_ref ? { kind: 'trade-detail', tradeRef: p.trade_ref } : { kind: 'position-detail', symbol: p.symbol, side: p.side }

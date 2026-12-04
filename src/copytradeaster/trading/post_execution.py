@@ -3,481 +3,350 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import replace as dc_replace
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING
 
-from copytradeaster.domain.models import (
-    AccountState,
-    ActionKind,
-    ExecutionAction,
-    ExecutionPlan,
-    PositionKey,
-    PositionState,
-    PosSide,
-    TargetPosition,
-    TargetState,
-    ZeroReason,
-    isolated_collateral,
-)
+from copytradeaster.domain import models as dm
 from copytradeaster.logging_utils import safe_fragment
 from copytradeaster.master.projector import MasterState
 from copytradeaster.notifications.models import NotificationSeverity
-from copytradeaster.storage.repositories import (
-    CommandRepo,
-    CopyTradeRepo,
-    SettingsRepo,
-    SyncBasisRepo,
-)
-from copytradeaster.trading.executor import Executor, command_key_of
+from copytradeaster.storage import repositories as sr
+from copytradeaster.trading import external_close as _ec
+from copytradeaster.trading import target_guards as _tg
+from copytradeaster.trading.executor import command_key_of
 from copytradeaster.trading.planner import build_plan, quantize_price_to_tick
-from copytradeaster.trading.target_builder import is_short_leg, symbol_allowed
+
+if TYPE_CHECKING:
+    from copytradeaster.trading.coordinator import Coordinator, FollowerRuntime
+
+type _Cache = dict[dm.PositionKey, int | None] | None
+_AK, _ZR = dm.ActionKind, dm.ZeroReason
+_PROT_KINDS = (_AK.PLACE_STOP, _AK.PLACE_TP, _AK.CANCEL_ORDER)
+_HOLD_REASONS = (_ZR.EXTERNAL_FOLLOWER_CLOSE, _ZR.OWN_PROTECTIVE_FILLED)
+_CANON_ATTRS = ("stop_type", "tp_type", "leverage", "margin_type", "hold_flat_until_episode_end")
 
 
-def canonical_target(t: TargetPosition) -> str:
-    payload: dict[str, Any] = {
-        "qty": str(t.qty),
-        "stop_price": None if t.stop_price is None else str(t.stop_price),
-        "tp_price": None if t.tp_price is None else str(t.tp_price),
-        "stop_type": t.stop_type,
-        "tp_type": t.tp_type,
-        "leverage": t.leverage,
-        "margin_type": t.margin_type,
-        "hold_flat_until_episode_end": t.hold_flat_until_episode_end,
-        "zero_reason": None if t.zero_reason is None else t.zero_reason.value,
-    }
-    if t.target_isolated_margin is not None:
-        payload["target_isolated_margin"] = str(t.target_isolated_margin)
-    if t.allow_naked:
-        payload["allow_naked"] = True
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
+def _leg(a: dm.ExecutionAction) -> tuple[str, str]:
+    return (a.symbol, str(a.payload.get("positionSide", a.position_side.value)))
+
+
+def _rkw(c: Coordinator, cache: _Cache) -> dict:
+    return dict(basis=c._basis, trades=c._trades, commands=c.commands, active_trade_cache=cache)
+
+
+def observe_closes(c: Coordinator, aid: str, m: MasterState, act: dm.AccountState, cache: _Cache):
+    kw = dict(
+        whitelist=c._whitelist,
+        links=c._links,
+        client_lookup=c._client_for,
+        allow_dynamic_symbols=bool(getattr(c, "_allow_dynamic_symbols", False)),
+        filters_by_symbol=c._filters_provider(),
+        **_rkw(c, cache),
     )
+    return _ec.observe_external_follower_closes(aid, m, act, **kw)
+
+
+def bind_plan(
+    c: Coordinator, aid: str, tgts: list, pl: dm.ExecutionPlan, act: dm.AccountState, cache: _Cache
+):
+    return bind_plan_context(aid, tgts, pl, act, **_rkw(c, cache))
+
+
+def canonical_target(t: dm.TargetPosition) -> str:
+    d = {k: getattr(t, k) for k in _CANON_ATTRS}
+    d["qty"] = str(t.qty)
+    d["stop_price"] = None if t.stop_price is None else str(t.stop_price)
+    d["tp_price"] = None if t.tp_price is None else str(t.tp_price)
+    d["zero_reason"] = None if t.zero_reason is None else t.zero_reason.value
+    if t.target_isolated_margin is not None:
+        d["target_isolated_margin"] = str(t.target_isolated_margin)
+    if t.allow_naked:
+        d["allow_naked"] = True
+    return json.dumps(d, sort_keys=True, separators=(",", ":"))
 
 
 def targets_at_actual_qty(
-    targets: list[TargetPosition], actual: AccountState
-) -> list[TargetPosition]:
-    adjusted: list[TargetPosition] = []
-    for target in targets:
-        position = actual.positions.get(target.key)
-        qty = position.qty if position is not None else Decimal(0)
-        adjusted.append(dc_replace(target, qty=qty))
-    return adjusted
+    targets: list[dm.TargetPosition], actual: dm.AccountState
+) -> list[dm.TargetPosition]:
+    return [
+        dc_replace(t, qty=p.qty if (p := actual.positions.get(t.key)) is not None else Decimal(0))
+        for t in targets
+    ]
+
+
+def _prot_drifted(a: dm.ExecutionAction, p: dm.PositionState | None) -> bool:
+    cur = (p.stop if a.kind == _AK.PLACE_STOP else p.take_profit) if p else None
+    return cur is None or cur.stop_price != Decimal(a.payload["stopPrice"])
+
+
+def _cancel_drifted(
+    a: dm.ExecutionAction, act: dm.AccountState, p: dm.PositionState | None
+) -> bool:
+    if (old := a.replaces_client_order_id or a.payload.get("origClientOrderId")) is None:
+        return False
+    in_pos = bool(p and any(x and x.client_order_id == old for x in (p.stop, p.take_profit)))
+    return in_pos or any(
+        isinstance(r, dict) and r.get("client_order_id", r.get("clientOrderId")) == old
+        for r in act.open_orders
+    )
+
+
+def _adjust_margin_drifted(
+    a: dm.ExecutionAction, p: dm.PositionState | None, t: dm.TargetPosition
+) -> bool:
+    coll = dm.isolated_collateral(p) if p is not None else None
+    if coll is None or t.target_isolated_margin is None:
+        return False
+    wanted = Decimal(a.payload.get("amount", "0"))
+    if wanted <= 0:
+        return False
+    return (
+        t.target_isolated_margin - coll >= wanted
+        if str(a.payload.get("type", "1")) == "1"
+        else coll - t.target_isolated_margin >= wanted
+    )
+
+
+_DRIFT_CHECKS = {
+    _AK.SET_MARGIN_TYPE: lambda a, s, _p, t: s.symbol_margin_types.get(a.symbol) != t.margin_type,
+    _AK.SET_LEVERAGE: lambda _a, _s, p, t: p is None or p.leverage != t.leverage,
+    _AK.ADJUST_MARGIN: lambda a, _s, p, t: _adjust_margin_drifted(a, p, t),
+    _AK.MARKET_OPEN: lambda _a, _s, p, t: p is None or abs(p.qty) < abs(t.qty),
+    _AK.MARKET_CLOSE: lambda _a, _s, p, t: p is not None and abs(p.qty) > abs(t.qty),
+    _AK.PLACE_STOP: lambda a, _s, p, _t: _prot_drifted(a, p),
+    _AK.PLACE_TP: lambda a, _s, p, _t: _prot_drifted(a, p),
+    _AK.CANCEL_ORDER: lambda a, s, p, _t: _cancel_drifted(a, s, p),
+}
 
 
 def action_actual_drifted(
-    action: ExecutionAction, actual: AccountState, target: TargetPosition
+    action: dm.ExecutionAction, actual: dm.AccountState, target: dm.TargetPosition
 ) -> bool:
     """Return whether a previously confirmed action's effect is absent on the exchange."""
-    position = actual.positions.get(target.key)
-    kind = action.kind
-    if kind == ActionKind.SET_MARGIN_TYPE:
-        return actual.symbol_margin_types.get(action.symbol) != target.margin_type
-    if kind == ActionKind.SET_LEVERAGE:
-        return position is None or position.leverage != target.leverage
-    if kind == ActionKind.ADJUST_MARGIN:
-        actual_collateral = isolated_collateral(position) if position is not None else None
-        if actual_collateral is None or target.target_isolated_margin is None:
-            return False
-        wanted_delta = Decimal(action.payload.get("amount", "0"))
-        if wanted_delta <= 0:
-            return False
-        is_add = str(action.payload.get("type", "1")) == "1"
-        if is_add:
-            return target.target_isolated_margin - actual_collateral >= wanted_delta
-        return actual_collateral - target.target_isolated_margin >= wanted_delta
-    if kind == ActionKind.MARKET_OPEN:
-        return position is None or abs(position.qty) < abs(target.qty)
-    if kind == ActionKind.MARKET_CLOSE:
-        return position is not None and abs(position.qty) > abs(target.qty)
-    if kind in (ActionKind.PLACE_STOP, ActionKind.PLACE_TP):
-        current = None
-        if position is not None:
-            current = position.stop if kind == ActionKind.PLACE_STOP else position.take_profit
-        wanted = Decimal(action.payload["stopPrice"])
-        return current is None or current.stop_price != wanted
-    if kind == ActionKind.CANCEL_ORDER:
-        old_coid = action.replaces_client_order_id or action.payload.get("origClientOrderId")
-        if old_coid is None:
-            return False
-        if position is not None and any(
-            prot is not None and prot.client_order_id == old_coid
-            for prot in (position.stop, position.take_profit)
-        ):
-            return True
-        for raw in actual.open_orders:
-            if not isinstance(raw, dict):
-                continue
-            if raw.get("client_order_id", raw.get("clientOrderId")) == old_coid:
-                return True
-    return False
+    fn = _DRIFT_CHECKS.get(action.kind)
+    return fn(action, actual, actual.positions.get(target.key), target) if fn else False
 
 
 async def _resolve_trade_id(
-    trades: CopyTradeRepo,
-    symbol: str,
-    pos_side_value: str,
-    active_trade_cache: dict[PositionKey, int | None] | None = None,
+    trades: sr.CopyTradeRepo, sym: str, ps: str, cache: _Cache = None
 ) -> int | None:
-    if active_trade_cache is not None:
-        try:
-            key = PositionKey(symbol=symbol, pos_side=PosSide(pos_side_value))
-        except ValueError:
-            key = None
-        if key is not None and key in active_trade_cache:
-            cached = active_trade_cache[key]
-            if cached is not None:
-                return cached
-    row = await trades.active_trade(symbol, pos_side_value)
-    if row is not None:
-        trade_id = int(row["trade_id"])
-        if active_trade_cache is not None:
-            with suppress(ValueError):
-                active_trade_cache[PositionKey(symbol=symbol, pos_side=PosSide(pos_side_value))] = (
-                    trade_id
-                )
-        return trade_id
-    row = await trades.latest_trade(symbol, pos_side_value)
+    key = None
+    with suppress(ValueError):
+        key = dm.PositionKey(sym, dm.PosSide(ps))
+    if cache is not None and key is not None and (cached := cache.get(key)) is not None:
+        return cached
+    if (row := await trades.active_trade(sym, ps)) is not None:
+        tid = int(row["trade_id"])
+        if cache is not None and key is not None:
+            cache[key] = tid
+        return tid
+    row = await trades.latest_trade(sym, ps)
     return int(row["trade_id"]) if row is not None else None
 
 
 async def bind_plan_context(
     account_id: str,
-    targets: list[TargetPosition],
-    plan: ExecutionPlan,
-    actual: AccountState,
+    targets: list[dm.TargetPosition],
+    plan: dm.ExecutionPlan,
+    actual: dm.AccountState,
     *,
-    basis: SyncBasisRepo | None,
-    trades: CopyTradeRepo,
-    commands: CommandRepo,
-    active_trade_cache: dict[PositionKey, int | None] | None = None,
-) -> ExecutionPlan:
+    basis: sr.SyncBasisRepo | None,
+    trades: sr.CopyTradeRepo,
+    commands: sr.CommandRepo,
+    active_trade_cache: _Cache = None,
+) -> dm.ExecutionPlan:
     """Attach per-action trade attribution and idempotency revision to a plan."""
-    target_by_leg = {(t.key.symbol, t.key.pos_side.value): t for t in targets}
-    actions_by_leg: dict[tuple[str, str], list[tuple[int, ExecutionAction, int | None]]] = {}
-    action_trade_ids: dict[int, int | None] = {}
-    resolved_legs: dict[tuple[str, str], int | None] = {}
-    for index, action in enumerate(plan.actions):
-        pos_side_raw = str(action.payload.get("positionSide", action.position_side.value))
-        leg_key = (action.symbol, pos_side_raw)
-        if leg_key not in resolved_legs:
-            resolved_legs[leg_key] = await _resolve_trade_id(
-                trades, action.symbol, pos_side_raw, active_trade_cache
-            )
-        trade_id = resolved_legs[leg_key]
-        action_trade_ids[index] = trade_id
-        actions_by_leg.setdefault(leg_key, []).append((index, action, trade_id))
+    by_leg: dict[tuple[str, str], list[dm.ExecutionAction]] = {}
+    resolved: dict[tuple[str, str], int | None] = {}
+    for a in plan.actions:
+        if (leg := _leg(a)) not in resolved:
+            resolved[leg] = await _resolve_trade_id(trades, *leg, active_trade_cache)
+        by_leg.setdefault(leg, []).append(a)
 
-    issued_revisions: dict[tuple[str, str], int] = {}
-    for leg, t in target_by_leg.items():
-        leg_actions = actions_by_leg.get(leg, [])
-        if not leg_actions:
+    revs: dict[tuple[str, str], int] = {}
+    for t in targets:
+        leg = (t.key.symbol, t.key.pos_side.value)
+        if not (acts := by_leg.get(leg)):
             continue
-        canonical = canonical_target(t)
-        row = await basis.get(account_id, leg[0], leg[1]) if basis else None
-        if row is None or row["issued_target"] != canonical:
-            issued_revisions[leg] = (
-                await basis.bump_revision(account_id, leg[0], leg[1], canonical)
-                if basis is not None
-                else 0
-            )
+        canon = canonical_target(t)
+        row = await basis.get(account_id, *leg) if basis else None
+        if row is None or row["issued_target"] != canon:
+            revs[leg] = await basis.bump_revision(account_id, *leg, canon) if basis else 0
             continue
-
-        revision = int(row["revision"])
-        drifted_confirmed = False
-        for _index, action, trade_id in leg_actions:
-            candidate = dc_replace(
-                action,
-                trade_id=trade_id if trade_id is not None else plan.trade_id,
-                revision=revision,
-            )
-            key = command_key_of(plan, candidate)
-            cmd_row = await commands.get(key)
-            if (
-                cmd_row is not None
-                and str(cmd_row["status"]) == "CONFIRMED"
-                and action_actual_drifted(action, actual, t)
-            ):
-                drifted_confirmed = True
+        rev, tid = int(row["revision"]), resolved[leg]
+        for a in acts:
+            cand = dc_replace(a, trade_id=plan.trade_id if tid is None else tid, revision=rev)
+            cmd = await commands.get(command_key_of(plan, cand))
+            if cmd and str(cmd["status"]) == "CONFIRMED" and action_actual_drifted(a, actual, t):
+                rev = await basis.bump_revision(account_id, *leg, canon) if basis else rev
                 break
-        if drifted_confirmed and basis is not None:
-            revision = await basis.bump_revision(account_id, leg[0], leg[1], canonical)
-        issued_revisions[leg] = revision
+        revs[leg] = rev
 
-    new_actions: list[ExecutionAction] = []
-    for index, action in enumerate(plan.actions):
-        pos_side_raw = str(action.payload.get("positionSide", action.position_side.value))
-        trade_id = action_trade_ids[index]
-        new_actions.append(
-            dc_replace(
-                action,
-                trade_id=trade_id if trade_id is not None else plan.trade_id,
-                revision=issued_revisions.get((action.symbol, pos_side_raw), 0),
-            )
+    actions = [
+        dc_replace(
+            a,
+            trade_id=plan.trade_id if (tid := resolved[_leg(a)]) is None else tid,
+            revision=revs.get(_leg(a), 0),
         )
-    return dc_replace(plan, actions=new_actions)
+        for a in plan.actions
+    ]
+    return dc_replace(plan, actions=actions)
 
 
 async def persist_refs(
     account_id: str,
-    targets: list[TargetPosition],
+    targets: list[dm.TargetPosition],
     *,
     failed: bool = False,
-    failed_keys: set[PositionKey] | None = None,
+    failed_keys: set[dm.PositionKey] | None = None,
     master: MasterState,
-    basis: SyncBasisRepo | None,
+    basis: sr.SyncBasisRepo | None,
 ) -> None:
     """Update persisted sizing basis per converged leg despite unrelated action failures."""
-    if basis is None:
-        return
-    if failed_keys is None and failed:
+    if basis is None or (failed_keys is None and failed):
         return
     for t in targets:
-        key = t.key
-        if failed_keys is not None and key in failed_keys:
+        if failed_keys is not None and t.key in failed_keys:
             continue
+        sym, ps, mpos = t.key.symbol, t.key.pos_side.value, master.positions.get(t.key)
         if t.qty == 0:
-            mpos = master.positions.get(key)
-            master_still_open = mpos is not None and mpos.qty != 0
-            if (
-                t.hold_flat_until_episode_end
-                and t.zero_reason
-                in (ZeroReason.EXTERNAL_FOLLOWER_CLOSE, ZeroReason.OWN_PROTECTIVE_FILLED)
-                and master_still_open
-            ):
+            hold = t.hold_flat_until_episode_end and mpos is not None and mpos.qty != 0
+            if hold and t.zero_reason in _HOLD_REASONS:
                 continue
-            if (
-                t.hold_flat_until_episode_end
-                and t.zero_reason is ZeroReason.PROPORTIONAL_REDUCTION_DUST
-                and master_still_open
-            ):
-                await basis.mark_zero_target(account_id, key.symbol, key.pos_side.value)
+            if hold and t.zero_reason is _ZR.PROPORTIONAL_REDUCTION_DUST:
+                await basis.mark_zero_target(account_id, sym, ps)
             else:
-                await basis.clear(account_id, key.symbol, key.pos_side.value)
-            continue
-        mpos = master.positions.get(key)
-        if mpos is not None:
-            ref_abs = abs(mpos.qty)
-            row = await basis.get(account_id, key.symbol, key.pos_side.value)
-            if (
-                t.preserve_master_ref
-                and row is not None
-                and Decimal(str(row["master_ref_abs"])) > 0
-            ):
-                continue
-            if row is None or Decimal(str(row["master_ref_abs"])) != ref_abs:
-                await basis.upsert_ref(account_id, key.symbol, key.pos_side.value, ref_abs)
+                await basis.clear(account_id, sym, ps)
+        elif mpos is not None:
+            ref_abs, row = abs(mpos.qty), await basis.get(account_id, sym, ps)
+            cur = Decimal(str(row["master_ref_abs"])) if row is not None else None
+            if not (t.preserve_master_ref and cur is not None and cur > 0) and cur != ref_abs:
+                await basis.upsert_ref(account_id, sym, ps, ref_abs)
+
+
+def _has_full_working_stop(pos: dm.PositionState | None) -> bool:
+    if pos is None or pos.qty == 0 or pos.stop is None:
+        return False
+    return pos.stop.close_position or pos.stop.orig_qty >= abs(pos.qty)
 
 
 async def post_execution_converge(
-    *,
-    account_id: str,
-    client: Any,
+    coord: Coordinator,
+    fr: FollowerRuntime,
     master: MasterState,
-    targets: list[TargetPosition],
-    executed_plan: ExecutionPlan,
+    targets: list[dm.TargetPosition],
+    executed_plan: dm.ExecutionPlan,
     executed_results: list,
-    snapshot_fn: Callable[[], Awaitable[AccountState]],
-    observe_closes_fn: Callable[[AccountState], Awaitable[None]],
-    bind_plan_fn: Callable[[list[TargetPosition], ExecutionPlan, AccountState], Awaitable[Any]],
-    filters_provider: Callable[[], dict[str, Any]],
-    coid_factory: Callable[[], Any],
-    executor: Executor,
-    app_flags: SettingsRepo,
-    notify_fn: Callable[..., Awaitable[None]],
-    stop_usable_fn: Callable[[PositionState, Decimal | None], bool],
-    liquidation_violated_fn: Callable[[PositionState, Decimal], bool],
-    fee_buffer: Decimal,
-    whitelist: set[str],
-    working_type: str,
-    allow_naked_positions: bool = False,
-    allow_dynamic_symbols: bool = False,
-    sizing_mode: str = "stop_risk",
-    flattened_reasons: dict[PositionKey, ZeroReason] | None = None,
+    *,
+    active_trade_cache: _Cache = None,
+    flattened_reasons: dict[dm.PositionKey, dm.ZeroReason] | None = None,
+    out_snapshot: list[dm.AccountState] | None = None,
 ) -> list:
-    """Synchronously protect the authoritative post-fill remainder or flatten unsafe entries."""
-    actual = await snapshot_fn()
-    await observe_closes_fn(actual)
+    """Synchronously protect the post-fill remainder or flatten unsafe entries."""
+    aid, client, flt = fr.account_id, fr.client, coord._filters_provider()
+    coid, wt = coord._coid_factory, coord._working_type
+    allow_naked = bool(getattr(coord, "_allow_naked_positions", False))
+    allow_dyn = bool(getattr(coord, "_allow_dynamic_symbols", False))
+    sizing_mode = str(getattr(coord, "_sizing_mode", "stop_risk"))
+
+    def _plan(st: dm.AccountState, tgts: list[dm.TargetPosition]) -> dm.ExecutionPlan:
+        return build_plan(st, dm.TargetState(aid, tgts), flt, coid(), working_type=wt)
+
+    def _key(a: dm.ExecutionAction) -> dm.PositionKey:
+        return dm.PositionKey(a.symbol, dm.PosSide(a.payload.get("positionSide", "BOTH")))
+
+    actual = await coord._snapshot(fr)
+    await observe_closes(coord, aid, master, actual, active_trade_cache)
     adjusted = targets_at_actual_qty(targets, actual)
-    protection_plan = build_plan(
-        actual,
-        TargetState(account_id=account_id, targets=adjusted),
-        filters_provider(),
-        coid_factory(),
-        working_type=working_type,
-    )
-    protection_plan = dc_replace(
-        protection_plan,
-        actions=[
-            dc_replace(action, depends_on_action_id=None)
-            if action.depends_on_action_id is not None
-            else action
-            for action in protection_plan.actions
-            if action.kind in (ActionKind.PLACE_STOP, ActionKind.PLACE_TP, ActionKind.CANCEL_ORDER)
-        ],
-    )
+    prot = _plan(actual, adjusted)
+    p_acts = [
+        dc_replace(a, depends_on_action_id=None) for a in prot.actions if a.kind in _PROT_KINDS
+    ]
+    prot = dc_replace(prot, actions=p_acts)
     results: list = []
-    if protection_plan.actions:
-        protection_plan = await bind_plan_fn(adjusted, protection_plan, actual)
-        results.extend(await executor.submit(protection_plan, client=client))
-        verified = await snapshot_fn()
-        await observe_closes_fn(verified)
-        verified_targets = targets_at_actual_qty(targets, verified)
-        verification = build_plan(
-            verified,
-            TargetState(account_id=account_id, targets=verified_targets),
-            filters_provider(),
-            coid_factory(),
-            working_type=working_type,
-        )
+    if prot.actions:
+        bound = await bind_plan(coord, aid, adjusted, prot, actual, active_trade_cache)
+        results.extend(await coord._executor.submit(bound, client=client))
+        verified = await coord._snapshot(fr)
+        await observe_closes(coord, aid, master, verified, active_trade_cache)
+        ver = _plan(verified, targets_at_actual_qty(targets, verified))
     else:
-        verified = actual
-        verification = protection_plan
-    unresolved_stop_keys = {
-        PositionKey(
-            action.symbol,
-            PosSide(action.payload.get("positionSide", PosSide.BOTH.value)),
-        )
-        for action in verification.actions
-        if action.kind == ActionKind.PLACE_STOP
-    }
-    opened_keys = {
-        PositionKey(
-            action.symbol,
-            PosSide(action.payload.get("positionSide", PosSide.BOTH.value)),
-        )
-        for action, result in zip(executed_plan.actions, executed_results, strict=True)
-        if action.kind == ActionKind.MARKET_OPEN and result.status == "CONFIRMED"
-    }
+        verified, ver = actual, prot
+    if out_snapshot is not None:
+        out_snapshot.append(verified)
 
-    def _has_full_working_stop(pos: PositionState | None) -> bool:
-        if pos is None or pos.qty == 0 or pos.stop is None:
-            return False
-        if pos.stop.close_position:
-            return True
-        return pos.stop.orig_qty >= abs(pos.qty)
-
-    safety_reasons: dict[PositionKey, ZeroReason] = {
-        key: ZeroReason.SAFETY_UNPROTECTED_ENTRY
-        for key in (opened_keys & unresolved_stop_keys)
-        if not _has_full_working_stop(verified.positions.get(key))
+    unres = {_key(a) for a in ver.actions if a.kind == _AK.PLACE_STOP}
+    opened = {
+        _key(a)
+        for a, r in zip(executed_plan.actions, executed_results, strict=True)
+        if a.kind == _AK.MARKET_OPEN and r.status == "CONFIRMED"
     }
-    target_by_key = {target.key: target for target in targets}
-    filters_by_symbol = filters_provider()
+    reasons = {
+        k: _ZR.SAFETY_UNPROTECTED_ENTRY
+        for k in (opened & unres)
+        if not _has_full_working_stop(verified.positions.get(k))
+    }
+    by_key = {t.key: t for t in targets}
     for key, pos in verified.positions.items():
-        if pos.qty == 0 or not symbol_allowed(
-            key.symbol,
-            whitelist,
-            filters_by_symbol,
-            allow_dynamic_symbols=allow_dynamic_symbols,
-        ):
-            continue
         mpos = master.positions.get(key)
-        if mpos is None or mpos.qty == 0:
-            continue
-        desired_mode = target_by_key.get(key)
-        leg_allow_naked = allow_naked_positions or (
-            desired_mode is not None and desired_mode.allow_naked
+        allowed = (
+            _tg.symbol_allowed(key.symbol, coord._whitelist, flt, allow_dynamic_symbols=allow_dyn)
+            if hasattr(_tg, "symbol_allowed")
+            else (key.symbol in coord._whitelist)
         )
-        if (
-            key in opened_keys
-            and desired_mode is not None
-            and pos.margin_type != desired_mode.margin_type
-        ):
-            safety_reasons.setdefault(key, ZeroReason.MARGIN_MODE_VIOLATION)
+        if pos.qty == 0 or not allowed or mpos is None or mpos.qty == 0:
             continue
-        master_stop = mpos.stop.stop_price if mpos.stop else None
-        sym_filters = filters_by_symbol.get(key.symbol)
-        if master_stop is not None and sym_filters is not None:
-            master_stop = quantize_price_to_tick(
-                master_stop, sym_filters.tick_size, round_up=is_short_leg(mpos)
-            )
-        if not stop_usable_fn(mpos, master_stop) and pos.stop is None:
-            if not leg_allow_naked:
-                safety_reasons.setdefault(key, ZeroReason.SAFETY_NAKED)
+        des = by_key.get(key)
+        leg_naked = allow_naked or (des is not None and des.allow_naked)
+        if key in opened and des is not None and pos.margin_type != des.margin_type:
+            reasons.setdefault(key, _ZR.MARGIN_MODE_VIOLATION)
             continue
-        effective = (
+        mstop = mpos.stop.stop_price if mpos.stop else None
+        if mstop is not None and (sf := flt.get(key.symbol)) is not None:
+            is_short = mpos.key.pos_side == dm.PosSide.SHORT or mpos.qty < 0
+            mstop = quantize_price_to_tick(mstop, sf.tick_size, round_up=is_short)
+        usable = _tg.stop_usable(mpos, mstop)
+        if not usable and pos.stop is None:
+            if not leg_naked:
+                reasons.setdefault(key, _ZR.SAFETY_NAKED)
+            continue
+        eff = (
             pos.stop.stop_price
-            if key in unresolved_stop_keys and pos.stop is not None
-            else (
-                master_stop
-                if stop_usable_fn(mpos, master_stop)
-                else (pos.stop.stop_price if pos.stop is not None else None)
-            )
+            if key in unres and pos.stop is not None
+            else (mstop if usable else (pos.stop.stop_price if pos.stop else None))
         )
         if sizing_mode != "deposit_share":
-            if effective is not None and liquidation_violated_fn(pos, effective):
-                safety_reasons.setdefault(key, ZeroReason.LIQUIDATION_VIOLATION)
-            if (
-                key in opened_keys
-                and pos.margin_type == "ISOLATED"
-                and (effective is not None or not leg_allow_naked)
-            ):
-                required = (
-                    Decimal(2) * abs(pos.qty) * abs(pos.entry_price - effective) * (1 + fee_buffer)
-                    if effective is not None
+            if eff is not None and coord._liquidation_violated(pos, eff):
+                reasons.setdefault(key, _ZR.LIQUIDATION_VIOLATION)
+            if key in opened and pos.margin_type == "ISOLATED" and (eff is not None or not leg_naked):
+                req = (
+                    Decimal(2) * abs(pos.qty) * abs(pos.entry_price - eff) * (1 + coord._fee_buffer)
+                    if eff is not None
                     else None
                 )
-                if (
-                    required is None
-                    or pos.isolated_margin is None
-                    or pos.isolated_margin < required
-                ):
-                    safety_reasons.setdefault(key, ZeroReason.ISOLATED_MARGIN_SHORTFALL)
-    if not safety_reasons:
+                if req is None or pos.isolated_margin is None or pos.isolated_margin < req:
+                    reasons.setdefault(key, _ZR.ISOLATED_MARGIN_SHORTFALL)
+    if not reasons:
         return results
-
     if flattened_reasons is not None:
-        flattened_reasons.update(safety_reasons)
+        flattened_reasons.update(reasons)
 
-    zero_targets = [
-        TargetPosition(
-            key=key,
-            qty=Decimal(0),
-            stop_price=None,
-            tp_price=None,
-            leverage=verified.positions[key].leverage,
-            hold_flat_until_episode_end=False,
-            zero_reason=safety_reasons[key],
-        )
-        for key in sorted(safety_reasons, key=lambda k: (k.symbol, k.pos_side.value))
-        if key in verified.positions and verified.positions[key].qty != 0
+    zeros = [
+        _tg.flat_target(k, verified.positions[k].leverage, zero_reason=reasons[k])
+        for k in sorted(reasons, key=lambda x: (x.symbol, x.pos_side.value))
+        if k in verified.positions and verified.positions[k].qty != 0
     ]
-    if zero_targets:
-        close_plan = build_plan(
-            verified,
-            TargetState(account_id=account_id, targets=zero_targets),
-            filters_provider(),
-            coid_factory(),
-            working_type=working_type,
+    if zeros:
+        bound = await bind_plan(
+            coord, aid, zeros, _plan(verified, zeros), verified, active_trade_cache
         )
-        close_plan = await bind_plan_fn(zero_targets, close_plan, verified)
-        results.extend(await executor.submit(close_plan, client=client))
-    reason = ",".join(f"{key.symbol}:{key.pos_side.value}" for key in safety_reasons)
-    await app_flags.set_flag("degraded", f"{account_id}:unprotected-entry-flattened:{reason}")
-    safe_account = safe_fragment(account_id)
-    safe_reason = safe_fragment(reason)
-    master_stamp = safe_fragment(master.event_time, "snapshot")
-    await notify_fn(
-        f"Follower {safe_account}: небезопасный вход закрыт ({safe_reason}).",
-        event_key=f"unsafe:{safe_account}:{master_stamp}:{safe_reason}",
-        account_id=account_id,
-        kind="risk.unsafe_flatten",
-        severity=NotificationSeverity.CRITICAL,
-    )
+        results.extend(await coord._executor.submit(bound, client=client))
+    reason = ",".join(f"{k.symbol}:{k.pos_side.value}" for k in reasons)
+    await coord._app_flags.set_flag("degraded", f"{aid}:unprotected-entry-flattened:{reason}")
+    sa, sr_f = safe_fragment(aid), safe_fragment(reason)
+    ek = f"unsafe:{sa}:{safe_fragment(master.event_time, 'snapshot')}:{sr_f}"
+    msg, sev = f"Follower {sa}: небезопасный вход закрыт ({sr_f}).", NotificationSeverity.CRITICAL
+    await coord._notify(msg, event_key=ek, account_id=aid, kind="risk.unsafe_flatten", severity=sev)
     return results
-
-
-__all__ = [
-    "action_actual_drifted",
-    "bind_plan_context",
-    "canonical_target",
-    "persist_refs",
-    "post_execution_converge",
-    "targets_at_actual_qty",
-]

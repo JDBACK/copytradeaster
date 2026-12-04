@@ -1,4 +1,4 @@
-"""Conservative reservations for one account generation; no netting HEDGE legs."""
+"""Conservative account-wide risk and margin reservation for one generation."""
 
 from __future__ import annotations
 
@@ -26,13 +26,7 @@ def reserve_account_budget(
     max_total_risk_pct: Decimal,
     fee_buffer_pct: Decimal,
 ) -> list[TargetPosition]:
-    """Reserve all increments together; unsettled reductions release no budget.
-
-    Existing positions consume mark-to-stop risk, with no hedge/PnL offsets.
-    Missing protection blocks increases until a later authoritative snapshot.
-    Fees are a fraction of notional. This is a stop-loss budget, not a guarantee
-    against gaps or an exchange cross-margin liquidation calculator.
-    """
+    """Reserve all target increases together without netting HEDGE legs."""
     equity = actual.equity_usdt if actual.equity_usdt is not None else actual.available_usdt
     risk_room = max(ZERO, equity * max_total_risk_pct)
     margin_room = max(ZERO, actual.available_usdt * MARGIN_SAFETY)
@@ -40,8 +34,8 @@ def reserve_account_budget(
     leverage: dict[str, int] = {}
     for target in targets:
         if target.qty and target.leverage > 0:
-            symbol = target.key.symbol
-            leverage[symbol] = min(leverage.get(symbol, target.leverage), target.leverage)
+            sym = target.key.symbol
+            leverage[sym] = min(leverage.get(sym, target.leverage), target.leverage)
     for key, position in actual.positions.items():
         if not position.qty:
             continue
@@ -52,7 +46,6 @@ def reserve_account_budget(
         if price <= 0 or current_stop is None or current_stop <= 0:
             risk_room = ZERO
         else:
-            # A planned tighter stop cannot free capacity before it is confirmed.
             distance = max(
                 abs(price - stop) for stop in (current_stop, wanted_stop) if stop is not None
             )
@@ -94,8 +87,6 @@ def reserve_account_budget(
         sign = Decimal(-1) if target.qty < 0 else Decimal(1)
         preserve = target.preserve_master_ref or (current_qty != ZERO and allowed == ZERO)
         result[target.key] = replace(
-            target,
-            qty=sign * (abs(current_qty) + allowed),
-            preserve_master_ref=preserve,
+            target, qty=sign * (abs(current_qty) + allowed), preserve_master_ref=preserve
         )
     return [result[t.key] for t in targets]

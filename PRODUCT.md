@@ -4,120 +4,60 @@
 
 ## Platform
 
-Private Telegram bot (current); Telegram Mini App (current, Stage 3 S1–S3
-CLOSED 2026-09-09: 4-tab follower AppShell, история сделок и activity feed
-поверх того же application layer; live-презентация ACCEPTED 2026-09-10:
-позиции, PnL, история и статус обновляются сами, без штатной кнопки обновления).
+Private Telegram bot and 4-tab Telegram Mini App (`Главная`, `Позиции`, `Активность`, `Настройки`) over one shared `UserApplicationService`. Positions, PnL, trade history, and runtime status update automatically over an authenticated live channel without a manual refresh button.
 
 ## Users
 
-- Фолловер: подключает выделенный Aster V3 account, задаёт риск, включает или
-  приостанавливает копирование, управляет жизненным циклом своего account и
-  получает уведомления.
-- Оператор/master trader: следит за общим runtime, управляет глобальной паузой,
-  reconciliation и аварийным закрытием; per-account emergency остаётся
-  внутренним control-core, но не пользовательской операцией.
+- **Follower**: connects a dedicated Aster Futures V3 account, configures the Stop-loss risk percentage (`risk_percent`), pauses or resumes copying, manages account lifecycle, and receives notifications.
+- **Operator (master trader)**: monitors shared runtime health, controls global pause, triggers reconciliation, approves or revokes user access, and executes emergency flatten. Per-account emergency remains an internal control-core mechanism not exposed in end-user UI.
 
-Текущий launch-cap — до 10 REAL followers (`CT_MAX_FOLLOWERS=10`, fail-closed),
-подтверждённый измеренным request-weight envelope. Масштаб 30–100 — будущая
-цель, а не действующий лимит.
+The active fail-closed launch cap is 10 REAL followers (`CT_MAX_FOLLOWERS=10`). Scaling to 30 through 100 followers remains a future milestone gated by separate load verification.
 
-## Product Purpose
+## Product purpose
 
-Copytradeaster копирует целевое состояние позиций одного master trader на
-followers через проверенное Aster futures trading core. Stage 2 делает это ядро
-доступным через понятный Telegram-интерфейс: direct V3 onboarding, настройки
-риска, управление, status и уведомления.
-
-Успех для пользователя — подключить testnet account без знания внутренней
-архитектуры, сразу понимать, готово ли копирование и какой риск установлен, а
-затем безопасно pause/resume, управлять своим account lifecycle и получать
-уведомления. Аварийное закрытие доступно только администратору.
+Copytradeaster mirrors one master trader's target position state onto connected follower accounts on Aster Futures V3. A follower connects an account without learning internal architecture, immediately sees copy readiness and current risk, and safely manages pause state, trade history, and notifications.
 
 ## Positioning
 
-Продукт копирует состояние, а не буквально команды master. WebSocket служит
-быстрым сигналом, а authoritative REST snapshots, durable execution journal и
-reconciliation восстанавливают правильное состояние после повторов, ошибок и
-рестартов.
+The system replicates target position state rather than master commands. WebSocket streams act as fast triggers, while authoritative REST snapshots, a durable execution journal, and periodic reconciliation restore exact state across retries, failures, and restarts.
 
-## Operating Context
+## Operating context
 
-- текущий интерфейс Stage 2 — private Telegram chat;
-- основной способ управления — inline screens и buttons под сообщением;
-- slash-команды остаются только входом, recovery и shortcut-механизмом;
-- Telegram Mini App предоставляет те же пользовательские возможности
-  через общий application layer, а не отдельную бизнес-реализацию;
-- Mini App не просит пользователя обновлять экран: движок присылает изменения
-  по live-каналу, данные прошлого снимка остаются на экране при разрыве, а
-  единственный ручной жест — pull-to-refresh; плашка о разрыве появляется
-  только когда данные действительно перестали обновляться;
-- Stage 2 работает только с Aster futures testnet;
-- один Python/asyncio process и SQLite WAL обслуживают bot и trading core.
+- **Telegram bot**: compact inline screens anchored below a message; slash commands (`/start`, `/menu`, `/cancel`, `/help`) provide entry and FSM recovery.
+- **Telegram Mini App**: runs on the same application layer as the bot without duplicating business logic.
+- **Live updates**: no manual refresh button exists; updates arrive over the live channel, the last confirmed snapshot stays visible during disconnects, the `Нет связи` rail appears only after actual channel silence past deadline, and pull-to-refresh at the top of the shell is the sole manual refresh gesture.
+- **Network scope**: development and acceptance run on Aster Futures Testnet; Mainnet stays locked behind fail-closed `CT_ALLOW_MAINNET=false` until explicit owner sign-off.
+- **Runtime footprint**: one Python/asyncio process and SQLite WAL serve the trading engine, Telegram bot, outbox worker, history worker, and Mini App server.
 
-## Capabilities and Constraints
+## Capabilities and constraints
 
-- один master account;
-- direct V3 credentials: user address, signer address, signer private key и
-  проверка Agent permissions;
-- private key хранится только зашифрованно, master wallet key не принимается;
-- follower controls: только процент денежного риска на защитном Stop;
-- notifications, per-account pause/resume, status и собственный account
-  lifecycle (подключение, замена, отключение);
-- account-owned история: список сделок, detail с fills/events и activity feed;
-  наружу выдаются только opaque trade refs и безопасные агрегаты, без exchange
-  identifiers, credentials и чужих account данных;
-- leverage выбирается автоматически для каждого symbol по signed Aster V3
-  `leverageBracket`: базовый ceiling — максимальное положительное
-  `initialLeverage`, которое вернул exchange, затем применяются operator и
-  risk-safety caps (для `ISOLATED` — дополнительный cap залога); master leverage
-  и legacy policy caps не являются пользовательскими настройками;
-- Движок авторитетно зеркалирует `CROSSED`/`ISOLATED` master на follower через
-  `positionRisk`; пользовательский control-plane не меняет режим вручную. Для
-  `ISOLATED` вход и рост проходят предварительный cap залога `2×` риска до Stop,
-  после fill проверяются фактический `isolatedMargin` и liquidation guard.
-  Account-wide Multi-Assets автоматически не переключается, а несовместимый
-  новый вход блокируется fail-closed. Подробности — в `docs/ARCHITECTURE.md` §4;
-- emergency actions доступны только администратору на application/UI boundary;
-- Telegram handlers не вызывают trading endpoints напрямую;
-- trading core Stage 1 не переписывается;
-- Builder onboarding (ApproveAgent + ApproveBuilder, signer хранит билдер) и
-  builder fee в copy-engine — реализованы и закрыты (Stage 3, mainnet и monetization по-прежнему позже);
-- direct private-key input через Telegram является testnet-only и не считается
-  production-secure onboarding.
+- One master account and up to 10 REAL followers under the launch cap.
+- Mini App onboarding uses one combined EIP-712 `ApproveAgent` signature (Builder fields included, chainId 56, `CT_MAX_FEE_RATE=0.0001`, hard Futures cap `0.001`); the main wallet private key never leaves the user's wallet, and the backend generates and encrypts the signer (`AESGCM-v2` AAD). Separate `approveBuilder` remains legacy CLI only.
+- Direct V3 credential entry in Telegram is allowed on Testnet only and disabled in production.
+- Followers configure only Stop-loss monetary risk (`risk_percent`). Leverage is chosen automatically from signed `leverageBracket` data within operator and safety caps.
+- The engine authoritatively mirrors master `CROSSED`/`ISOLATED` margin mode from `positionRisk`. In `ISOLATED`, entries and growth require collateral of at least `2x` fee-buffered Stop risk plus the liquidation guard; Multi-Assets mode is never switched automatically.
+- Any manual or external full close of a follower position during an active master episode latches a durable re-entry block until the next master trade (see [docs/EXTERNAL_FOLLOWER_CLOSE_POLICY.md](docs/EXTERNAL_FOLLOWER_CLOSE_POLICY.md)).
+- Account-owned history (open/closed trades, detail views with fills/events, activity feed) exposes only opaque refs and safe aggregates. Closed trades render a single proven net PnL when complete, or honest gross when coverage is incomplete or fees are non-USDT.
+- Emergency actions are admin-only; Telegram handlers and Mini App transport never call Aster trading endpoints directly.
 
-## Brand Commitments
+## Brand commitments and visual baselines
 
-- рабочее имя проекта: copytradeaster / AsterDex copy-trade bot;
-- язык текущего интерфейса — русский;
-- голос интерфейса — прямой, спокойный и точный: без маркетингового шума,
-  жаргона и пугающих технических дампов;
-- меню должно быть современным, компактным и объяснять последствия действий до
-  подтверждения.
+- Product name: `copytradeaster` / `ASTER COPY`.
+- End-user UI language: Russian. Copy is direct, calm, and factual, with no marketing filler or raw technical dumps.
+- Approved Mini App design system: Aster dark theme (`miniapp/src/index.css` and `miniapp/src/styles/`), with visual baselines under `docs/reports/acceptance-p27/`, `docs/reports/acceptance-s3/`, and `docs/reports/assets/stage3-mini-app/`.
 
-## Evidence on Hand
+## Remaining product milestones
 
-- исторический scope и readiness snapshot Stage 2:
-  `docs/reports/STAGE2_CURRENT_STATE_AND_READINESS_2026-08.md` (срез
-  2026-08-24; текущая engine truth — в `docs/ARCHITECTURE.md` и статусе ниже);
-- принятое торговое ядро и актуальные тестовые доказательства:
-  `docs/ENGINE_TEST_STATUS_2026-08.md`;
-- архитектурные инварианты: `docs/ARCHITECTURE.md`;
-- Stage 1 corrective acceptance:
-  `docs/reports/STAGE1_CORRECTIVE_REFACTOR_PLAN_2026-08.md`;
-- актуальное исследование aiogram:
-  `docs/reports/STAGE2_AIOGRAM_RESEARCH_2026-08.md`.
-- live-презентация Mini App (границы, отказ от ручного обновления, evidence
-  REAL Testnet и мобильного WebView): `docs/reports/MINIAPP_LIVE_MODE_PLAN_2026-09.md`.
+1. Explicit owner approval to enable Mainnet (`CT_ALLOW_MAINNET`) and withdraw Builder fees via Builder Center.
+2. Product policy for valuing non-USDT commissions (such as ASTER) in net PnL.
+3. Optional sub-accounts and PostgreSQL migration only when measured scale requires them.
 
-Визуальная система Mini App утверждена и реализована: Aster dark theme,
-`miniapp/src/index.css` токены, UX-план и owner acceptance скриншоты
-(`docs/reports/acceptance-p27/`); новую работу сверять с ними, а не выдумывать.
+## Product principles
 
-## Product Principles
+1. Show current state and the next safe step before offering an action.
+2. Keep one business operation and one rule set across Telegram and Mini App.
+3. Explain blast radius and require explicit confirmation for dangerous actions.
+4. Losing Telegram UI or a notification never alters a trading outcome.
+5. Add infrastructure complexity only after measurable need.
 
-1. Сначала показать состояние и следующий безопасный шаг, затем действие.
-2. Одна бизнес-операция и один набор правил для Telegram и Mini App.
-3. Опасные действия всегда объясняют scope и требуют отдельного подтверждения.
-4. Потеря Telegram UI/уведомления не меняет результат торговой операции.
-5. Сложность инфраструктуры появляется только после измеримой необходимости.
+Related docs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ENGINE_TEST_STATUS_2026-08.md](docs/ENGINE_TEST_STATUS_2026-08.md), [docs/SIMPLIFICATION_ALMANAC.md](docs/SIMPLIFICATION_ALMANAC.md).

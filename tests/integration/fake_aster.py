@@ -1,10 +1,4 @@
-"""In-memory Aster V3 surface for end-to-end tests. No HTTP.
-
-Supports: balances, positions (one-way and hedge), MARKET fills at a
-configurable price, STOP_MARKET triggering on price movement, open-order
-tracking, current/history order queries, cancel_order, leverage/mode endpoints and injected
-failures (HTTP 503, timeout, -2019 margin).
-"""
+"""In-memory Aster V3 surface for end-to-end tests. No HTTP."""
 
 from __future__ import annotations
 
@@ -12,12 +6,31 @@ import asyncio
 import time
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
+from copytradeaster.aster.models import BalanceDTO, ExchangeInfo, PositionDTO
 from copytradeaster.aster.trading_api import AsterError
 from copytradeaster.domain.models import PosSide, Side, SymbolFilters
+from copytradeaster.master.projector import MasterDelta, MasterProjector
+from copytradeaster.storage.database import Database
+from copytradeaster.storage.repositories import (
+    CommandRepo,
+    CopyTradeRepo,
+    MasterEventRepo,
+    OrderLinkRepo,
+    SettingsRepo,
+    SyncBasisRepo,
+)
+from copytradeaster.trading.coordinator import Coordinator, FollowerRuntime
+from copytradeaster.trading.executor import Executor
+from tests.support.factories import make_balance_dto, make_position
 
 D = Decimal
 CONDITIONAL_TYPES = {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+_EV_A = {"s": "BTCUSDT", "c": "coid-1", "S": "BUY", "o": "MARKET", "ot": "MARKET", "q": "1"}
+_EV_B = {"p": "0", "ap": "0", "sp": "0", "x": "NEW", "X": "NEW", "i": 100, "l": "0", "z": "0"}
+_EV_C = {"L": "0", "N": "USDT", "n": "0", "R": False, "wt": "MARK_PRICE", "ps": "BOTH", "rp": "0"}
+_ORDER_EVENT_BASE: dict[str, Any] = {**_EV_A, **_EV_B, **_EV_C}
 
 
 class InjectedFailure(Exception):
@@ -45,32 +58,94 @@ class FakeOrder:
     update_seq: int = 0
 
     def touch(self, seq: int) -> None:
-        self.update_seq = seq
-        self.update_time = seq
+        self.update_seq = self.update_time = seq
 
-    def model_dump(self):
+    def model_dump(self) -> dict[str, str]:
         return {"clientOrderId": self.client_order_id}
 
 
-def btc_filters(step="0.001", tick="0.1", min_qty="0.001") -> SymbolFilters:
-    return SymbolFilters(
-        symbol="BTCUSDT",
-        tick_size=D(tick),
-        step_size=D(step),
-        min_qty=D(min_qty),
-        max_qty=D(1000),
-        market_max_qty=D(120),
-        min_notional=D(5),
+def btc_filters(step: str = "0.001", tick: str = "0.1", min_qty: str = "0.001") -> SymbolFilters:
+    return SymbolFilters("BTCUSDT", D(tick), D(step), D(min_qty), D(1000), D(120), D(5))
+
+
+def _order_ev(e_default: int, t_val: int, extra: dict[str, Any], ov: dict[str, Any]) -> dict:
+    body = {**_ORDER_EVENT_BASE, **extra, **ov}
+    return {"e": "ORDER_TRADE_UPDATE", "E": body.get("E", e_default), "T": t_val, "o": body}
+
+
+def order_trade(**o: Any) -> dict[str, Any]:
+    return _order_ev(1000, 999, {}, o)
+
+
+def stop_new(**o: Any) -> dict[str, Any]:
+    extra = {"c": "m-stop", "S": "SELL", "o": "STOP_MARKET", "ot": "STOP_MARKET"}
+    return _order_ev(1100, 1099, {**extra, "sp": "64500", "i": 101, "R": True}, o)
+
+
+def tp_new(**o: Any) -> dict[str, Any]:
+    extra = {"c": "m-tp", "S": "SELL", "o": "TAKE_PROFIT_MARKET", "ot": "TAKE_PROFIT_MARKET"}
+    return _order_ev(1100, 1099, {**extra, "sp": "70000", "i": 300, "R": True}, o)
+
+
+def build_e2e_stack(
+    db: Database,
+    exchange: Any,
+    fids: list[str],
+    *,
+    symbols: list[str] | None = None,
+    execution_mode: str = "REAL",
+    with_on_confirmed: bool = False,
+    master_client: Any = None,
+    deltas: list[MasterDelta] | None = None,
+) -> tuple[MasterProjector, Coordinator]:
+    followers = [
+        FollowerRuntime(fid, exchange, None, execution_mode=execution_mode) for fid in fids
+    ]
+    settings = SettingsRepo(db)
+    on_conf = (
+        (lambda aid, act: coordinator.on_command_confirmed(aid, act)) if with_on_confirmed else None
     )
+    executor = Executor(
+        lambda _aid: exchange,
+        CommandRepo(db),
+        OrderLinkRepo(db),
+        {},
+        settings=settings,
+        on_confirmed=on_conf,
+    )
+    coordinator = Coordinator(
+        followers=followers,
+        settings=settings,
+        executor=executor,
+        trades=CopyTradeRepo(db),
+        links=OrderLinkRepo(db),
+        filters_provider=lambda: {"BTCUSDT": btc_filters()},
+        app_flags=settings,
+        symbol_whitelist=symbols or ["BTCUSDT"],
+        fee_buffer_pct=D("0.001"),
+        working_type="MARK_PRICE",
+        basis=SyncBasisRepo(db),
+    )
+    mc = exchange if master_client is None else master_client
+
+    async def on_delta(delta: MasterDelta) -> None:
+        if deltas is not None:
+            deltas.append(delta)
+        kw = {"target_state": delta.state} if master_client is not None else {}
+        await projector.refresh_mark_prices(mc, "main", delta.changed_symbols, **kw)
+        await coordinator.on_master_delta(delta)
+
+    projector = MasterProjector(
+        MasterEventRepo(db), CopyTradeRepo(db), OrderLinkRepo(db), settings, on_delta
+    )
+    return projector, coordinator
 
 
 class FakeAster:
     def __init__(self, fill_price: Decimal | None = None) -> None:
-        fill_price = fill_price if fill_price is not None else D("65000")
-        self.fill_price = fill_price
-        self.price = fill_price
+        self.fill_price = self.price = D("65000") if fill_price is None else fill_price
         self.balances: dict[str, Decimal] = {}
-        self.positions: dict[tuple[str, str], Decimal] = {}  # (account, pos_side)->signed qty
+        self.positions: dict[tuple[str, str], Decimal] = {}
         self.entry_prices: dict[tuple[str, str], Decimal] = {}
         self.leverages: dict[str, int] = {}
         self.symbol_leverages: dict[tuple[str, str], int] = {}
@@ -81,20 +156,15 @@ class FakeAster:
         self.extra_isolated_margins: dict[tuple[str, str], Decimal] = {}
         self.unrealized_profits: dict[tuple[str, str], Decimal] = {}
         self.deduct_used_margin: bool = False
-        self.orders: dict[str, FakeOrder] = {}  # key: account|coid
+        self.orders: dict[str, FakeOrder] = {}
         self.open_order_coids: dict[str, set[str]] = {}
-        self._seq = 0
-        self._lock = asyncio.Lock()
+        self._seq, self._lock = 0, asyncio.Lock()
         self.fail_next: dict[str, str | None] = {}
-        # Values: 503/timeout/-2019 fail before acceptance; 503-after-fill
-        # applies and journals a MARKET fill, then loses the response.
         self.fail_order_types: dict[tuple[str, str], int] = {}
         self.placed_log: list[tuple[str, str]] = []
         self.canceled_log: list[tuple[str, str]] = []
         self.margin_adjust_log: list[tuple[str, str, Decimal, bool, str | None]] = []
         self.partial_market_fill_ratio: Decimal | None = None
-
-    # --- helpers ---------------------------------------------------------------
 
     def add_account(self, account_id: str, usdt: Decimal) -> None:
         self.balances[account_id] = usdt
@@ -105,9 +175,7 @@ class FakeAster:
         return f"{account_id}|{coid}"
 
     def set_price(self, price: Decimal) -> list[FakeOrder]:
-        """Moves the market; returns protective orders triggered by the move."""
-        self.price = price
-        triggered: list[FakeOrder] = []
+        self.price, triggered = price, []
         for key, order in self.orders.items():
             if order.status != "NEW" or order.type not in CONDITIONAL_TYPES:
                 continue
@@ -117,16 +185,16 @@ class FakeAster:
                 order.status = "EXPIRED"
                 self.open_order_coids.get(account, set()).discard(order.client_order_id)
                 continue
-            long_pos = qty > 0
+            hit_sell, hit_buy = (
+                qty > 0 and order.side == Side.SELL,
+                qty < 0 and order.side == Side.BUY,
+            )
             is_stop = order.type in {"STOP_MARKET", "STOP"}
             trigger = (
-                (long_pos and order.side == Side.SELL and price <= order.stop_price)
-                or (not long_pos and order.side == Side.BUY and price >= order.stop_price)
+                (hit_sell and price <= order.stop_price) or (hit_buy and price >= order.stop_price)
                 if is_stop
-                else (
-                    (long_pos and order.side == Side.SELL and price >= order.stop_price)
-                    or (not long_pos and order.side == Side.BUY and price <= order.stop_price)
-                )
+                else (hit_sell and price >= order.stop_price)
+                or (hit_buy and price <= order.stop_price)
             )
             if trigger:
                 self._fill_order(key, order, price)
@@ -138,9 +206,6 @@ class FakeAster:
         return 1 if qty > 0 else (-1 if qty < 0 else 0)
 
     def _fill_order(self, key: str, order: FakeOrder, price: Decimal) -> None:
-        """Exchange-like fill accounting: increases average-in at the last fill
-        price, reductions keep the entry, flips re-base it. The previous fake
-        averaged reductions too - mirroring (and thus hiding) the projector bug."""
         account = key.split("|", 1)[0]
         pk = (account, f"{order.symbol}:{order.position_side.value}")
         old = self.positions.get(pk, D(0))
@@ -156,15 +221,10 @@ class FakeAster:
             and (order.position_side != PosSide.BOTH or order.reduce_only or order.close_position)
         ):
             if order.position_side != PosSide.BOTH and not order.close_position:
-                # Fixed oversized HEDGE conditionals are exchange-invalid at
-                # trigger time; they do not silently flip the leg.
                 order.status = "EXPIRED"
                 return
-            signed_delta = -old
-            fill_qty = abs(old)
-        order.status = "FILLED"
-        order.executed_qty = fill_qty
-        order.avg_price = price
+            signed_delta, fill_qty = -old, abs(old)
+        order.status, order.executed_qty, order.avg_price = "FILLED", fill_qty, price
         new_qty = old + signed_delta
         if new_qty == 0:
             self.positions.pop(pk, None)
@@ -174,39 +234,40 @@ class FakeAster:
             self._expire_conditionals(account, order.symbol, order.position_side, except_=order)
             return
         if old != 0 and new_qty * old < 0:
-            self.entry_prices[pk] = price  # flip: remainder opened by this fill
+            self.entry_prices[pk] = price
             self.extra_isolated_margins.pop(pk, None)
             self.unrealized_profits.pop(pk, None)
         elif abs(new_qty) > abs(old):
             ep_old = self.entry_prices.get(pk, price)
-            total = abs(old) + abs(signed_delta)
-            self.entry_prices[pk] = (abs(old) * ep_old + abs(signed_delta) * price) / total
-        # reduction: entry price stays
+            self.entry_prices[pk] = (abs(old) * ep_old + abs(signed_delta) * price) / (
+                abs(old) + abs(signed_delta)
+            )
         self.positions[pk] = new_qty
 
     def _expire_conditionals(
         self, account_id: str, symbol: str, pos_side: PosSide, *, except_: FakeOrder
     ) -> None:
-        for key, candidate in self.orders.items():
+        prefix = f"{account_id}|"
+        for key, cand in self.orders.items():
             if (
-                candidate is not except_
-                and key.startswith(f"{account_id}|")
-                and candidate.symbol == symbol
-                and candidate.position_side == pos_side
-                and candidate.status == "NEW"
-                and candidate.type in CONDITIONAL_TYPES
+                cand is not except_
+                and key.startswith(prefix)
+                and cand.symbol == symbol
+                and cand.position_side == pos_side
+                and cand.status == "NEW"
+                and cand.type in CONDITIONAL_TYPES
             ):
-                candidate.status = "EXPIRED"
+                cand.status = "EXPIRED"
 
     def next_coid(self) -> str:
         self._seq += 1
         return f"fake-{self._seq}"
 
     def trigger_stop_fill(self, account_id: str) -> None:
-        """Force-fill this account's resting STOP_MARKET (manual stop touch)."""
+        prefix = f"{account_id}|"
         for key, order in list(self.orders.items()):
             if (
-                key.startswith(f"{account_id}|")
+                key.startswith(prefix)
                 and order.status == "NEW"
                 and order.type in {"STOP_MARKET", "STOP"}
             ):
@@ -218,46 +279,33 @@ class FakeAster:
             self.fail_next[account_id] = None
         return failure
 
-    # --- AsterClient-compatible surface -----------------------------------------
-
     async def server_time(self) -> int:
         return int(time.time() * 1000)
 
-    async def exchange_info(self, force: bool = False):
+    async def exchange_info(self, force: bool = False) -> ExchangeInfo:
         del force
-        from copytradeaster.aster.models import ExchangeInfo
-
-        symbols_payload = [
-            {
-                "symbol": "BTCUSDT",
-                "status": "TRADING",
-                "contractType": "PERPETUAL",
-                "triggerProtect": False,
-                "filters": [
-                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
-                    {
-                        "filterType": "LOT_SIZE",
-                        "minQty": "0.001",
-                        "maxQty": "1000",
-                        "stepSize": "0.001",
-                    },
-                    {
-                        "filterType": "MARKET_LOT_SIZE",
-                        "minQty": "0.001",
-                        "maxQty": "120",
-                        "stepSize": "0.001",
-                    },
-                    {"filterType": "MIN_NOTIONAL", "notional": "5"},
-                ],
-                "orderTypes": ["MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"],
-            }
+        lot = {"minQty": "0.001", "stepSize": "0.001"}
+        filters = [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+            {"filterType": "LOT_SIZE", "maxQty": "1000", **lot},
+            {"filterType": "MARKET_LOT_SIZE", "maxQty": "120", **lot},
+            {"filterType": "MIN_NOTIONAL", "notional": "5"},
         ]
-        for sym, flt in self.extra_symbols.items():
-            if sym == "BTCUSDT":
+        sym = {
+            "symbol": "BTCUSDT",
+            "status": "TRADING",
+            "contractType": "PERPETUAL",
+            "triggerProtect": False,
+            "filters": filters,
+            "orderTypes": ["MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"],
+        }
+        symbols_payload = [sym]
+        for extra_sym, flt in self.extra_symbols.items():
+            if extra_sym == "BTCUSDT":
                 continue
             symbols_payload.append(
                 {
-                    "symbol": sym,
+                    "symbol": extra_sym,
                     "status": "TRADING",
                     "contractType": "PERPETUAL",
                     "triggerProtect": False,
@@ -301,115 +349,89 @@ class FakeAster:
                     used += abs(qty) * entry / D(max(lev, 1))
         return used
 
-    async def balance(self, account_id: str):
-        from copytradeaster.aster.models import BalanceDTO
-
-        bal = self.balances.get(account_id, D(1000))
-        available = max(D(0), bal - self._used_margin(account_id))
+    async def balance(self, account_id: str) -> list[BalanceDTO]:
+        bal_dec = self.balances.get(account_id, D(1000))
+        avail_dec = max(D(0), bal_dec - self._used_margin(account_id))
+        bal, avail = str(bal_dec), str(avail_dec)
         return [
-            BalanceDTO(
-                asset="USDT",
-                balance=bal,
-                crossWalletBalance=bal,
-                crossUnPnl=D(0),
-                availableBalance=available,
-                maxWithdrawAmount=available,
+            make_balance_dto(
+                balance=bal, crossWalletBalance=bal, availableBalance=avail, maxWithdrawAmount=avail
             )
         ]
 
-    async def position_risk(self, account_id: str, symbol: str | None = None):
-        from copytradeaster.aster.models import PositionDTO
-
-        out = []
+    async def position_risk(self, account_id: str, symbol: str | None = None) -> list[PositionDTO]:
+        out: list[PositionDTO] = []
         present_symbols: set[str] = set()
         for (account, side_key), qty in self.positions.items():
             if account != account_id or qty == 0:
                 continue
-            sym = side_key.rsplit(":", 1)[0]
-            ps = PosSide(side_key.rsplit(":", 1)[1])
+            sym, ps_raw = side_key.rsplit(":", 1)
             if symbol is not None and sym != symbol:
                 continue
             present_symbols.add(sym)
             sym_price = self.symbol_prices.get(sym, self.price)
             entry = self.entry_prices.get((account, side_key), sym_price)
-            leverage = (
-                self.symbol_leverages.get((account, sym), self.leverages.get(account, 20)) or 20
-            )
-            margin_type = self.margin_types.get((account_id, sym), "cross")
-            # Realistic cross liquidation: entry*(1 -/+ 1/leverage) by side.
-            # A hardcoded placeholder (e.g. 100) trips the PM-B7
-            # liquidation-vs-stop safety net on every leg; the fake must not
-            # lie about geometry the engine is required to respect.
+            lev = self.symbol_leverages.get((account, sym), self.leverages.get(account, 20)) or 20
+            mt = self.margin_types.get((account_id, sym), "cross")
             side_sign = D(1) if qty > 0 else D(-1)
             extra_iso = self.extra_isolated_margins.get((account, side_key), D(0))
             un_pnl = self.unrealized_profits.get((account, side_key), D(0))
-            iso_wallet = (
-                abs(qty) * entry / D(leverage) + extra_iso
-                if margin_type.upper() == "ISOLATED"
-                else D(0)
-            )
-            iso_margin = iso_wallet + un_pnl if margin_type.upper() == "ISOLATED" else D(0)
-            if margin_type.upper() == "ISOLATED" and iso_wallet > 0:
+            iso_wallet = abs(qty) * entry / D(lev) + extra_iso if mt.upper() == "ISOLATED" else D(0)
+            iso_margin = iso_wallet + un_pnl if mt.upper() == "ISOLATED" else D(0)
+            if mt.upper() == "ISOLATED" and iso_wallet > 0:
                 liq = (entry - side_sign * (iso_wallet / abs(qty))).quantize(D("0.1"))
             else:
-                liq = (entry * (D(1) - side_sign / D(leverage))).quantize(D("0.1"))
-            out.append(
-                PositionDTO(
-                    symbol=sym,
-                    positionAmt=qty,
-                    entryPrice=entry,
-                    markPrice=sym_price,
-                    leverage=leverage,
-                    liquidationPrice=liq if liq > 0 else D(0),
-                    marginType=margin_type,
-                    isolatedMargin=iso_margin,
-                    isolatedWallet=iso_wallet,
-                    positionSide=ps,
-                    unRealizedProfit=un_pnl,
-                )
+                liq = (entry * (D(1) - side_sign / D(lev))).quantize(D("0.1"))
+            row = make_position(
+                sym,
+                qty,
+                entry_price=entry,
+                mark_price=sym_price,
+                leverage=lev,
+                liquidation_price=liq if liq > 0 else D(0),
+                margin_type=mt,
+                position_side=ps_raw,
+                unrealized_profit=un_pnl,
             )
+            row.isolated_margin = iso_margin
+            row.isolated_wallet = iso_wallet
+            out.append(row)
         flat_candidates = {"BTCUSDT"}
-        for acct, sym in self.margin_types:
+        for acct, s in self.margin_types:
             if acct == account_id:
-                flat_candidates.add(sym)
-        for acct, sym in self.symbol_leverages:
+                flat_candidates.add(s)
+        for acct, s in self.symbol_leverages:
             if acct == account_id:
-                flat_candidates.add(sym)
+                flat_candidates.add(s)
         for flat_sym in sorted(flat_candidates):
-            if symbol is not None and flat_sym != symbol:
+            if (symbol is not None and flat_sym != symbol) or flat_sym in present_symbols:
                 continue
-            if flat_sym in present_symbols:
-                continue
-            out.append(
-                PositionDTO(
-                    symbol=flat_sym,
-                    positionAmt=D(0),
-                    entryPrice=D(0),
-                    markPrice=self.symbol_prices.get(flat_sym, self.price),
-                    leverage=self.symbol_leverages.get(
-                        (account_id, flat_sym), self.leverages.get(account_id, 20)
-                    ),
-                    liquidationPrice=D(0),
-                    marginType=self.margin_types.get((account_id, flat_sym), "cross"),
-                    isolatedMargin=D(0),
-                    isolatedWallet=D(0),
-                    positionSide=PosSide.BOTH,
-                    unRealizedProfit=D(0),
-                )
+            flat = make_position(
+                flat_sym,
+                "0",
+                mark_price=self.symbol_prices.get(flat_sym, self.price),
+                leverage=self.symbol_leverages.get(
+                    (account_id, flat_sym), self.leverages.get(account_id, 20)
+                ),
+                margin_type=self.margin_types.get((account_id, flat_sym), "cross"),
             )
+            flat.isolated_margin = D(0)
+            flat.isolated_wallet = D(0)
+            out.append(flat)
         return out
 
-    async def open_orders(self, account_id: str, symbol: str | None = None):
-        out = []
-        for key, order in self.orders.items():
-            if not key.startswith(f"{account_id}|"):
-                continue
-            if order.status != "NEW":
-                continue
-            if symbol is not None and order.symbol != symbol:
-                continue
-            out.append(order)
-        return sorted(out, key=lambda o: o.update_seq)
+    async def open_orders(self, account_id: str, symbol: str | None = None) -> list[FakeOrder]:
+        prefix = f"{account_id}|"
+        return sorted(
+            [
+                o
+                for k, o in self.orders.items()
+                if k.startswith(prefix)
+                and o.status == "NEW"
+                and (symbol is None or o.symbol == symbol)
+            ],
+            key=lambda o: o.update_seq,
+        )
 
     async def query_order(
         self,
@@ -418,31 +440,31 @@ class FakeAster:
         *,
         orig_client_order_id: str | None = None,
         order_id: int | None = None,
-    ):
-        del symbol
-        if orig_client_order_id is None:
-            return None
-        return self.orders.get(self._k(account_id, orig_client_order_id))
+    ) -> FakeOrder | None:
+        del symbol, order_id
+        return (
+            None
+            if orig_client_order_id is None
+            else self.orders.get(self._k(account_id, orig_client_order_id))
+        )
 
-    async def all_orders(self, account_id: str, symbol: str, *, limit: int = 1000):
-        orders = [
-            order
-            for key, order in self.orders.items()
-            if key.startswith(f"{account_id}|") and order.symbol == symbol
-        ]
-        return sorted(orders, key=lambda order: order.update_seq, reverse=True)[:limit]
+    async def all_orders(
+        self, account_id: str, symbol: str, *, limit: int = 1000
+    ) -> list[FakeOrder]:
+        prefix = f"{account_id}|"
+        rows = [o for k, o in self.orders.items() if k.startswith(prefix) and o.symbol == symbol]
+        return sorted(rows, key=lambda o: o.update_seq, reverse=True)[:limit]
 
-    async def query_order_history(self, account_id: str, symbol: str, *, orig_client_order_id: str):
+    async def query_order_history(
+        self, account_id: str, symbol: str, *, orig_client_order_id: str
+    ) -> FakeOrder | None:
         order = self.orders.get(self._k(account_id, orig_client_order_id))
-        if order is None or order.symbol != symbol:
-            return None
-        return order
+        return order if order is not None and order.symbol == symbol else None
 
-    async def place_order(self, account_id: str, req):
-        failure_key = (account_id, req.type)
-        remaining = self.fail_order_types.get(failure_key, 0)
-        if remaining > 0:
-            self.fail_order_types[failure_key] = remaining - 1
+    async def place_order(self, account_id: str, req: Any) -> FakeOrder:
+        fkey = (account_id, req.type)
+        if (remaining := self.fail_order_types.get(fkey, 0)) > 0:
+            self.fail_order_types[fkey] = remaining - 1
             raise AsterError(-2019, f"injected {req.type} failure")
         failure = self._consume_failure(account_id)
         if failure == "timeout":
@@ -451,7 +473,6 @@ class FakeAster:
             raise AsterError(-1000, "Unknown error, please check your request.", http_status=503)
         if failure == "-2019":
             raise AsterError(-2019, "Margin is insufficient.")
-
         if req.close_position and (
             req.type not in {"STOP_MARKET", "TAKE_PROFIT_MARKET"}
             or req.quantity is not None
@@ -468,17 +489,14 @@ class FakeAster:
             and (req.quantity is None or req.quantity <= 0)
         ):
             raise AsterError(-1102, "quantity is mandatory for fixed conditional")
-
         self._seq += 1
         order = FakeOrder(
-            symbol=req.symbol,
-            side=req.side,
-            type=req.type,
-            orig_qty=req.quantity or D(0),
-            price=req.price or D(0),
-            stop_price=req.stop_price or D(0),
-            # Live Aster reports reduceOnly=true for accepted closePosition
-            # conditionals even though the request correctly omits the field.
+            req.symbol,
+            req.side,
+            req.type,
+            req.quantity or D(0),
+            req.price or D(0),
+            req.stop_price or D(0),
             reduce_only=req.reduce_only or req.close_position or req.type in CONDITIONAL_TYPES,
             close_position=req.close_position,
             position_side=req.position_side,
@@ -487,42 +505,33 @@ class FakeAster:
             order_id=self._seq,
             update_seq=self._seq,
         )
+        key = self._k(account_id, req.new_client_order_id)
         if req.type == "MARKET":
             pk = (account_id, f"{req.symbol}:{req.position_side.value}")
             old = self.positions.get(pk, D(0))
             signed = order.orig_qty if order.side == Side.BUY else -order.orig_qty
-            opens_hedge = (
-                req.position_side == PosSide.LONG
-                and req.side == Side.BUY
-                or req.position_side == PosSide.SHORT
-                and req.side == Side.SELL
-            )
-            if req.position_side != PosSide.BOTH:
-                if not opens_hedge and (old == 0 or old * signed >= 0 or abs(signed) > abs(old)):
-                    raise AsterError(-2022, "ReduceOnly Order is rejected.")
-            elif (
-                req.reduce_only
-                and (old == 0 or old * signed >= 0 or abs(signed) > abs(old))
+            opens_hedge = (req.position_side, req.side) in {
+                (PosSide.LONG, Side.BUY),
+                (PosSide.SHORT, Side.SELL),
+            }
+            bad_red = old == 0 or old * signed >= 0 or abs(signed) > abs(old)
+            if (
+                (req.position_side != PosSide.BOTH or req.reduce_only)
                 and not opens_hedge
+                and bad_red
             ):
                 raise AsterError(-2022, "ReduceOnly Order is rejected.")
             if self.partial_market_fill_ratio is not None:
-                ratio = min(max(self.partial_market_fill_ratio, D(0)), D(1))
-                order.orig_qty *= ratio
+                order.orig_qty *= min(max(self.partial_market_fill_ratio, D(0)), D(1))
             fill_px = self.symbol_prices.get(req.symbol, self.fill_price)
-            self._fill_order(self._k(account_id, req.new_client_order_id), order, fill_px)
+            self._fill_order(key, order, fill_px)
             order.status = "FILLED"
-            self.orders[self._k(account_id, req.new_client_order_id)] = order
+            self.orders[key] = order
             self.placed_log.append((account_id, req.new_client_order_id))
             if failure == "503-after-fill":
-                raise AsterError(
-                    -1000,
-                    "Unknown error after accepted MARKET.",
-                    http_status=503,
-                )
+                raise AsterError(-1000, "Unknown error after accepted MARKET.", http_status=503)
             return order
-        # conditional: rest as NEW until price touches it
-        self.orders[self._k(account_id, req.new_client_order_id)] = order
+        self.orders[key] = order
         self.placed_log.append((account_id, req.new_client_order_id))
         return order
 
@@ -533,9 +542,9 @@ class FakeAster:
         *,
         orig_client_order_id: str | None = None,
         order_id: int | None = None,
-    ):
-        key = self._k(account_id, orig_client_order_id or "")
-        order = self.orders.get(key)
+    ) -> FakeOrder:
+        del symbol, order_id
+        order = self.orders.get(self._k(account_id, orig_client_order_id or ""))
         if order is None or order.status != "NEW":
             raise AsterError(-2011, "Unknown order sent.")
         order.status = "CANCELED"
@@ -561,8 +570,8 @@ class FakeAster:
 
     async def set_margin_type(self, account_id: str, symbol: str, margin_type: str) -> None:
         if any(
-            account == account_id and side_key.startswith(f"{symbol}:") and qty != 0
-            for (account, side_key), qty in self.positions.items()
+            acc == account_id and sk.startswith(f"{symbol}:") and qty != 0
+            for (acc, sk), qty in self.positions.items()
         ):
             raise AsterError(-4048, "position exists")
         self.margin_types[(account_id, symbol)] = margin_type
@@ -588,8 +597,7 @@ class FakeAster:
         if not amt.is_finite() or amt <= 0:
             raise AsterError(-1102, "amount must be positive")
         if position_side is None:
-            ps = PosSide.BOTH
-            ps_str: str | None = None
+            ps, ps_str = PosSide.BOTH, None
         elif isinstance(position_side, PosSide):
             ps = position_side
             ps_str = ps.value if ps != PosSide.BOTH else None

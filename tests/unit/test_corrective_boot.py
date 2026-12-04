@@ -8,8 +8,7 @@ import httpx
 import pytest
 
 from copytradeaster.app import App
-from copytradeaster.config import Settings
-from tests.conftest import pytest_collection_modifyitems
+from tests.conftest import make_settings, pytest_collection_modifyitems
 
 
 def test_all_testnet_paths_are_marked_and_skipped_without_optin(monkeypatch):
@@ -19,14 +18,12 @@ def test_all_testnet_paths_are_marked_and_skipped_without_optin(monkeypatch):
         path=Path(__file__).parents[1] / "testnet" / "new_unmarked.py", add_marker=marks.append
     )
     pytest_collection_modifyitems([item])
-    assert {mark.name for mark in marks} == {"testnet", "skip"}
+    assert {m.name for m in marks} == {"testnet", "skip"}
 
 
 def test_mixed_profile_rejected_before_app_construction():
     with pytest.raises(ValueError, match="trading chain"):
-        Settings(
-            _env_file=None,
-            encryption_key="ab" * 32,
+        make_settings(
             rest_base_url="https://fapi.asterdex.com",
             ws_user_base="wss://fstream.asterdex.com/ws",
             allow_mainnet=True,
@@ -36,19 +33,16 @@ def test_mixed_profile_rejected_before_app_construction():
 
 
 async def test_mainnet_identity_and_boot_preflight_are_real_wiring(tmp_path):
-    cfg = Settings(
-        _env_file=None,
-        encryption_key="ab" * 32,
-        db_path=tmp_path / "app.db",
-        log_path=tmp_path / "app.log",
+    cfg = make_settings(
+        tmp_path,
+        name="app",
         rest_base_url="https://fapi.asterdex.com",
         ws_user_base="wss://fstream.asterdex.com/ws",
         allow_mainnet=True,
         testnet_ip_whitelist_override=False,
         trading_chain_id=1666,
     )
-    app = App(cfg)
-    calls = []
+    app, calls = App(cfg), []
 
     def handler(request):
         calls.append((request.method, request.url.path))
@@ -73,7 +67,6 @@ async def test_mainnet_identity_and_boot_preflight_are_real_wiring(tmp_path):
         with pytest.raises(RuntimeError, match="mainnet preflight main"):
             await app.start()
         assert not app._ready and not app._entry_admission_ready
-        assert ("GET", "/fapi/v3/agent") in calls
-        assert all(method == "GET" for method, _ in calls)
+        assert ("GET", "/fapi/v3/agent") in calls and all(m == "GET" for m, _ in calls)
     finally:
         await app.stop()

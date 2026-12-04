@@ -7,10 +7,8 @@ from typing import Any
 
 import pytest
 from aiogram import Bot
-from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.types import Message, WebhookInfo
 
 from copytradeaster.application.models import (
     AsterState,
@@ -26,91 +24,58 @@ from copytradeaster.application.models import (
     UserContext,
     UserRole,
 )
-from copytradeaster.config import Settings
 from copytradeaster.telegram.menu import MenuAction, MenuCallback
 from copytradeaster.telegram.middleware import BoundedTaskTracker
 from copytradeaster.telegram.runtime import create_dispatcher
+from tests.conftest import make_settings
+from tests.support import StubSession
 
 
-class ScaleBotSession(BaseSession):
-    """Real BaseSession double that preserves sent/edit/answer ownership facts."""
-
+class ScaleBotSession(StubSession):
     def __init__(self, *, expected_busy: int | None = None) -> None:
         super().__init__()
-        self.calls: list[Any] = []
-        self.messages: dict[int, str] = {}
-        self.next_message_id = 100
-        self.close_count = 0
         self.sent_by_chat: dict[int, list[int]] = {}
         self.text_by_message: dict[int, str] = {}
         self.answers: list[str] = []
-        self.busy_count = 0
-        self._expected_busy = expected_busy
-        self.busy_reached = asyncio.Event()
+        self.busy_count, self._expected_busy, self.busy_reached = 0, expected_busy, asyncio.Event()
 
     async def make_request(self, bot: Bot, method: Any, timeout: int | None = None) -> Any:
-        del timeout
-        self.calls.append(method)
         name = type(method).__name__
+        if name == "EditMessageText" and method.message_id is None:
+            raise TelegramBadRequest(method=method, message="message id is required")
+        result = await super().make_request(bot, method, timeout)
         if name == "SendMessage":
-            self.next_message_id += 1
-            message_id = self.next_message_id
-            self.messages[message_id] = method.text
-            result = Message.model_validate(
-                {
-                    "message_id": message_id,
-                    "date": 0,
-                    "chat": {"id": method.chat_id, "type": "private"},
-                    "text": method.text,
-                    "reply_markup": method.reply_markup,
-                },
-                context={"bot": bot},
-            )
-            self.sent_by_chat.setdefault(method.chat_id, []).append(message_id)
-            self.text_by_message[message_id] = method.text
+            mid = result.message_id
+            self.sent_by_chat.setdefault(method.chat_id, []).append(mid)
+            self.text_by_message[mid] = method.text
             if method.text == "Сервис занят, повторите чуть позже.":
                 self.busy_count += 1
                 if self._expected_busy is not None and self.busy_count >= self._expected_busy:
                     self.busy_reached.set()
         elif name == "EditMessageText":
-            if method.message_id is None:
-                raise TelegramBadRequest(method=method, message="message id is required")
-            self.messages[method.message_id] = method.text
             self.text_by_message[method.message_id] = method.text
-            result = Message.model_validate(
-                {
-                    "message_id": method.message_id,
-                    "date": 0,
-                    "chat": {"id": method.chat_id or 42, "type": "private"},
-                    "text": method.text,
-                    "reply_markup": method.reply_markup,
-                },
-                context={"bot": bot},
-            )
         elif name == "AnswerCallbackQuery":
             self.answers.append(method.callback_query_id)
-            result = True
-        elif name == "GetWebhookInfo":
-            result = WebhookInfo(
-                url="",
-                has_custom_certificate=False,
-                pending_update_count=0,
-            )
-        else:
-            result = True
         return result
 
-    async def close(self) -> None:
-        self.close_count += 1
 
-    async def stream_content(self, *args: Any, **kwargs: Any):
-        del args, kwargs
-        yield b""
+class _Gate:
+    def __init__(self, target: int | None) -> None:
+        self.target, self.active, self.peak = target, 0, 0
+        self.started, self.release = asyncio.Event(), asyncio.Event()
+
+    async def enter(self) -> None:
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        if self.target is not None and self.active >= self.target:
+            self.started.set()
+        await (asyncio.sleep(0) if self.target is None else self.release.wait())
+
+    def leave(self) -> None:
+        self.active -= 1
 
 
 class ScaleApplication:
-    """Per-user application double with real async interleaving points."""
-
     def __init__(
         self,
         user_ids: set[int],
@@ -119,238 +84,184 @@ class ScaleApplication:
         status_gate: int | None = None,
     ) -> None:
         self.user_ids = user_ids
-        self.copy_states = {user_id: CopyState.ACTIVE for user_id in user_ids}
+        self.copy_states = {uid: CopyState.ACTIVE for uid in user_ids}
         self.authorized: list[int] = []
         self.dashboard_calls: list[int] = []
         self.status_calls: list[int] = []
         self.confirmation_calls: list[int] = []
         self.confirmed: list[tuple[int, str | None]] = []
         self.wrong_confirmation_binding = False
-        self.dashboard_gate = dashboard_gate
-        self.dashboard_started = asyncio.Event()
-        self.release_dashboard = asyncio.Event()
-        self._dashboard_active = 0
-        self.peak_dashboard_active = 0
-        self.status_gate = status_gate
-        self.status_started = asyncio.Event()
-        self.release_status = asyncio.Event()
-        self._status_active = 0
-        self.peak_status_active = 0
+        self._dash_gate, self._status_gate = _Gate(dashboard_gate), _Gate(status_gate)
 
-    async def authorize(self, user_id: int, chat_id: int, chat_type: str) -> UserContext:
+    async def authorize(self, uid: int, cid: int, chat_type: str) -> UserContext:
         await asyncio.sleep(0)
-        self.authorized.append(user_id)
+        self.authorized.append(uid)
         return UserContext(
-            user_id=user_id,
-            chat_id=chat_id,
-            role=UserRole.USER,
-            allowed=user_id in self.user_ids and chat_type == "private",
+            uid, cid, UserRole.USER, allowed=uid in self.user_ids and chat_type == "private"
         )
 
-    async def dashboard(self, user_id: int) -> DashboardDTO:
-        self.dashboard_calls.append(user_id)
-        self._dashboard_active += 1
-        self.peak_dashboard_active = max(self.peak_dashboard_active, self._dashboard_active)
-        if self.dashboard_gate is not None and self._dashboard_active >= self.dashboard_gate:
-            self.dashboard_started.set()
+    async def dashboard(self, uid: int) -> DashboardDTO:
+        self.dashboard_calls.append(uid)
         try:
-            if self.dashboard_gate is None:
-                await asyncio.sleep(0)
-            else:
-                await self.release_dashboard.wait()
+            await self._dash_gate.enter()
             return DashboardDTO(
-                copy_state=self.copy_states[user_id],
+                copy_state=self.copy_states[uid],
                 system_state=SystemState.READY,
-                account_id=f"acct-{user_id}",
-                account_masked=f"acct-{user_id}",
-                signer_masked=f"signer-{user_id}",
+                account_id=f"acct-{uid}",
+                account_masked=f"acct-{uid}",
+                signer_masked=f"signer-{uid}",
                 risk_percent=Decimal("0.01"),
                 max_leverage=3,
                 open_positions=0,
             )
         finally:
-            self._dashboard_active -= 1
+            self._dash_gate.leave()
 
     async def begin_confirmation(
-        self,
-        user_id: int,
-        action: ConfirmationAction,
-        account_id: str | None = None,
+        self, uid: int, action: ConfirmationAction, account_id: str | None = None
     ) -> Confirmation:
         await asyncio.sleep(0)
-        self.confirmation_calls.append(user_id)
+        self.confirmation_calls.append(uid)
         return Confirmation(
-            token=f"confirm-{user_id}",
-            action=action,
-            account_id=account_id or f"acct-{user_id}",
-            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+            f"confirm-{uid}",
+            action,
+            account_id or f"acct-{uid}",
+            datetime.now(UTC) + timedelta(minutes=1),
         )
 
-    async def status(self, user_id: int, refresh: bool = False) -> StatusDTO:
+    async def status(self, uid: int, refresh: bool = False) -> StatusDTO:
         del refresh
-        self.status_calls.append(user_id)
-        self._status_active += 1
-        self.peak_status_active = max(self.peak_status_active, self._status_active)
-        if self.status_gate is not None and self._status_active >= self.status_gate:
-            self.status_started.set()
+        self.status_calls.append(uid)
         try:
-            if self.status_gate is None:
-                await asyncio.sleep(0)
-            else:
-                await self.release_status.wait()
+            await self._status_gate.enter()
             return StatusDTO(
                 state=StatusState.READY,
                 system_state=SystemState.READY,
-                copy_state=self.copy_states[user_id],
+                copy_state=self.copy_states[uid],
                 aster_state=AsterState.OK,
                 permissions_state=PermissionsState.VALID,
-                account_masked=f"acct-{user_id}",
+                account_masked=f"acct-{uid}",
                 reason=StatusReason.NONE,
                 remediation=None,
             )
         finally:
-            self._status_active -= 1
+            self._status_gate.leave()
 
-    async def confirm_action(self, user_id: int, confirmation: Confirmation) -> DashboardDTO:
+    async def confirm_action(self, uid: int, confirmation: Confirmation) -> DashboardDTO:
         await asyncio.sleep(0)
-        if confirmation.account_id != f"acct-{user_id}":
+        if confirmation.account_id != f"acct-{uid}":
             self.wrong_confirmation_binding = True
-        self.confirmed.append((user_id, confirmation.account_id))
-        self.copy_states[user_id] = CopyState.PAUSED
-        return await self.dashboard(user_id)
+        self.confirmed.append((uid, confirmation.account_id))
+        self.copy_states[uid] = CopyState.PAUSED
+        return await self.dashboard(uid)
 
 
-def _settings(*, limit: int) -> Settings:
-    return Settings(
-        _env_file=None,
-        encryption_key="ab" * 32,
-        telegram_bot_token="123456:dummy",
-        telegram_tasks_concurrency_limit=limit,
-    )
+def _chat_id(uid: int) -> int:
+    return 100_000 + uid
 
 
-def _chat_id(user_id: int) -> int:
-    return 100_000 + user_id
-
-
-def _message_update(update_id: int, user_id: int, text: str) -> dict[str, Any]:
-    chat_id = _chat_id(user_id)
+def _msg(update_id: int, uid: int, text: str) -> dict[str, Any]:
     return {
         "update_id": update_id,
         "message": {
             "message_id": update_id,
             "date": 0,
-            "chat": {"id": chat_id, "type": "private"},
-            "from": {"id": user_id, "is_bot": False, "first_name": f"User {user_id}"},
+            "chat": {"id": _chat_id(uid), "type": "private"},
+            "from": {"id": uid, "is_bot": False, "first_name": f"User {uid}"},
             "text": text,
         },
     }
 
 
-def _callback_update(
-    update_id: int,
-    user_id: int,
-    message_id: int,
-    data: str,
-) -> dict[str, Any]:
+def _cb(update_id: int, uid: int, msg_id: int, data: str) -> dict[str, Any]:
     return {
         "update_id": update_id,
         "callback_query": {
             "id": f"query-{update_id}",
-            "from": {"id": user_id, "is_bot": False, "first_name": f"User {user_id}"},
+            "from": {"id": uid, "is_bot": False, "first_name": f"User {uid}"},
             "message": {
-                "message_id": message_id,
+                "message_id": msg_id,
                 "date": 0,
-                "chat": {"id": _chat_id(user_id), "type": "private"},
+                "chat": {"id": _chat_id(uid), "type": "private"},
                 "from": {"id": 999, "is_bot": True, "first_name": "Bot"},
                 "text": "Aster Copy",
             },
-            "chat_instance": f"chat-{user_id}",
+            "chat_instance": f"chat-{uid}",
             "data": data,
         },
     }
 
 
-def _storage_key(bot: Bot, user_id: int) -> StorageKey:
-    return StorageKey(bot_id=bot.id, chat_id=_chat_id(user_id), user_id=user_id)
+def _skey(bot: Bot, uid: int) -> StorageKey:
+    return StorageKey(bot_id=bot.id, chat_id=_chat_id(uid), user_id=uid)
+
+
+def _make_scale(
+    user_ids: set[int], *, limit: int = 64, expected_busy: int | None = None, **gates: int | None
+):
+    app = ScaleApplication(user_ids, **gates)
+    sess = ScaleBotSession(expected_busy=expected_busy)
+    bot, tracker = Bot("123456:dummy", session=sess), BoundedTaskTracker(limit=limit)
+    cfg = make_settings(telegram_tasks_concurrency_limit=limit)
+    return app, sess, bot, tracker, create_dispatcher(cfg, app, task_tracker=tracker)
 
 
 @pytest.mark.asyncio
 async def test_thirty_users_have_isolated_menu_fsm_confirmations_and_effects() -> None:
     user_ids = set(range(1_000, 1_030))
-    application = ScaleApplication(user_ids)
-    session = ScaleBotSession()
-    bot = Bot("123456:dummy", session=session)
-    tracker = BoundedTaskTracker(limit=64)
-    dispatcher = create_dispatcher(
-        _settings(limit=64),
-        application,
-        task_tracker=tracker,
-    )
+    app, sess, bot, tracker, dp = _make_scale(user_ids)
 
     await asyncio.gather(
+        *(dp.feed_raw_update(bot, _msg(10_000 + u, u, "/start")) for u in user_ids)
+    )
+    assert app._dash_gate.peak > 1
+    anchors = {u: sess.sent_by_chat[_chat_id(u)][0] for u in user_ids}
+
+    disc_data = MenuCallback(action=MenuAction.DISCONNECT, revision=0).pack()
+    await asyncio.gather(
+        *(dp.feed_raw_update(bot, _cb(20_000 + u, u, anchors[u], disc_data)) for u in user_ids)
+    )
+    await asyncio.gather(
         *(
-            dispatcher.feed_raw_update(bot, _message_update(10_000 + user_id, user_id, "/start"))
-            for user_id in user_ids
+            dp.feed_raw_update(
+                bot,
+                _cb(
+                    30_000 + u,
+                    u,
+                    anchors[u],
+                    MenuCallback(
+                        action=MenuAction.CONFIRM,
+                        key=ConfirmationAction.DISCONNECT.value,
+                        revision=1,
+                        token=f"confirm-{u}",
+                    ).pack(),
+                ),
+            )
+            for u in user_ids
         )
     )
-    assert application.peak_dashboard_active > 1
-    anchors = {user_id: session.sent_by_chat[_chat_id(user_id)][0] for user_id in user_ids}
 
-    request_updates = [
-        _callback_update(
-            20_000 + user_id,
-            user_id,
-            anchors[user_id],
-            MenuCallback(action=MenuAction.DISCONNECT, revision=0).pack(),
-        )
-        for user_id in user_ids
-    ]
-    await asyncio.gather(*(dispatcher.feed_raw_update(bot, update) for update in request_updates))
-
-    confirm_updates = [
-        _callback_update(
-            30_000 + user_id,
-            user_id,
-            anchors[user_id],
-            MenuCallback(
-                action=MenuAction.CONFIRM,
-                key=ConfirmationAction.DISCONNECT.value,
-                revision=1,
-                token=f"confirm-{user_id}",
-            ).pack(),
-        )
-        for user_id in user_ids
-    ]
-    await asyncio.gather(*(dispatcher.feed_raw_update(bot, update) for update in confirm_updates))
-
-    expected_answer_ids = {f"query-{20_000 + user_id}" for user_id in user_ids} | {
-        f"query-{30_000 + user_id}" for user_id in user_ids
+    expected_answers = {f"query-{20_000 + u}" for u in user_ids} | {
+        f"query-{30_000 + u}" for u in user_ids
     }
-    assert set(session.answers) == expected_answer_ids
-    assert len(session.answers) == len(expected_answer_ids)
-    assert len(application.confirmed) == len(user_ids)
-    assert set(application.confirmed) == {(user_id, f"acct-{user_id}") for user_id in user_ids}
-    assert not application.wrong_confirmation_binding
-    assert {user_id: application.dashboard_calls.count(user_id) for user_id in user_ids} == {
-        user_id: 3 for user_id in user_ids
-    }
-    assert set(application.confirmation_calls) == user_ids
+    assert set(sess.answers) == expected_answers and len(sess.answers) == len(expected_answers)
+    assert len(app.confirmed) == len(user_ids)
+    assert set(app.confirmed) == {(u, f"acct-{u}") for u in user_ids}
+    assert not app.wrong_confirmation_binding
+    assert {u: app.dashboard_calls.count(u) for u in user_ids} == dict.fromkeys(user_ids, 3)
+    assert set(app.confirmation_calls) == user_ids
 
-    menu = dispatcher.workflow_data["menu"]
-    for user_id in user_ids:
-        anchor = anchors[user_id]
-        session_state = await menu.sessions.get(user_id, _chat_id(user_id), anchor)
-        assert session_state is not None
-        assert session_state.user_id == user_id
-        assert session_state.chat_id == _chat_id(user_id)
-        assert session_state.message_id == anchor
-        assert session_state.revision == 2
-        assert f"Счёт: acct-{user_id}" in session.text_by_message[anchor]
-        assert await dispatcher.storage.get_state(_storage_key(bot, user_id)) is None
-        assert await dispatcher.storage.get_data(_storage_key(bot, user_id)) == {}
+    menu = dp.workflow_data["menu"]
+    for u in user_ids:
+        anchor = anchors[u]
+        st = await menu.sessions.get(u, _chat_id(u), anchor)
+        assert st is not None
+        assert (st.user_id, st.chat_id, st.message_id, st.revision) == (u, _chat_id(u), anchor, 2)
+        assert f"Счёт: acct-{u}" in sess.text_by_message[anchor]
+        assert await dp.storage.get_state(_skey(bot, u)) is None
+        assert await dp.storage.get_data(_skey(bot, u)) == {}
 
-    confirmations = dispatcher.workflow_data["confirmations"]
+    confirmations = dp.workflow_data["confirmations"]
     await confirmations.purge()
     assert confirmations._items == {}
     assert tracker.active_count == 0
@@ -358,146 +269,94 @@ async def test_thirty_users_have_isolated_menu_fsm_confirmations_and_effects() -
 
 @pytest.mark.asyncio
 async def test_thirty_users_route_fresh_inline_actions_while_handlers_are_in_flight() -> None:
-    """Exercise real dispatcher ingress with one live callback per private user."""
     user_ids = set(range(1_100, 1_130))
-    application = ScaleApplication(
-        user_ids,
-        dashboard_gate=len(user_ids),
-        status_gate=len(user_ids),
+    app, sess, bot, tracker, dp = _make_scale(
+        user_ids, dashboard_gate=len(user_ids), status_gate=len(user_ids)
     )
-    session = ScaleBotSession()
-    bot = Bot("123456:dummy", session=session)
-    tracker = BoundedTaskTracker(limit=64)
-    dispatcher = create_dispatcher(_settings(limit=64), application, task_tracker=tracker)
+    status_data = MenuCallback(action=MenuAction.STATUS, revision=0).pack()
 
-    async def open_then_route(user_id: int) -> None:
-        await dispatcher.feed_raw_update(
-            bot,
-            _message_update(50_000 + user_id, user_id, "/start"),
-        )
-        anchor = session.sent_by_chat[_chat_id(user_id)][0]
-        await dispatcher.feed_raw_update(
-            bot,
-            _callback_update(
-                60_000 + user_id,
-                user_id,
-                anchor,
-                MenuCallback(action=MenuAction.STATUS, revision=0).pack(),
-            ),
-        )
+    async def open_then_route(uid: int) -> None:
+        await dp.feed_raw_update(bot, _msg(50_000 + uid, uid, "/start"))
+        anchor = sess.sent_by_chat[_chat_id(uid)][0]
+        await dp.feed_raw_update(bot, _cb(60_000 + uid, uid, anchor, status_data))
 
-    action_tasks = [asyncio.create_task(open_then_route(user_id)) for user_id in user_ids]
-
-    await asyncio.wait_for(application.dashboard_started.wait(), timeout=1)
-    assert application.peak_dashboard_active == len(user_ids)
-    application.release_dashboard.set()
-    await asyncio.wait_for(application.status_started.wait(), timeout=1)
-    assert application.peak_status_active == len(user_ids)
+    tasks = [asyncio.create_task(open_then_route(u)) for u in user_ids]
+    await asyncio.wait_for(app._dash_gate.started.wait(), timeout=1)
+    assert app._dash_gate.peak == len(user_ids)
+    app._dash_gate.release.set()
+    await asyncio.wait_for(app._status_gate.started.wait(), timeout=1)
+    assert app._status_gate.peak == len(user_ids)
     assert tracker.active_count == len(user_ids)
-    expected_answer_ids = {f"query-{60_000 + user_id}" for user_id in user_ids}
-    # CallbackAnswerMiddleware must stop every Telegram spinner before the
-    # requester-specific application call is released.
-    assert set(session.answers) == expected_answer_ids
-    assert len(session.answers) == len(expected_answer_ids)
+    expected_answers = {f"query-{60_000 + u}" for u in user_ids}
+    assert set(sess.answers) == expected_answers and len(sess.answers) == len(expected_answers)
 
-    application.release_status.set()
-    await asyncio.gather(*action_tasks)
+    app._status_gate.release.set()
+    await asyncio.gather(*tasks)
 
-    anchors = {user_id: session.sent_by_chat[_chat_id(user_id)][0] for user_id in user_ids}
-    assert set(application.status_calls) == user_ids
-    assert len(application.status_calls) == len(user_ids)
-    menu = dispatcher.workflow_data["menu"]
-    for user_id in user_ids:
-        anchor = anchors[user_id]
-        state = await menu.sessions.get(user_id, _chat_id(user_id), anchor)
-        assert state is not None
-        assert (state.user_id, state.chat_id, state.message_id, state.revision) == (
-            user_id,
-            _chat_id(user_id),
-            anchor,
-            1,
-        )
-        assert session.text_by_message[anchor].startswith("Статус")
-        storage_key = _storage_key(bot, user_id)
-        assert await dispatcher.storage.get_state(storage_key) is None
-        assert await dispatcher.storage.get_data(storage_key) == {}
+    assert set(app.status_calls) == user_ids and len(app.status_calls) == len(user_ids)
+    menu = dp.workflow_data["menu"]
+    for u in user_ids:
+        anchor = sess.sent_by_chat[_chat_id(u)][0]
+        st = await menu.sessions.get(u, _chat_id(u), anchor)
+        assert st is not None
+        assert (st.user_id, st.chat_id, st.message_id, st.revision) == (u, _chat_id(u), anchor, 1)
+        assert sess.text_by_message[anchor].startswith("Статус")
+        assert await dp.storage.get_state(_skey(bot, u)) is None
+        assert await dp.storage.get_data(_skey(bot, u)) == {}
 
     assert tracker.active_count == 0
-    await dispatcher.emit_shutdown()
+    await dp.emit_shutdown()
 
 
 @pytest.mark.asyncio
 async def test_hundred_user_burst_has_deterministic_backpressure_and_drains() -> None:
-    user_ids = set(range(2_000, 2_100))
-    limit = 8
-    application = ScaleApplication(user_ids, dashboard_gate=limit)
-    session = ScaleBotSession(expected_busy=len(user_ids) - limit)
-    bot = Bot("123456:dummy", session=session)
-    tracker = BoundedTaskTracker(limit=limit)
-    dispatcher = create_dispatcher(_settings(limit=limit), application, task_tracker=tracker)
-
+    user_ids, limit = set(range(2_000, 2_100)), 8
+    app, sess, bot, tracker, dp = _make_scale(
+        user_ids, limit=limit, expected_busy=len(user_ids) - limit, dashboard_gate=limit
+    )
     burst = [
-        asyncio.create_task(
-            dispatcher.feed_raw_update(bot, _message_update(40_000 + user_id, user_id, "/start"))
-        )
-        for user_id in user_ids
+        asyncio.create_task(dp.feed_raw_update(bot, _msg(40_000 + u, u, "/start")))
+        for u in user_ids
     ]
-    await asyncio.wait_for(application.dashboard_started.wait(), timeout=1)
-    await asyncio.wait_for(session.busy_reached.wait(), timeout=1)
+    await asyncio.wait_for(app._dash_gate.started.wait(), timeout=1)
+    await asyncio.wait_for(sess.busy_reached.wait(), timeout=1)
     assert tracker.active_count == limit
 
-    application.release_dashboard.set()
+    app._dash_gate.release.set()
     await asyncio.gather(*burst)
     await tracker.drain(timeout=0.2)
 
-    success_users = set(application.dashboard_calls)
-    assert len(success_users) == limit
-    assert session.busy_count == len(user_ids) - limit
+    ok_users = set(app.dashboard_calls)
+    assert len(ok_users) == limit
+    assert sess.busy_count == len(user_ids) - limit
     assert tracker.active_count == 0
-    assert all(user_id in user_ids for user_id in application.authorized)
-    assert set(application.authorized) == success_users
+    assert all(u in user_ids for u in app.authorized)
+    assert set(app.authorized) == ok_users
 
-    for user_id in user_ids:
-        sent = session.sent_by_chat[_chat_id(user_id)]
+    for u in user_ids:
+        sent = sess.sent_by_chat[_chat_id(u)]
         assert len(sent) == 1
-        text = session.text_by_message[sent[0]]
-        if user_id in success_users:
-            assert text.startswith("Aster Copy")
-            assert f"Счёт: acct-{user_id}" in text
+        text = sess.text_by_message[sent[0]]
+        if u in ok_users:
+            assert text.startswith("Aster Copy") and f"Счёт: acct-{u}" in text
         else:
             assert text == "Сервис занят, повторите чуть позже."
-        assert await dispatcher.storage.get_state(_storage_key(bot, user_id)) is None
-        assert await dispatcher.storage.get_data(_storage_key(bot, user_id)) == {}
+        assert await dp.storage.get_state(_skey(bot, u)) is None
+        assert await dp.storage.get_data(_skey(bot, u)) == {}
 
-    confirmations = dispatcher.workflow_data["confirmations"]
+    confirmations = dp.workflow_data["confirmations"]
     await confirmations.purge()
     assert confirmations._items == {}
     tracker.close_admission()
     await tracker.drain(timeout=0.2)
-    assert not tracker.accepting
-    assert tracker.active_count == 0
-    await dispatcher.emit_shutdown()
+    assert not tracker.accepting and tracker.active_count == 0
+    await dp.emit_shutdown()
 
-    # A process restart gets a fresh admission gate and must not inherit the
-    # closed tracker or any per-user FSM/session state from the drained one.
-    restart_user = 3_000
-    restart_application = ScaleApplication({restart_user})
-    restart_session = ScaleBotSession()
-    restart_bot = Bot("123456:dummy", session=restart_session)
-    restart_tracker = BoundedTaskTracker(limit=limit)
-    restart_dispatcher = create_dispatcher(
-        _settings(limit=limit),
-        restart_application,
-        task_tracker=restart_tracker,
-    )
-    await restart_dispatcher.feed_raw_update(
-        restart_bot,
-        _message_update(70_000, restart_user, "/start"),
-    )
-    assert restart_application.dashboard_calls == [restart_user]
-    assert restart_session.text_by_message
-    assert restart_tracker.active_count == 0
-    restart_tracker.close_admission()
-    await restart_tracker.drain(timeout=0.2)
-    await restart_dispatcher.emit_shutdown()
-    await restart_bot.session.close()
+    r_app, r_sess, r_bot, r_tracker, r_dp = _make_scale({3_000}, limit=limit)
+    await r_dp.feed_raw_update(r_bot, _msg(70_000, 3_000, "/start"))
+    assert r_app.dashboard_calls == [3_000]
+    assert r_sess.text_by_message and r_tracker.active_count == 0
+    r_tracker.close_admission()
+    await r_tracker.drain(timeout=0.2)
+    await r_dp.emit_shutdown()
+    await r_bot.session.close()

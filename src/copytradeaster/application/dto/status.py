@@ -28,8 +28,6 @@ class CopyState(StrEnum):
 
 
 class MiniAppAccessState(StrEnum):
-    """Server-derived access result for the Mini App session gate."""
-
     APPROVED = "approved"
     PENDING = "pending"
     REJECTED = "rejected"
@@ -44,14 +42,6 @@ class SystemState(StrEnum):
 
 
 class StatusState(StrEnum):
-    """Overall P2.5 System Status verdict (Mini App + Telegram authority).
-
-    Precedence is fixed: ``blocked`` → ``degraded`` → ``stale`` → ``ready``.
-    ``ready`` is only allowed when every backend-authoritative evidence —
-    usable account, READY system, non-blocked copy, fresh Aster snapshot,
-    valid signed permissions — holds at once.
-    """
-
     READY = "ready"
     STALE = "stale"
     DEGRADED = "degraded"
@@ -59,14 +49,6 @@ class StatusState(StrEnum):
 
 
 class AsterState(StrEnum):
-    """Exchange-link state derived from account binding + snapshot freshness.
-
-    No separate Aster ping exists: ``ok`` requires a provably fresh snapshot,
-    ``stale`` keeps the last cached snapshot after a refresh failure or TTL
-    expiry, ``blocked`` means the account/runtime binding is gone, and
-    ``unknown`` means no provable data exists (never shown as healthy).
-    """
-
     OK = "ok"
     STALE = "stale"
     BLOCKED = "blocked"
@@ -74,14 +56,6 @@ class AsterState(StrEnum):
 
 
 class PermissionsState(StrEnum):
-    """Agent-permission state from signed validation evidence.
-
-    A cached permission row is never fresh evidence on its own: only a
-    signed refresh (or a TTL-bounded recent check) counts as ``valid``.
-    A proven rejection is ``blocked``; anything else without proof is
-    ``stale``/``unavailable`` with a ``refresh`` remediation.
-    """
-
     VALID = "valid"
     STALE = "stale"
     BLOCKED = "blocked"
@@ -89,8 +63,6 @@ class PermissionsState(StrEnum):
 
 
 class StatusReason(StrEnum):
-    """Closed typed reason behind a non-ready status (never free-form text)."""
-
     NONE = "none"
     ACCOUNT_NOT_CONNECTED = "account_not_connected"
     ACCOUNT_DISCONNECTED = "account_disconnected"
@@ -108,13 +80,6 @@ class StatusReason(StrEnum):
 
 
 class StatusRemediation(StrEnum):
-    """Executable remediation set for P2.5 (intentionally tiny).
-
-    ``refresh`` means only a repeated ``status(refresh=True)``; ``open_bot``
-    means only the existing ``closeMiniApp()`` return to the Telegram chat.
-    The field is ``None`` when no action is required (fresh ``ready``).
-    """
-
     REFRESH = "refresh"
     OPEN_BOT = "open_bot"
 
@@ -172,13 +137,6 @@ class PermissionSummary:
 
 @dataclass(frozen=True, slots=True)
 class AccountOverview:
-    """Dashboard aggregate over one consistent snapshot.
-
-    No summed ``risk_to_stop`` total: the per-position estimate is not a
-    guaranteed loss bound (plan §5), so the aggregate carries counts and
-    the proven unrealized total only.
-    """
-
     as_of: datetime | None
     freshness: SnapshotFreshness
     open_count: int | None
@@ -204,26 +162,12 @@ class DashboardDTO:
     permission: PermissionSummary = field(default_factory=PermissionSummary)
     notification_enabled: bool = True
     is_admin: bool = False
-    # P2.6 shared Builder verdict: True only for a current authoritative
-    # ``verified`` attestation from the same truth as AccountBuilderDTO.
     builder_verified: bool = False
-    # S1.4 account aggregate over one consistent snapshot; None when the
-    # snapshot is missing. Additive: old consumers ignore it.
     overview: AccountOverview | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class StatusDTO:
-    """Public P2.5 System Status contract (Mini App + Telegram authority).
-
-    Every field is a backend-authoritative fact: the frontend formats time
-    but never decides health from age.  The DTO carries no raw message,
-    no ``aster_connected`` boolean, no ambiguous ``last_refresh_at`` — only
-    typed states, a closed reason, one executable remediation, masked
-    identities, and evidence timestamps.  ``last_check_at`` is the oldest
-    mandatory evidence (conservative), never the time of a failed attempt.
-    """
-
     state: StatusState = StatusState.BLOCKED
     system_state: SystemState = SystemState.UNKNOWN
     copy_state: CopyState = CopyState.EMPTY
@@ -238,7 +182,6 @@ class StatusDTO:
     age_seconds: int | None = None
     reason: StatusReason = StatusReason.SYSTEM_NOT_READY
     remediation: StatusRemediation | None = None
-    # P2.6 shared Builder verdict, same truth as DashboardDTO/AccountBuilderDTO.
     builder_verified: bool = False
 
 
@@ -256,8 +199,6 @@ RISK_BASE = "available_balance"
 
 @dataclass(frozen=True, slots=True)
 class RiskDTO:
-    """Public Mini App risk contract (P2.4 — Risk on Stop)."""
-
     risk_percent: Decimal
     min: Decimal = RISK_MIN
     max: Decimal = RISK_MAX
@@ -268,16 +209,12 @@ class RiskDTO:
 
 @dataclass(frozen=True, slots=True)
 class RiskPreviewStep:
-    """Server-computed money example for one allowed risk percent."""
-
     risk_percent: Decimal
     budget_usdt: Decimal
 
 
 @dataclass(frozen=True, slots=True)
 class RiskPreviewDTO:
-    """Money examples for every allowed risk step over one snapshot."""
-
     available_usdt: Decimal | None
     steps: tuple[RiskPreviewStep, ...]
     snapshot_captured_at: datetime | None
@@ -301,8 +238,6 @@ class NotificationSettingsDTO:
 
 @dataclass(frozen=True, slots=True)
 class ResumeContextDTO:
-    """Proven resume facts so the confirmation explains the real outcome."""
-
     master_in_position: bool | None
     snapshot_freshness: SnapshotFreshness
     permission_ok: bool | None
@@ -315,38 +250,3 @@ class Confirmation:
     account_id: str | None
     expires_at: datetime | None = None
     resume_context: ResumeContextDTO | None = None
-
-
-__all__ = [
-    "AccessRequestStatus",
-    "AccountOverview",
-    "AsterState",
-    "Confirmation",
-    "ConfirmationAction",
-    "CopyState",
-    "DashboardDTO",
-    "MiniAppAccessState",
-    "MiniAppConnectionState",
-    "NotificationSettingsDTO",
-    "PermissionSummary",
-    "PermissionsState",
-    "RISK_BASE",
-    "RISK_MAX",
-    "RISK_MIN",
-    "RISK_PRESETS",
-    "RISK_STEP",
-    "ResumeContextDTO",
-    "RiskCoverage",
-    "RiskDTO",
-    "RiskPreviewDTO",
-    "RiskPreviewStep",
-    "RiskUpdateInput",
-    "SnapshotFreshness",
-    "StatusDTO",
-    "StatusReason",
-    "StatusRemediation",
-    "StatusState",
-    "SystemState",
-    "UserContext",
-    "UserRole",
-]

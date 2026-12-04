@@ -1,8 +1,4 @@
-"""Process-local follower read model shared by engine and presentation.
-
-Trading still reads Aster directly. This store only publishes already-normalized
-``AccountState`` snapshots and presentation-only mark updates to Mini App readers.
-"""
+"""Process-local follower snapshot store shared by engine and Mini App presentation."""
 
 from __future__ import annotations
 
@@ -15,7 +11,6 @@ from copytradeaster.domain.models import AccountState, PositionState, PosSide
 from copytradeaster.logging_utils import get_logger
 
 log = get_logger(__name__)
-
 ACCOUNT_RESOURCES = frozenset({"dashboard", "positions", "status"})
 QUOTE_RESOURCES = frozenset({"dashboard", "positions"})
 
@@ -35,12 +30,7 @@ SnapshotListener = Callable[[SnapshotPublication], None]
 
 
 class FollowerSnapshotStore:
-    """Latest-wins in-memory state with a monotonic revision per account.
-
-    All mutation runs on the owning asyncio event-loop thread. Reads are
-    lock-free and publications are immutable records; listeners must remain
-    synchronous/non-blocking and isolate their own delivery failures.
-    """
+    """Latest-wins in-memory follower snapshot store with monotonic revisions."""
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -52,14 +42,21 @@ class FollowerSnapshotStore:
 
     def active_symbols(self) -> set[str]:
         """Return uppercase symbols of all non-zero follower positions currently cached."""
-        symbols: set[str] = set()
-        for record in self._entries.values():
-            for key, position in record.state.positions.items():
-                if position.qty != 0 and key.symbol:
-                    sym = str(key.symbol).strip().upper()
-                    if sym and sym != "*":
-                        symbols.add(sym)
-        return symbols
+        return {
+            sym
+            for rec in self._entries.values()
+            for key, pos in rec.state.positions.items()
+            if pos.qty != 0 and (sym := str(key.symbol or "").strip().upper()) and sym != "*"
+        }
+
+    def _emit(self, rec: SnapshotPublication) -> SnapshotPublication:
+        self._entries[rec.account_id] = rec
+        for fn in tuple(self._listeners):
+            try:
+                fn(rec)
+            except Exception:
+                log.exception("follower snapshot listener failed account_id=%s", rec.account_id)
+        return rec
 
     def publish(
         self,
@@ -69,137 +66,65 @@ class FollowerSnapshotStore:
         source: str = "rest",
         resources: frozenset[str] = ACCOUNT_RESOURCES,
     ) -> SnapshotPublication:
-        now = self._clock()
-        previous = self._entries.get(state.account_id)
-        record = SnapshotPublication(
-            account_id=state.account_id,
-            state=state,
-            captured_at=captured_at or now,
-            published_at=now,
-            revision=1 if previous is None else previous.revision + 1,
-            resources=resources,
-            source=source,
+        now, prev = self._clock(), self._entries.get(state.account_id)
+        rev = 1 if prev is None else prev.revision + 1
+        rec = SnapshotPublication(
+            state.account_id, state, captured_at or now, now, rev, resources, source
         )
-        self._entries[state.account_id] = record
-        self._notify(record)
-        return record
+        return self._emit(rec)
 
     def apply_mark_prices(
         self, prices: Mapping[str, Decimal], *, published_at: datetime | None = None
     ) -> tuple[SnapshotPublication, ...]:
-        """Apply public quotes to display fields without refreshing REST age."""
-        normalized = {
-            str(symbol).strip().upper(): price
-            for symbol, price in prices.items()
-            if isinstance(price, Decimal) and price.is_finite() and price > 0
+        """Apply public mark quotes to open display positions without refreshing REST age."""
+        quotes = {
+            str(s).strip().upper(): p
+            for s, p in prices.items()
+            if isinstance(p, Decimal) and p.is_finite() and p > 0
         }
-        if not normalized:
+        if not quotes:
             return ()
-        now = published_at or self._clock()
-        changed: list[SnapshotPublication] = []
-        for account_id, previous in tuple(self._entries.items()):
-            positions = dict(previous.state.positions)
-            equity_delta = Decimal(0)
-            any_changed = False
-            for key, position in previous.state.positions.items():
-                if position.qty == 0:
+        now, changed = published_at or self._clock(), []
+        for aid, prev in tuple(self._entries.items()):
+            positions, eq_delta, dirty = dict(prev.state.positions), Decimal(0), False
+            for key, pos in prev.state.positions.items():
+                mark = quotes.get(key.symbol.upper())
+                if pos.qty == 0 or mark is None or mark == pos.mark_price:
                     continue
-                mark = normalized.get(key.symbol.upper())
-                if mark is None or mark == position.mark_price:
-                    continue
-                unrealized = _unrealized(position, mark)
-                equity_delta += unrealized - position.unrealized_profit
-                positions[key] = replace(
-                    position,
-                    mark_price=mark,
-                    unrealized_profit=unrealized,
-                )
-                any_changed = True
-            if not any_changed:
+                upnl = _unrealized(pos, mark)
+                eq_delta += upnl - pos.unrealized_profit
+                positions[key] = replace(pos, mark_price=mark, unrealized_profit=upnl)
+                dirty = True
+            if not dirty:
                 continue
-            equity = previous.state.equity_usdt
-            state = replace(
-                previous.state,
-                positions=positions,
-                equity_usdt=None if equity is None else equity + equity_delta,
+            eq = None if prev.state.equity_usdt is None else prev.state.equity_usdt + eq_delta
+            st = replace(prev.state, positions=positions, equity_usdt=eq)
+            rec = SnapshotPublication(
+                aid, st, prev.captured_at, now, prev.revision + 1, QUOTE_RESOURCES, "mark-price"
             )
-            record = SnapshotPublication(
-                account_id=account_id,
-                state=state,
-                captured_at=previous.captured_at,
-                published_at=now,
-                revision=previous.revision + 1,
-                resources=QUOTE_RESOURCES,
-                source="mark-price",
-            )
-            self._entries[account_id] = record
-            self._notify(record)
-            changed.append(record)
+            changed.append(self._emit(rec))
         return tuple(changed)
 
     def republish(
-        self,
-        account_id: str,
-        *,
-        resources: frozenset[str],
-        source: str,
+        self, account_id: str, *, resources: frozenset[str], source: str
     ) -> SnapshotPublication | None:
-        """Emit a presentation boundary without pretending REST got fresher.
-
-        Dashboard/Status also depend on process-wide application state such as
-        READY/degraded, which isn't part of ``AccountState``. Re-publish the
-        latest immutable follower state while preserving its original capture
-        time so live clients can cheaply recompute those DTOs from current
-        application flags without another exchange request.
-        """
-        previous = self._entries.get(account_id)
-        if previous is None:
+        if (prev := self._entries.get(account_id)) is None:
             return None
-        now = self._clock()
-        record = SnapshotPublication(
-            account_id=account_id,
-            state=previous.state,
-            captured_at=previous.captured_at,
-            published_at=now,
-            revision=previous.revision + 1,
-            resources=resources,
-            source=source,
+        now, rev = self._clock(), prev.revision + 1
+        rec = SnapshotPublication(
+            account_id, prev.state, prev.captured_at, now, rev, resources, source
         )
-        self._entries[account_id] = record
-        self._notify(record)
-        return record
+        return self._emit(rec)
 
     def discard(self, account_id: str) -> None:
         self._entries.pop(account_id, None)
 
     def subscribe(self, listener: SnapshotListener) -> Callable[[], None]:
         self._listeners.add(listener)
-
-        def unsubscribe() -> None:
-            self._listeners.discard(listener)
-
-        return unsubscribe
-
-    def _notify(self, record: SnapshotPublication) -> None:
-        for listener in tuple(self._listeners):
-            try:
-                listener(record)
-            except Exception:  # noqa: BLE001 - presentation cannot break trading reads
-                log.exception("follower snapshot listener failed account_id=%s", record.account_id)
+        return lambda: self._listeners.discard(listener)
 
 
-def _unrealized(position: PositionState, mark: Decimal) -> Decimal:
-    quantity = position.qty
-    if position.key.pos_side == PosSide.SHORT:
-        quantity = -abs(quantity)
-    elif position.key.pos_side == PosSide.LONG:
-        quantity = abs(quantity)
-    return quantity * (mark - position.entry_price)
-
-
-__all__ = [
-    "ACCOUNT_RESOURCES",
-    "QUOTE_RESOURCES",
-    "FollowerSnapshotStore",
-    "SnapshotPublication",
-]
+def _unrealized(pos: PositionState, mark: Decimal) -> Decimal:
+    s = pos.key.pos_side
+    q = -abs(pos.qty) if s == PosSide.SHORT else (abs(pos.qty) if s == PosSide.LONG else pos.qty)
+    return q * (mark - pos.entry_price)

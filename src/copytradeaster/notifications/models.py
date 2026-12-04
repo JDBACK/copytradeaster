@@ -9,6 +9,8 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from copytradeaster.domain.coercion import as_utc_datetime
+
 
 class NotificationSeverity(StrEnum):
     INFO = "INFO"
@@ -16,32 +18,13 @@ class NotificationSeverity(StrEnum):
     CRITICAL = "CRITICAL"
 
 
-# Closed set of typed keyboard actions. Arbitrary callback payloads are never
-# stored or rendered.
 NOTIFICATION_ACTIONS: frozenset[str] = frozenset({"open_trade", "reentry_prompt"})
-
-
-def _created_at(value: datetime | str | None) -> datetime:
-    if value is None:
-        return datetime.now(UTC)
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+MAX_NOTIFICATION_TEXT = 4096
 
 
 @dataclass(frozen=True, slots=True)
 class NotificationEvent:
-    """Immutable safe event emitted independently of Telegram delivery.
-
-    ``trade_ref`` is a proven follower episode ref and ``action`` a member
-    of ``NOTIFICATION_ACTIONS``; both stay None for legacy engine rows.
-    The keyboard button is assembled on the transport boundary only when
-    both are present — never guessed from command payloads.
-    """
+    """Immutable event emitted independently of Telegram delivery."""
 
     event_key: str
     kind: str
@@ -54,37 +37,31 @@ class NotificationEvent:
     metadata: Mapping[str, Any] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
-        if not self.event_key:
-            raise ValueError("notification event_key must not be empty")
-        if not self.kind:
-            raise ValueError("notification kind must not be empty")
         if not isinstance(self.text, str):
             raise TypeError("notification text must be a string")
+        if not self.event_key or not self.kind:
+            raise ValueError("notification event_key and kind must not be empty")
+        if self.trade_ref is not None and not self.trade_ref:
+            raise ValueError("notification trade_ref must be non-empty or None")
+        if self.action is not None and (
+            self.action not in NOTIFICATION_ACTIONS or self.trade_ref is None
+        ):
+            raise ValueError(f"invalid notification action/trade_ref: {self.action!r}")
         try:
-            severity = NotificationSeverity(str(self.severity).upper())
+            sev = NotificationSeverity(str(self.severity).upper())
         except ValueError as exc:
             raise ValueError(f"unsupported notification severity: {self.severity!r}") from exc
-        object.__setattr__(self, "severity", severity)
-        object.__setattr__(self, "created_at", _created_at(self.created_at))
-        if self.trade_ref is not None and not self.trade_ref:
-            raise ValueError("notification trade_ref must be a non-empty ref or None")
-        if self.action is not None and self.action not in NOTIFICATION_ACTIONS:
-            raise ValueError(f"unsupported notification action: {self.action!r}")
-        if self.action is not None and self.trade_ref is None:
-            raise ValueError("notification action requires a proven trade_ref")
+        ts = datetime.now(UTC) if self.created_at is None else as_utc_datetime(self.created_at)
+        if ts is None:
+            raise ValueError(f"invalid notification created_at: {self.created_at!r}")
+        object.__setattr__(self, "severity", sev)
+        object.__setattr__(self, "created_at", ts)
         if self.metadata is not None:
             object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
 
-MAX_NOTIFICATION_TEXT = 4096
-
-
 def clip_plain_text(text: str, limit: int = MAX_NOTIFICATION_TEXT) -> str:
-    """Bound plain text before Bot API send; parse_mode is deliberately None."""
+    """Bound plain text before Bot API send (parse_mode is always None)."""
     if limit <= 0:
         return ""
-    if len(text) <= limit:
-        return text
-    if limit == 1:
-        return "…"
-    return text[: limit - 1] + "…"
+    return text if len(text) <= limit else ("…" if limit == 1 else text[: limit - 1] + "…")

@@ -1,54 +1,20 @@
-"""Signed LIVE leverage control-plane coverage (testnet wallets).
-
-Covers what the offline fake-based suite cannot prove against a real exchange:
-
-1. an over-bracket catalog candidate never upshifts a lower authoritative
-   follower configuration; the signed effective value remains ready;
-2. an unready control plane fails closed: entries skip with
-   LEVERAGE_NOT_READY, zero order requests reach the exchange, and the live
-   background worker provisions readiness;
-3. a REALLY-rejected SET_LEVERAGE (-4028) blocks its dependent MARKET_OPEN /
-   PLACE_STOP inside the executor while a risk-reducing MARKET_CLOSE in the
-   same situation still executes (P0 contract);
-4. a REAL leverage downshift on the wallet remains authoritative and ready;
-   snapshots and maintenance preserve it instead of pushing it back toward
-   the catalog ceiling, while closes and later entries keep flowing.
-
-Scope notes from live probing:
-* the FULL coordinator pipeline cannot emit an exchange-rejected SET: the
-  authoritative snapshot heals any RAM divergence before planning (that is
-  exactly fix #25/#26 quality), so scenario 3 proves the P0 gate at the
-  executor boundary with genuine exchange rejection;
-* Aster returns LONG/SHORT positionRisk rows even in ONE_WAY mode; helpers
-  poll instead of assuming instant consistency.
-
-Isolation: trading repos live in a PER-TEST temporary SQLite database; the
-shared local wallet database only supplies credentials and signing nonces.
-Master fills are placed as REAL signed orders and registered through the
-established harness convention of feeding one ORDER_TRADE_UPDATE whose
-price/quantity come from the real fill.
-
-The only seeded state is control-plane divergence produced by REAL wallet
-operations (direct signed set_leverage / over-bracket candidates); every
-network interaction is real testnet traffic.
-"""
+"""Signed live leverage control-plane coverage on testnet wallets."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import itertools
-import os
-import tempfile
 import time
-from collections.abc import Callable
 from decimal import ROUND_FLOOR
 from decimal import Decimal as D
 from pathlib import Path
 
+import httpx
 import pytest
 
-from copytradeaster.aster.trading_api import AsterClient, AsterError, PlaceOrderRequest
+from copytradeaster.aster.rate_limits import RateLimits
+from copytradeaster.aster.trading_api import AsterClient, PlaceOrderRequest
 from copytradeaster.config import Settings
 from copytradeaster.credentials.service import SqliteCredentials
 from copytradeaster.domain.models import (
@@ -59,7 +25,6 @@ from copytradeaster.domain.models import (
     RiskPolicy,
     Side,
     SkipReason,
-    SymbolFilters,
 )
 from copytradeaster.master.projector import MasterDelta, MasterProjector
 from copytradeaster.storage.database import Database
@@ -74,22 +39,14 @@ from copytradeaster.storage.repositories import (
 )
 from copytradeaster.trading.coordinator import Coordinator, FollowerRuntime
 from copytradeaster.trading.executor import Executor
-from copytradeaster.trading.leverage import (
-    CandidateLeverage,
-    LeverageManager,
-)
+from copytradeaster.trading.leverage import CandidateLeverage, LeverageManager
 from copytradeaster.trading.planner import _order_payload
+from tests.testnet.support.live_acceptance import flatten, place, wait_flat, wait_qty
+from tests.testnet.support.live_matrix import symbol_qty, wait_for
 
-pytestmark = [
-    pytest.mark.testnet,
-    pytest.mark.skipif(
-        os.environ.get("CT_TESTNET") != "1", reason="signed testnet runs require CT_TESTNET=1"
-    ),
-]
+pytestmark = pytest.mark.testnet
 
-SYMBOL = "BTCUSDT"
-FOLLOWER = "copyc1"
-QTY = D("0.002")
+SYMBOL, FOLLOWER, QTY = "BTCUSDT", "copyc1", D("0.002")
 _event_ids = itertools.count(int(time.time() * 1000))
 
 
@@ -97,195 +54,76 @@ def _snap(value: D, tick: D) -> D:
     return (value / tick).to_integral_value(rounding=ROUND_FLOOR) * tick
 
 
-def _unknown_outcome(exc: Exception) -> bool:
-    if isinstance(exc, TimeoutError):
-        return True
-    if not isinstance(exc, AsterError):
-        return False
-    if exc.code in {-1000, -1006, -1007} or exc.http_status in {503, 504}:
-        return True
-    message = exc.msg.lower()
-    return exc.code == 0 and ("timeout" in message or "timed out" in message)
-
-
-async def _place(client: AsterClient, account_id: str, req: PlaceOrderRequest):
-    """Signed order with outcome-unknown query recovery (never blind-retry)."""
-    for attempt in range(3):
-        try:
-            return await client.place_order(account_id, req)
-        except Exception as exc:  # noqa: BLE001 - classify unknown outcomes only
-            if not _unknown_outcome(exc) or attempt == 2:
-                raise
-            await asyncio.sleep(0.5 * (attempt + 1))
-            found = await client.query_order(
-                account_id, req.symbol, orig_client_order_id=req.new_client_order_id
-            )
-            if found is not None:
-                return found
-    raise RuntimeError("unreachable")
-
-
 async def _flatten_strict(client: AsterClient, account_id: str, prefix: str) -> None:
-    """Cancel everything and close any residue; retry until verifiably flat."""
     for attempt in range(6):
-        ts = int(time.time() * 1000)
-        for order in await client.open_orders(account_id, symbol=SYMBOL):
-            with contextlib.suppress(Exception):
-                await client.cancel_order(
-                    account_id, SYMBOL, orig_client_order_id=order.client_order_id
-                )
+        await flatten(client, account_id, False, f"{prefix}-{attempt}", symbol=SYMBOL)
         rows = await client.position_risk(account_id, SYMBOL)
-        residue = sum((abs(p.position_amt) for p in rows), D(0))
-        if residue == 0 and not await client.open_orders(account_id, symbol=SYMBOL):
+        if sum((abs(p.position_amt) for p in rows), D(0)) == 0 and not await client.open_orders(
+            account_id, symbol=SYMBOL
+        ):
             return
-        for index, p in enumerate(rows):
-            if p.position_amt == 0:
-                continue
-            with contextlib.suppress(Exception):
-                await _place(
-                    client,
-                    account_id,
-                    PlaceOrderRequest(
-                        symbol=SYMBOL,
-                        side=Side.SELL if p.position_amt > 0 else Side.BUY,
-                        type="MARKET",
-                        quantity=abs(p.position_amt),
-                        reduce_only=True,
-                        position_side=p.position_side,
-                        new_order_resp_type="RESULT",
-                        new_client_order_id=f"{prefix}-{ts}-{index}-{attempt}"[:36],
-                    ),
-                )
         await asyncio.sleep(0.7)
     raise AssertionError(f"{account_id} failed to flatten on {SYMBOL}")
 
 
-async def _wait_flag(flag: Callable[[], bool], timeout_s: float, what: str) -> None:
-    """Poll a synchronous readiness flag; exchange reads lag fills."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if flag():
-            return
-        await asyncio.sleep(0.4)
-    raise TimeoutError(f"timed out waiting for {what}")
+async def _wait_open(client: AsterClient, timeout_s: float, what: str) -> D:
+    return await wait_qty(
+        client, FOLLOWER, lambda q: q != 0, timeout_s=timeout_s, interval_s=0.5, what=what
+    )
 
 
-async def _wait_qty(
-    client: AsterClient,
-    account_id: str,
-    matches: Callable[[D], bool],
-    timeout_s: float,
-    what: str,
-) -> D:
-    """Poll signed positionRisk until the quantity satisfies ``matches``."""
-    deadline = time.monotonic() + timeout_s
-    qty = D(0)
-    while time.monotonic() < deadline:
-        qty = await _position_qty(client, account_id)
-        if matches(qty):
-            return qty
-        await asyncio.sleep(0.5)
-    raise TimeoutError(f"timed out waiting for {what} (last qty={qty})")
+async def _wait_cond_count(client: AsterClient, expected: int, timeout_s: float, what: str) -> int:
+    conds = {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
+
+    async def matches() -> bool:
+        orders = await client.open_orders(FOLLOWER, symbol=SYMBOL)
+        return len([o for o in orders if o.type in conds]) == expected
+
+    await wait_for(matches, timeout_s, what, interval=0.5)
+    return expected
 
 
-async def _wait_cond_count(
-    client: AsterClient,
-    account_id: str,
-    matches: Callable[[int], bool],
-    timeout_s: float,
-    what: str,
-) -> int:
-    """Poll conditional orders until the count satisfies ``matches``."""
-    deadline = time.monotonic() + timeout_s
-    count = -1
-    while time.monotonic() < deadline:
-        count = len(await _conditionals(client, account_id))
-        if matches(count):
-            return count
-        await asyncio.sleep(0.5)
-    raise TimeoutError(f"timed out waiting for {what} (last count={count})")
-
-
-async def _position_qty(client: AsterClient, account_id: str) -> D:
-    return sum((p.position_amt for p in await client.position_risk(account_id, SYMBOL)), D(0))
-
-
-async def _conditionals(client: AsterClient, account_id: str) -> list:
-    return [
-        o
-        for o in await client.open_orders(account_id, symbol=SYMBOL)
-        if o.type in {"STOP_MARKET", "STOP", "TAKE_PROFIT_MARKET", "TAKE_PROFIT"}
-    ]
-
-
-async def _follower_leverage(client: AsterClient, account_id: str) -> int | None:
-    """Authoritative configured leverage from positionRisk (present even flat)."""
-    for p in await client.position_risk(account_id, SYMBOL):
+async def _follower_leverage(client: AsterClient) -> int | None:
+    for p in await client.position_risk(FOLLOWER, SYMBOL):
         if p.symbol == SYMBOL and p.leverage > 0:
             return int(p.leverage)
     return None
 
 
 def _master_trade_event(qty: D, price: D, side: str = "BUY") -> dict:
-    """ORDER_TRADE_UPDATE mirroring a REAL master fill (harness convention)."""
-    e = next(_event_ids)
-    return {
-        "e": "ORDER_TRADE_UPDATE",
-        "E": e,
-        "T": e,
-        "o": {
-            "s": SYMBOL,
-            "c": f"lev-m-{e}",
-            "S": side,
-            "o": "MARKET",
-            "q": str(qty),
-            "p": "0",
-            "ap": str(price),
-            "sp": "0",
-            "x": "TRADE",
-            "X": "FILLED",
-            "i": e,
-            "l": str(qty),
-            "z": str(qty),
-            "L": str(price),
-            "N": "USDT",
-            "n": "0",
-            "R": False,
-            "wt": "MARK_PRICE",
-            "ps": "BOTH",
-            "rp": "0",
-        },
-    }
+    e, q, p = next(_event_ids), str(qty), str(price)
+    o = {"s": SYMBOL, "c": f"lev-m-{e}", "S": side, "o": "MARKET", "q": q, "p": "0", "ap": p}
+    o |= {"sp": "0", "x": "TRADE", "X": "FILLED", "i": e, "l": q, "z": q, "L": p}
+    o |= {"N": "USDT", "n": "0", "R": False, "wt": "MARK_PRICE", "ps": "BOTH", "rp": "0"}
+    return {"e": "ORDER_TRADE_UPDATE", "E": e, "T": e, "o": o}
 
 
 async def _master_open_long(client: AsterClient, projector: MasterProjector, qty: D) -> None:
-    """Real master market entry + protective stop; registers the real fill."""
     rows = await client.position_risk("main", SYMBOL)
     mark = D(str(rows[0].mark_price)) if rows and rows[0].mark_price else D("65000")
     stamp = int(time.time() * 1000)
-    order = await _place(
+    order = await place(
         client,
         "main",
         PlaceOrderRequest(
-            symbol=SYMBOL,
-            side=Side.BUY,
-            type="MARKET",
-            quantity=qty,
-            new_order_resp_type="RESULT",
+            SYMBOL,
+            Side.BUY,
+            "MARKET",
+            qty,
             position_side=PosSide.BOTH,
+            new_order_resp_type="RESULT",
             new_client_order_id=f"lev-m-{stamp}"[:36],
         ),
     )
-    fill_price = order.avg_price or mark
     stop_price = _snap(mark * D("0.98"), D("0.10"))
-    await _place(
+    await place(
         client,
         "main",
         PlaceOrderRequest(
-            symbol=SYMBOL,
-            side=Side.SELL,
-            type="STOP_MARKET",
-            quantity=qty,
+            SYMBOL,
+            Side.SELL,
+            "STOP_MARKET",
+            qty,
             stop_price=stop_price,
             reduce_only=True,
             working_type="MARK_PRICE",
@@ -293,470 +131,297 @@ async def _master_open_long(client: AsterClient, projector: MasterProjector, qty
             new_client_order_id=f"lev-ms-{stamp}"[:36],
         ),
     )
-    await projector.apply_raw(_master_trade_event(qty, fill_price))
+    await projector.apply_raw(_master_trade_event(qty, order.avg_price or mark))
+
+
+def _lev_plan(
+    leverage: str,
+    kind: ActionKind,
+    side: Side,
+    qty: D,
+    coid: str,
+    *,
+    action_id: str = "leverage:BTCUSDT",
+    depends: bool = True,
+) -> ExecutionPlan:
+    closing = kind == ActionKind.MARKET_CLOSE
+    payload = _order_payload(SYMBOL, side, "MARKET", qty, PosSide.BOTH, closing=closing)
+    a0 = ExecutionAction(
+        ActionKind.SET_LEVERAGE,
+        SYMBOL,
+        {"symbol": SYMBOL, "leverage": leverage},
+        None,
+        None,
+        0,
+        action_id=action_id,
+    )
+    a1 = ExecutionAction(
+        kind,
+        SYMBOL,
+        payload,
+        coid[:36],
+        None,
+        1,
+        depends_on_action_id=action_id if depends else None,
+    )
+    return ExecutionPlan(FOLLOWER, None, [a0, a1])
 
 
 @pytest.fixture
-async def lev_stack():
+async def lev_stack(tmp_path: Path):
     settings = Settings()
     if "testnet" not in settings.rest_base_url.lower():
         pytest.fail(f"signed tests are restricted to testnet, got {settings.rest_base_url!r}")
-
-    # Shared local wallet DB: credentials + signing nonces ONLY.
-    db_main = Database(settings.db_path)
-    await db_main.connect()
-    await db_main.migrate()
-    creds = SqliteCredentials(db_main, settings.encryption_key_bytes())
-    await creds.load()
-    if "main" not in creds.account_ids() or FOLLOWER not in creds.account_ids():
-        await db_main.close()
-        pytest.skip("need main + copyc1 imported - run import-wallet first")
-
-    # Per-test isolated database for every trading repo (episodes, commands,
-    # links, basis, settings, master events).
-    tmp_dir = tempfile.mkdtemp(prefix="ct-live-lev-")
-    db = Database(Path(tmp_dir) / "engine.sqlite")
-    await db.connect()
-    await db.migrate()
-
-    # Trading repos reference accounts(id); mirror the registry so policies
-    # and trades satisfy their foreign keys.
-    for account in await db_main.fetchall("SELECT id, role, label, user_address FROM accounts"):
-        await db.execute_write(
-            "INSERT OR IGNORE INTO accounts(id, role, label, user_address) VALUES (?,?,?,?)",
-            (
-                account["id"],
-                account["role"],
-                f"{account['label']} (isolated)",
-                f"{account['user_address']}-isolated",
-            ),
+    async with (
+        Database(settings.db_path) as db_main,
+        Database(tmp_path / "engine.sqlite") as db,
+        httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as http,
+    ):
+        await db_main.migrate()
+        creds = SqliteCredentials(db_main, settings.encryption_key_bytes())
+        await creds.load()
+        if {"main", FOLLOWER} - set(creds.account_ids()):
+            pytest.skip("need main + copyc1 imported - run import-wallet first")
+        await db.migrate()
+        for acc in await db_main.fetchall("SELECT id, role, label, user_address FROM accounts"):
+            await db.execute_write(
+                "INSERT OR IGNORE INTO accounts(id, role, label, user_address) VALUES (?,?,?,?)",
+                (
+                    acc["id"],
+                    acc["role"],
+                    f"{acc['label']} (isolated)",
+                    f"{acc['user_address']}-isolated",
+                ),
+            )
+        limiter = RateLimits(
+            settings.weight_limit_per_min,
+            settings.orders_limit_per_min,
+            settings.orders_limit_per_10s,
         )
+        client = AsterClient(
+            http, settings.rest_base_url, limiter, creds, creds, NonceStore(db_main)
+        )
+        orig_m = await client.get_position_mode("main")
+        orig_f = await client.get_position_mode(FOLLOWER)
+        orig_lev: int | None = None
+        try:
+            for aid, hedge, tag in (
+                ("main", orig_m, "lev-setup-m"),
+                (FOLLOWER, orig_f, "lev-setup-f"),
+            ):
+                if hedge:
+                    await client.set_position_mode(aid, False)
+                await _flatten_strict(client, aid, tag)
+            orig_lev = await _follower_leverage(client)
 
-    import httpx
-
-    from copytradeaster.aster.rate_limits import RateLimits
-
-    http = httpx.AsyncClient(timeout=httpx.Timeout(15.0))
-    limiter = RateLimits(
-        settings.weight_limit_per_min, settings.orders_limit_per_min, settings.orders_limit_per_10s
-    )
-    client = AsterClient(http, settings.rest_base_url, limiter, creds, creds, NonceStore(db_main))
-
-    original_master_hedge = await client.get_position_mode("main")
-    original_follower_hedge = await client.get_position_mode(FOLLOWER)
-    if original_master_hedge:
-        await client.set_position_mode("main", False)
-    if original_follower_hedge:
-        await client.set_position_mode(FOLLOWER, False)
-    await _flatten_strict(client, "main", "lev-setup-m")
-    await _flatten_strict(client, FOLLOWER, "lev-setup-f")
-    original_follower_leverage = await _follower_leverage(client, FOLLOWER)
-
-    filters_cache: dict[str, SymbolFilters] = {}
-    info = await client.exchange_info(force=True)
-    filters_cache.update(info.tradable_filters())
-
-    settings_repo = SettingsRepo(db)
-    await settings_repo.set_flag("allow_new_entries", "true")
-    await settings_repo.set_flag("emergency_active", "false")
-    await settings_repo.upsert_policy(
-        RiskPolicy(risk_percent=D("0.01"), max_leverage=20, max_entry_deviation_pct=D("1")),
-        FOLLOWER,
-    )
-
-    followers = [FollowerRuntime(account_id=FOLLOWER, client=client, identity=None)]
-    executor = Executor(
-        lambda _aid: client,
-        CommandRepo(db),
-        OrderLinkRepo(db),
-        {},
-        settings=settings_repo,
-    )
-
-    manager = LeverageManager(
-        client_for=lambda _aid: client,
-        symbols=[SYMBOL],
-        accounts=lambda: [FOLLOWER],
-        catalog_account="main",
-        concurrency=2,
-        pacing_s=0.05,
-        maintenance_interval_s=0.5,
-    )
-    coordinator = Coordinator(
-        followers=followers,
-        settings=settings_repo,
-        executor=executor,
-        trades=CopyTradeRepo(db),
-        links=OrderLinkRepo(db),
-        filters_provider=lambda: filters_cache,
-        app_flags=settings_repo,
-        symbol_whitelist=[SYMBOL],
-        fee_buffer_pct=D("0.001"),
-        working_type="MARK_PRICE",
-        basis=SyncBasisRepo(db),
-        leverage=manager,
-    )
-    projector = MasterProjector(
-        MasterEventRepo(db),
-        CopyTradeRepo(db),
-        OrderLinkRepo(db),
-        settings_repo,
-        coordinator.on_master_delta,
-    )
-    fr = followers[0]
-    policy = await settings_repo.get_policy(FOLLOWER)
-
-    yield {
-        "settings": settings,
-        "db": db,
-        "client": client,
-        "coordinator": coordinator,
-        "executor": executor,
-        "projector": projector,
-        "manager": manager,
-        "fr": fr,
-        "policy": policy,
-        "filters": filters_cache[SYMBOL],
-        "original_follower_leverage": original_follower_leverage,
-    }
-
-    with contextlib.suppress(Exception):
-        await _flatten_strict(client, "main", "lev-tear-m")
-    with contextlib.suppress(Exception):
-        await _flatten_strict(client, FOLLOWER, "lev-tear-f")
-    if original_follower_leverage is not None:
-        with contextlib.suppress(Exception):
-            await client.set_leverage(FOLLOWER, SYMBOL, original_follower_leverage)
-    if original_master_hedge:
-        with contextlib.suppress(Exception):
-            await client.set_position_mode("main", True)
-    if original_follower_hedge:
-        with contextlib.suppress(Exception):
-            await client.set_position_mode(FOLLOWER, True)
-    await db.close()
-    await db_main.close()
-    await http.aclose()
-    with contextlib.suppress(OSError):
-        os.unlink(Path(tmp_dir) / "engine.sqlite")
+            filters_cache = (await client.exchange_info(force=True)).tradable_filters()
+            srepo = SettingsRepo(db)
+            await srepo.set_flags({"allow_new_entries": "true", "emergency_active": "false"})
+            await srepo.upsert_policy(RiskPolicy(D("0.01"), 20, D("1")), FOLLOWER)
+            fr = FollowerRuntime(FOLLOWER, client, None)
+            executor = Executor(
+                lambda _aid: client, CommandRepo(db), OrderLinkRepo(db), {}, settings=srepo
+            )
+            manager = LeverageManager(
+                client_for=lambda _aid: client,
+                symbols=[SYMBOL],
+                accounts=lambda: [FOLLOWER],
+                catalog_account="main",
+                concurrency=2,
+                pacing_s=0.05,
+                maintenance_interval_s=0.5,
+            )
+            coordinator = Coordinator(
+                [fr],
+                srepo,
+                executor,
+                CopyTradeRepo(db),
+                OrderLinkRepo(db),
+                lambda: filters_cache,
+                app_flags=srepo,
+                symbol_whitelist=[SYMBOL],
+                fee_buffer_pct=D("0.001"),
+                working_type="MARK_PRICE",
+                basis=SyncBasisRepo(db),
+                leverage=manager,
+            )
+            projector = MasterProjector(
+                MasterEventRepo(db),
+                CopyTradeRepo(db),
+                OrderLinkRepo(db),
+                srepo,
+                coordinator.on_master_delta,
+            )
+            yield {
+                "settings": settings,
+                "db": db,
+                "client": client,
+                "coordinator": coordinator,
+                "executor": executor,
+                "projector": projector,
+                "manager": manager,
+                "fr": fr,
+                "policy": await srepo.get_policy(FOLLOWER),
+                "filters": filters_cache[SYMBOL],
+                "original_follower_leverage": orig_lev,
+            }
+        finally:
+            for aid, tag in (("main", "lev-tear-m"), (FOLLOWER, "lev-tear-f")):
+                with contextlib.suppress(Exception):
+                    await _flatten_strict(client, aid, tag)
+            if orig_lev is not None:
+                with contextlib.suppress(Exception):
+                    await client.set_leverage(FOLLOWER, SYMBOL, orig_lev)
+            for aid, hedge in (("main", orig_m), (FOLLOWER, orig_f)):
+                if hedge:
+                    with contextlib.suppress(Exception):
+                        await client.set_position_mode(aid, True)
 
 
 async def _drive(stack: dict) -> None:
-    """Authoritative master REST resnapshot + one full engine pass."""
-    coordinator: Coordinator = stack["coordinator"]
-    projector: MasterProjector = stack["projector"]
-    fr: FollowerRuntime = stack["fr"]
-    client: AsterClient = stack["client"]
-    await projector.rebuild_full(client, "main")
-    await coordinator.recompute_follower(fr, MasterDelta(frozenset({SYMBOL}), projector.state))
-
-
-# --------------------------------------------------------------------------- #
-# S1: effective signed value wins over a higher catalog ceiling                #
-# --------------------------------------------------------------------------- #
+    await stack["projector"].rebuild_full(stack["client"], "main")
+    await stack["coordinator"].recompute_follower(
+        stack["fr"], MasterDelta(frozenset({SYMBOL}), stack["projector"].state)
+    )
 
 
 async def test_overbracket_candidate_preserves_signed_effective_leverage(lev_stack):
-    """A synthetic catalog ceiling above the account bracket must not cause
-    an upshift: the REAL positionRisk value is authoritative and stays ready."""
-    stack = lev_stack
-    client: AsterClient = stack["client"]
-    manager: LeverageManager = stack["manager"]
-
+    client, manager = lev_stack["client"], lev_stack["manager"]
     await manager.refresh_catalog()
     base = manager._candidate[SYMBOL]
     assert base.leverage > 0
-    effective_before = await _follower_leverage(client, FOLLOWER)
+    effective_before = await _follower_leverage(client)
     assert effective_before is not None and effective_before > 0
-    # Seed a higher generation ceiling. Effective-is-truth means preparation
-    # reads the account first and never writes upward toward this value.
     manager._candidate[SYMBOL] = CandidateLeverage(
-        leverage=999, observed_at=base.observed_at, revision=manager._next_revision()
+        999, observed_at=base.observed_at, revision=manager._next_revision()
     )
 
-    leverage = await manager.prepare_symbol(FOLLOWER, SYMBOL)
-
-    assert leverage == effective_before
+    assert await manager.prepare_symbol(FOLLOWER, SYMBOL) == effective_before
     assert manager.is_ready(FOLLOWER, SYMBOL)
     assert manager.confirmed(FOLLOWER, SYMBOL) == effective_before
-    assert await _follower_leverage(client, FOLLOWER) == effective_before
-
-    # Concurrent re-prepare deduplicates through the singleflight ticket.
+    assert await _follower_leverage(client) == effective_before
     both = await asyncio.gather(
-        manager.prepare_symbol(FOLLOWER, SYMBOL),
-        manager.prepare_symbol(FOLLOWER, SYMBOL),
+        manager.prepare_symbol(FOLLOWER, SYMBOL), manager.prepare_symbol(FOLLOWER, SYMBOL)
     )
     assert list(both) == [effective_before, effective_before]
 
 
-# --------------------------------------------------------------------------- #
-# S2: fail-closed admission + background worker provisioning                   #
-# --------------------------------------------------------------------------- #
-
-
 async def test_unready_control_plane_skips_entry_then_worker_provisions(lev_stack):
-    """Fresh RAM state: the entry must NOT reach the exchange; the live
-    background worker closes the readiness gap and the entry then flows."""
-    stack = lev_stack
-    client: AsterClient = stack["client"]
-    manager: LeverageManager = stack["manager"]
-    coordinator: Coordinator = stack["coordinator"]
-    fr: FollowerRuntime = stack["fr"]
-    projector: MasterProjector = stack["projector"]
+    client, manager = lev_stack["client"], lev_stack["manager"]
+    coordinator, projector = lev_stack["coordinator"], lev_stack["projector"]
 
     await _master_open_long(client, projector, QTY)
     await projector.rebuild_full(client, "main")
 
-    # Pure planning read: the skip reason is surfaced before any execution.
-    actual = await coordinator.snapshot_follower(fr)
-    _, skips = await coordinator.targets_for(FOLLOWER, projector.state, actual, stack["policy"])
+    actual = await coordinator.snapshot_follower(lev_stack["fr"])
+    _, skips = await coordinator.targets_for(FOLLOWER, projector.state, actual, lev_stack["policy"])
     assert any(s.reason is SkipReason.LEVERAGE_NOT_READY for s in skips), [s.reason for s in skips]
 
-    await _drive(stack)
-
-    # Fail-closed proof: no exposure, no resting orders, preparation enqueued.
-    assert await _position_qty(client, FOLLOWER) == 0
+    await _drive(lev_stack)
+    assert await symbol_qty(client, FOLLOWER) == 0
     assert await client.open_orders(FOLLOWER, symbol=SYMBOL) == []
-    assert manager.pending_count() >= 1
-    assert not manager.is_ready(FOLLOWER, SYMBOL)
+    assert manager.pending_count() >= 1 and not manager.is_ready(FOLLOWER, SYMBOL)
 
-    # The REAL maintenance loop provisions readiness end-to-end.
     stop_event = asyncio.Event()
     worker = asyncio.create_task(manager.run(stop_event))
     try:
-        await _wait_flag(lambda: manager.is_ready(FOLLOWER, SYMBOL), 25, "worker provisioning")
+
+        async def ready() -> bool:
+            return manager.is_ready(FOLLOWER, SYMBOL)
+
+        await wait_for(ready, 25, "worker provisioning", interval=0.4)
     finally:
         stop_event.set()
         with contextlib.suppress(asyncio.CancelledError, TimeoutError):
             await asyncio.wait_for(worker, timeout=10)
     assert manager.is_ready(FOLLOWER, SYMBOL), "worker failed to provision against real API"
 
-    await _drive(stack)
-    await _wait_qty(client, FOLLOWER, lambda q: q != 0, 30, "entry visibility")
-    await _wait_cond_count(client, FOLLOWER, lambda n: n == 1, 20, "protective stop placement")
-
-
-# --------------------------------------------------------------------------- #
-# S3: REALLY-rejected SET blocks dependents; closes stay free                  #
-# --------------------------------------------------------------------------- #
+    await _drive(lev_stack)
+    await _wait_open(client, 30, "entry visibility")
+    await _wait_cond_count(client, 1, 20, "protective stop placement")
 
 
 async def test_rejected_set_blocks_dependents_but_close_executes(lev_stack):
-    """Executor-boundary proof of the P0 contract against the REAL exchange:
-
-    a plan whose SET_LEVERAGE the exchange rejects (-4028) must leave its
-    dependent MARKET_OPEN BLOCKED with zero orders sent, while a
-    risk-REDUCING MARKET_CLOSE submitted under the same failed prerequisite
-    still executes. Recovery: a valid SET re-provisions and the entry flows.
-    """
-    stack = lev_stack
-    client: AsterClient = stack["client"]
-    executor: Executor = stack["executor"]
-
-    await stack["manager"].refresh_catalog()
-    await stack["manager"].prepare_account(FOLLOWER, [SYMBOL])
-    valid_leverage = stack["manager"].confirmed(FOLLOWER, SYMBOL)
+    client, executor, manager = lev_stack["client"], lev_stack["executor"], lev_stack["manager"]
+    await manager.refresh_catalog()
+    await manager.prepare_account(FOLLOWER, [SYMBOL])
+    valid_leverage = manager.confirmed(FOLLOWER, SYMBOL)
     assert valid_leverage is not None and valid_leverage > 0
 
-    # Real baseline exposure to prove closes stay independent of leverage.
-    await _place(
+    await place(
         client,
         FOLLOWER,
         PlaceOrderRequest(
-            symbol=SYMBOL,
-            side=Side.BUY,
-            type="MARKET",
-            quantity=D("0.001"),
-            new_order_resp_type="RESULT",
+            SYMBOL,
+            Side.BUY,
+            "MARKET",
+            D("0.001"),
             position_side=PosSide.BOTH,
+            new_order_resp_type="RESULT",
             new_client_order_id=f"lev-base-{int(time.time() * 1000)}"[:36],
         ),
     )
-    baseline = await _wait_qty(
-        client, FOLLOWER, lambda q: q != 0, 20, "baseline position visibility"
-    )
+    baseline = await _wait_open(client, 20, "baseline position visibility")
 
     stamp = int(time.time() * 1000)
-    failing_plan = ExecutionPlan(
-        account_id=FOLLOWER,
-        trade_id=None,
-        actions=[
-            ExecutionAction(
-                kind=ActionKind.SET_LEVERAGE,
-                symbol=SYMBOL,
-                payload={"symbol": SYMBOL, "leverage": "999"},
-                client_order_id=None,
-                replaces_client_order_id=None,
-                priority=0,
-                action_id="leverage:BTCUSDT",
-            ),
-            ExecutionAction(
-                kind=ActionKind.MARKET_OPEN,
-                symbol=SYMBOL,
-                payload=_order_payload(
-                    SYMBOL, Side.BUY, "MARKET", QTY, PosSide.BOTH, closing=False
-                ),
-                client_order_id=f"lev-dep-open-{stamp}"[:36],
-                replaces_client_order_id=None,
-                priority=1,
-                depends_on_action_id="leverage:BTCUSDT",
-            ),
-        ],
-    )
+    failing_plan = _lev_plan("999", ActionKind.MARKET_OPEN, Side.BUY, QTY, f"lev-dep-open-{stamp}")
     results = await executor.submit(failing_plan, client=client)
-    by_status = [r.status for r in results]
-    assert "FAILED" in by_status, results
-    assert "BLOCKED" in by_status, results
+    assert {"FAILED", "BLOCKED"} <= {r.status for r in results}, results
 
-    # P0 core: the rejected leverage left NO exposure change and no orders.
     await asyncio.sleep(4)
-    current = await _position_qty(client, FOLLOWER)
-    assert current == baseline, "dependent entry must not execute"
+    assert await symbol_qty(client, FOLLOWER) == baseline, "dependent entry must not execute"
 
-    # Reductions never carry the dependency: close must CONFIRM for real.
-    closing_plan = ExecutionPlan(
-        account_id=FOLLOWER,
-        trade_id=None,
-        actions=[
-            ExecutionAction(
-                kind=ActionKind.SET_LEVERAGE,
-                symbol=SYMBOL,
-                payload={"symbol": SYMBOL, "leverage": "999"},
-                client_order_id=None,
-                replaces_client_order_id=None,
-                priority=0,
-                action_id="leverage:BTCUSDT",
-            ),
-            ExecutionAction(
-                kind=ActionKind.MARKET_CLOSE,
-                symbol=SYMBOL,
-                payload=_order_payload(
-                    SYMBOL, Side.SELL, "MARKET", baseline, PosSide.BOTH, closing=True
-                ),
-                client_order_id=f"lev-free-close-{stamp}"[:36],
-                replaces_client_order_id=None,
-                priority=1,
-            ),
-        ],
+    closing_plan = _lev_plan(
+        "999",
+        ActionKind.MARKET_CLOSE,
+        Side.SELL,
+        baseline,
+        f"lev-free-close-{stamp}",
+        depends=False,
     )
     close_results = await executor.submit(closing_plan, client=client)
-    close_status = [r.status for r in close_results]
-    assert "FAILED" in close_status  # SET still rejected
-    assert "CONFIRMED" in close_status, close_results
-    await _wait_qty(client, FOLLOWER, lambda q: q == 0, 20, "close fill visibility")
+    assert {"FAILED", "CONFIRMED"} <= {r.status for r in close_results}, close_results
+    await wait_flat(client, FOLLOWER, timeout_s=20, interval_s=0.5)
 
-    # Recovery arc: valid leverage re-provision lets the entry flow.
     await client.set_leverage(FOLLOWER, SYMBOL, valid_leverage)
-    healed_plan = ExecutionPlan(
-        account_id=FOLLOWER,
-        trade_id=None,
-        actions=[
-            ExecutionAction(
-                kind=ActionKind.SET_LEVERAGE,
-                symbol=SYMBOL,
-                payload={"symbol": SYMBOL, "leverage": str(valid_leverage)},
-                client_order_id=None,
-                replaces_client_order_id=None,
-                priority=0,
-                action_id="leverage:BTCUSDT-heal",
-            ),
-            ExecutionAction(
-                kind=ActionKind.MARKET_OPEN,
-                symbol=SYMBOL,
-                payload=_order_payload(
-                    SYMBOL, Side.BUY, "MARKET", QTY, PosSide.BOTH, closing=False
-                ),
-                client_order_id=f"lev-heal-open-{stamp}"[:36],
-                replaces_client_order_id=None,
-                priority=1,
-                depends_on_action_id="leverage:BTCUSDT-heal",
-            ),
-        ],
+    healed_plan = _lev_plan(
+        str(valid_leverage),
+        ActionKind.MARKET_OPEN,
+        Side.BUY,
+        QTY,
+        f"lev-heal-open-{stamp}",
+        action_id="leverage:BTCUSDT-heal",
     )
     healed = await executor.submit(healed_plan, client=client)
     assert all(r.status in {"CONFIRMED", "SUBMITTED"} for r in healed), healed
-    await _wait_qty(client, FOLLOWER, lambda q: q != 0, 20, "healed entry visibility")
-
-
-# --------------------------------------------------------------------------- #
-# S4: REAL downshift remains authoritative across close/re-entry/maintenance  #
-# --------------------------------------------------------------------------- #
-
-
-async def _master_close(client: AsterClient, projector: MasterProjector) -> None:
-    """Flatten the REAL master leg (position + protective stop)."""
-    del projector
-    for order in await client.open_orders("main", symbol=SYMBOL):
-        with contextlib.suppress(Exception):
-            await client.cancel_order("main", SYMBOL, orig_client_order_id=order.client_order_id)
-    for p in await client.position_risk("main", SYMBOL):
-        if p.symbol == SYMBOL and p.position_amt != 0:
-            await _place(
-                client,
-                "main",
-                PlaceOrderRequest(
-                    symbol=SYMBOL,
-                    side=Side.SELL if p.position_amt > 0 else Side.BUY,
-                    type="MARKET",
-                    quantity=abs(p.position_amt),
-                    reduce_only=True,
-                    position_side=p.position_side,
-                    new_order_resp_type="RESULT",
-                    new_client_order_id=f"lev-mc-{int(time.time() * 1000)}"[:36],
-                ),
-            )
+    await _wait_open(client, 20, "healed entry visibility")
 
 
 async def test_real_downshift_stays_ready_without_worker_upshift(lev_stack):
-    """A REAL downshift below the catalog ceiling becomes the effective value.
-
-    The next authoritative snapshot keeps the pair ready, a close and later
-    re-entry both flow, and explicit maintenance reads without upshifting.
-    """
-    stack = lev_stack
-    client: AsterClient = stack["client"]
-    manager: LeverageManager = stack["manager"]
-    projector: MasterProjector = stack["projector"]
-
+    client, manager, projector = lev_stack["client"], lev_stack["manager"], lev_stack["projector"]
     await manager.refresh_catalog()
     await manager.prepare_account(FOLLOWER, [SYMBOL])
     initial_leverage = manager.confirmed(FOLLOWER, SYMBOL)
     assert initial_leverage is not None and initial_leverage > 1
     await _master_open_long(client, projector, QTY)
-    await _drive(stack)
-    first_qty = abs(
-        await _wait_qty(client, FOLLOWER, lambda q: q != 0, 30, "initial entry visibility")
-    )
-    assert first_qty > 0
+    await _drive(lev_stack)
+    assert await _wait_open(client, 30, "initial entry visibility") > 0
 
     downshift = max(1, min(20, initial_leverage - 1))
     await client.set_leverage(FOLLOWER, SYMBOL, downshift)
 
-    # Risk-reducing flow must ignore readiness entirely.
-    await _master_close(client, projector)
-    await _drive(stack)
-    await _wait_qty(client, FOLLOWER, lambda q: q == 0, 30, "follower close after downshift")
-    assert manager.is_ready(FOLLOWER, SYMBOL)
-    assert manager.confirmed(FOLLOWER, SYMBOL) == downshift
+    await flatten(client, "main", False, "lev-mc", symbol=SYMBOL)
+    await _drive(lev_stack)
+    await wait_flat(client, FOLLOWER, timeout_s=30, interval_s=0.5)
+    assert manager.is_ready(FOLLOWER, SYMBOL) and manager.confirmed(FOLLOWER, SYMBOL) == downshift
 
-    # A later entry sizes and executes using the lower effective leverage.
     await _master_open_long(client, projector, QTY * 2)
-    await _drive(stack)
-    reentered = await _wait_qty(
-        client, FOLLOWER, lambda q: q != 0, 40, "entry at downshifted leverage"
-    )
-    assert abs(reentered) >= D("0.001")
-    assert (
-        await _wait_cond_count(
-            client, FOLLOWER, lambda n: n == 1, 20, "protection at downshifted leverage"
-        )
-        == 1
-    )
-    assert await _follower_leverage(client, FOLLOWER) == downshift
+    await _drive(lev_stack)
+    assert abs(await _wait_open(client, 40, "entry at downshifted leverage")) >= D("0.001")
+    assert await _wait_cond_count(client, 1, 20, "protection at downshifted leverage") == 1
+    assert await _follower_leverage(client) == downshift
 
-    # Explicit maintenance is read-before-write and must preserve the lower
-    # value instead of causing SET-tennis toward the catalog ceiling.
     report = await manager.prepare_account(FOLLOWER, [SYMBOL])
     assert report.failed == {}, report.failed
     assert report.confirmed[SYMBOL] == downshift
-    assert await _follower_leverage(client, FOLLOWER) == downshift
-    assert manager.is_ready(FOLLOWER, SYMBOL)
+    assert await _follower_leverage(client) == downshift and manager.is_ready(FOLLOWER, SYMBOL)

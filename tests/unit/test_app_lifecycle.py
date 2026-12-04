@@ -16,37 +16,75 @@ from copytradeaster.app import (
     MasterIngestEnvelope,
     validate_shadow_boot,
 )
+from copytradeaster.aster.models import OrderDTO
 from copytradeaster.aster.shadow import ShadowExchange
-from copytradeaster.config import Settings
-from copytradeaster.domain.models import AccountState, ActionKind, ExecutionAction
+from copytradeaster.domain.models import AccountState
 from copytradeaster.notifications.models import NotificationEvent, NotificationSeverity
 from copytradeaster.trading.coordinator import FollowerRuntime
+from copytradeaster.trading.leverage import LeverageManager
+from copytradeaster.trading.master_boundary import (
+    ensure_master_recovery_task,
+    ingest_loop,
+    master_recovery_loop,
+    on_master_critical,
+)
 from copytradeaster.trading.reconciler import ReconcileReport
 from copytradeaster.trading.registry import FollowerRegistry
 from copytradeaster.trading.snapshots import FollowerSnapshotStore
+from tests.conftest import make_settings
+from tests.support.factories import make_open_action
+from tests.unit.aster.test_trading_api import ORDER_RESPONSE
 
 
 def cfg(*, shadow_enabled: bool, rest: str = TESTNET_REST_URL, ws: str = TESTNET_WS_URL):
     return SimpleNamespace(
-        shadow_accounts_enabled=shadow_enabled,
-        rest_base_url=rest,
-        ws_user_base=ws,
+        shadow_accounts_enabled=shadow_enabled, rest_base_url=rest, ws_user_base=ws
     )
 
 
 def account(
-    account_id: str,
-    *,
-    role: str = "follower",
-    enabled: int = 1,
-    execution_mode: str = "REAL",
+    aid: str, *, role: str = "follower", enabled: int = 1, execution_mode: str = "REAL"
 ) -> dict:
-    return {
-        "id": account_id,
-        "role": role,
-        "enabled": enabled,
-        "execution_mode": execution_mode,
-    }
+    return {"id": aid, "role": role, "enabled": enabled, "execution_mode": execution_mode}
+
+
+def _app(tmp_path, name: str = "app", notifier=None) -> App:
+    return App(make_settings(tmp_path, name=name, encryption_key="ab" * 32), notifier)
+
+
+async def _ret(val=None):
+    return val
+
+
+class _StubProjector:
+    state = object()
+
+    def __init__(self) -> None:
+        self.generation, self.dirty_symbols = 0, frozenset()
+
+    def mark_dirty(self, *symbols: str) -> None:
+        self.dirty_symbols = frozenset(symbols or ("*",))
+
+    async def rebuild_full(self, _client, account_id: str) -> None:
+        assert account_id == "main"
+        self.generation += 1
+        self.dirty_symbols = frozenset()
+
+
+def _boundary_app(*, ready: bool = False, settings=None, reconciler=None, executor=None) -> App:
+    app = App.__new__(App)
+    app.master_client, app.projector = object(), _StubProjector()
+    app.reconciler, app.executor, app.settings = reconciler, executor, settings
+    app._stream_connected, app._stream_epoch, app._master_event_seq = True, 1, 0
+    app._entry_admission_ready, app._ready = ready, ready
+    app._stream_ready = asyncio.Event()
+    if ready:
+        app._stream_ready.set()
+    app._master_boundary_active = False
+    app._master_boundary_lock = asyncio.Lock()
+    app._master_recovery_requested = asyncio.Event()
+    app._notification_token = "boundary-test"
+    return app
 
 
 def test_disabled_shadow_row_does_not_block_restart():
@@ -57,88 +95,46 @@ def test_disabled_shadow_row_does_not_block_restart():
 
 
 def test_enabled_shadow_requires_exact_official_testnet_urls():
-    validate_shadow_boot(
-        cfg(shadow_enabled=True),
-        [account("main", role="master"), account("shadow-1", execution_mode="SHADOW")],
-    )
-    with pytest.raises(RuntimeError, match="official Aster testnet"):
-        validate_shadow_boot(
-            cfg(
-                shadow_enabled=True,
-                rest="https://fapi.asterdex-testnet.com.evil.example",
-            ),
-            [account("main", role="master"), account("shadow-1", execution_mode="SHADOW")],
-        )
-    with pytest.raises(RuntimeError, match="official Aster testnet"):
-        validate_shadow_boot(
-            cfg(shadow_enabled=True, ws="wss://fstream.asterdex.com/ws"),
-            [account("main", role="master"), account("shadow-1", execution_mode="SHADOW")],
-        )
+    rows = [account("main", role="master"), account("shadow-1", execution_mode="SHADOW")]
+    validate_shadow_boot(cfg(shadow_enabled=True), rows)
+    for bad in (
+        cfg(shadow_enabled=True, rest="https://fapi.asterdex-testnet.com.evil.example"),
+        cfg(shadow_enabled=True, ws="wss://fstream.asterdex.com/ws"),
+    ):
+        with pytest.raises(RuntimeError, match="official Aster testnet"):
+            validate_shadow_boot(bad, rows)
 
 
 def test_runtime_factory_keeps_shadow_off_real_client():
-    app = App.__new__(App)
-    app.cfg = cfg(shadow_enabled=True)
-    app.shadow_exchange = ShadowExchange(hedge=False)
-    real_client = object()
+    app, real_client = App.__new__(App), object()
+    app.cfg, app.shadow_exchange = cfg(shadow_enabled=True), ShadowExchange(hedge=False)
     app._make_client = lambda: real_client
-
-    shadow = app.runtime_for_row(account("shadow-1", execution_mode="SHADOW"))
-    real = app.runtime_for_row(account("copyc1"))
-
-    assert shadow.client is app.shadow_exchange
-    assert shadow.execution_mode == "SHADOW"
-    assert real.client is real_client
-    assert real.execution_mode == "REAL"
-
-
-@pytest.mark.asyncio
-async def test_stop_is_concurrent_safe_and_closes_resources_once(tmp_path):
-    app = App(
-        Settings(
-            encryption_key="ab" * 32,
-            db_path=tmp_path / "app.sqlite3",
-            log_path=tmp_path / "logs" / "app.log",
-        )
+    shadow, real = (
+        app.runtime_for_row(account("shadow-1", execution_mode="SHADOW")),
+        app.runtime_for_row(account("copyc1")),
     )
-    calls = {"http": 0, "db": 0}
+    assert shadow.client is app.shadow_exchange and shadow.execution_mode == "SHADOW"
+    assert real.client is real_client and real.execution_mode == "REAL"
 
-    async def close_http():
-        calls["http"] += 1
 
-    async def close_db():
-        calls["db"] += 1
+async def test_stop_is_concurrent_safe_and_closes_resources_once(tmp_path):
+    app, calls = _app(tmp_path), {"http": 0, "db": 0}
 
-    app.http.aclose = close_http
-    app.db.close = close_db
+    async def inc(key: str):
+        calls[key] += 1
+
+    app.http.aclose = lambda: inc("http")
+    app.db.close = lambda: inc("db")
     app._ready = True
-
     await asyncio.gather(app.stop(), app.stop(), app.stop())
     await app.stop()
-
-    assert calls == {"http": 1, "db": 1}
-    assert app._ready is False
-    assert app.stop_event.is_set()
-    assert app._sweep_task is None
-    assert app._ingest_task is None
-    assert app._heartbeat_task is None
-    assert app._stream_task is None
-    assert app._leverage_task is None
+    assert calls == {"http": 1, "db": 1} and not app._ready and app.stop_event.is_set()
+    tasks = ("_sweep_task", "_ingest_task", "_heartbeat_task", "_stream_task", "_leverage_task")
+    assert all(getattr(app, t) is None for t in tasks)
 
 
-@pytest.mark.asyncio
 async def test_stop_stops_live_leverage_worker_before_closing_resources(tmp_path):
-    """The leverage worker is a managed task: a live one must be stopped and
-    awaited BEFORE the shared HTTP/DB resources close (review finding: the
-    second task_names assignment used to drop it)."""
-    app = App(
-        Settings(
-            encryption_key="ab" * 32,
-            db_path=tmp_path / "app.sqlite3",
-            log_path=tmp_path / "logs" / "app.log",
-        )
-    )
-    order: list[str] = []
+    app, order = _app(tmp_path), []
 
     async def worker():
         try:
@@ -146,48 +142,31 @@ async def test_stop_stops_live_leverage_worker_before_closing_resources(tmp_path
         finally:
             order.append("leverage-stopped")
 
+    async def mark(tag: str):
+        order.append(tag)
+
     app._leverage_task = asyncio.create_task(worker())
-
-    async def close_http():
-        order.append("http-closed")
-
-    async def close_db():
-        order.append("db-closed")
-
-    app.http.aclose = close_http
-    app.db.close = close_db
+    app.http.aclose = lambda: mark("http-closed")
+    app.db.close = lambda: mark("db-closed")
     app._ready = True
-
     await app.stop()
-
-    assert app._leverage_task is None
-    assert "leverage-stopped" in order
+    assert app._leverage_task is None and "leverage-stopped" in order
     assert order.index("leverage-stopped") < order.index("db-closed")
 
 
-@pytest.mark.asyncio
 async def test_reopen_paused_admission_never_enables_durable_entry_gate(tmp_path):
-    app = App(
-        Settings(
-            encryption_key="ab" * 32,
-            db_path=tmp_path / "pause.sqlite3",
-            log_path=tmp_path / "logs" / "pause.log",
-        )
-    )
+    app, observed = _app(tmp_path, "pause"), []
     await app.db.connect()
     await app.db.migrate()
-    observed: list[str | None] = []
 
-    async def open_admission():
+    async def open_adm():
         observed.append(await app.settings.get_flag("allow_new_entries"))
 
-    app.coordinator.open_generation_admission = open_admission
+    app.coordinator.open_generation_admission = open_adm
     await app.settings.set_flag("allow_new_entries", "false")
     await app.reopen_entries_while_paused()
-
     assert observed == ["false"]
     assert await app.settings.get_flag("allow_new_entries") == "false"
-
     await app.settings.set_flag("allow_new_entries", "true")
     with pytest.raises(RuntimeError, match="entries are enabled"):
         await app.reopen_entries_while_paused()
@@ -195,80 +174,50 @@ async def test_reopen_paused_admission_never_enables_durable_entry_gate(tmp_path
     await app.stop()
 
 
-class _FlatCoordinator:
-    def __init__(self):
-        self.snapshot_calls = 0
-        self.invalidated = False
+def _lifecycle_test_app():
+    class _FlatCoord:
+        def __init__(self):
+            self.snapshot_calls, self.invalidated = 0, False
 
-    async def snapshot_follower_locked(self, runtime):
-        if self.invalidated:
-            raise AssertionError("credential cache was invalidated; no second snapshot allowed")
-        self.snapshot_calls += 1
-        return AccountState(runtime.account_id, Decimal(0), {}, [])
+        async def snapshot_follower_locked(self, rt):
+            if self.invalidated:
+                raise AssertionError("credential cache was invalidated; no second snapshot allowed")
+            self.snapshot_calls += 1
+            return AccountState(rt.account_id, Decimal(0), {}, [])
 
-
-class _NoopCommands:
-    async def in_flight(self):
-        return []
-
-
-class _NoopExecutor:
     @asynccontextmanager
-    async def mutation_context(self, account_id):
-        del account_id
+    async def _mctx(_aid):
         yield
 
-
-def _lifecycle_test_app():
     app = App.__new__(App)
     app.follower_registry = FollowerRegistry([FollowerRuntime("copyc1", object(), identity=None)])
-    app.coordinator = _FlatCoordinator()
-    app.commands = _NoopCommands()
-    app.executor = _NoopExecutor()
+    app.coordinator = _FlatCoord()
+    app.commands = SimpleNamespace(in_flight=lambda: _ret([]))
+    app.executor = SimpleNamespace(mutation_context=_mctx)
     return app
 
 
-@pytest.mark.asyncio
 async def test_unpublish_after_commit_does_not_resnapshot_after_cache_invalidation():
     app = _lifecycle_test_app()
-    coordinator = app.coordinator
-
-    async with app.follower_lifecycle("copyc1") as lifecycle:
-        await lifecycle.assert_safe_to_remove()
-        coordinator.invalidated = True  # simulated durable commit/cache removal
-        removed = await lifecycle.unpublish_after_commit()
-
-    assert removed.account_id == "copyc1"
-    assert coordinator.snapshot_calls == 1
+    async with app.follower_lifecycle("copyc1") as lc:
+        await lc.assert_safe_to_remove()
+        app.coordinator.invalidated = True
+        removed = await lc.unpublish_after_commit()
+    assert removed.account_id == "copyc1" and app.coordinator.snapshot_calls == 1
     assert app.follower_registry.get("copyc1") is None
 
 
-@pytest.mark.asyncio
 async def test_unpublish_after_commit_requires_recorded_precondition():
     app = _lifecycle_test_app()
-
-    async with app.follower_lifecycle("copyc1") as lifecycle:
+    async with app.follower_lifecycle("copyc1") as lc:
         with pytest.raises(RuntimeError, match="successful assert_safe_to_remove"):
-            await lifecycle.unpublish_after_commit()
-
+            await lc.unpublish_after_commit()
     assert app.follower_registry.get("copyc1") is not None
 
 
-@pytest.mark.asyncio
 async def test_app_accepts_structured_notifier_callback_and_emits_explicit_event(tmp_path):
     events: list[NotificationEvent] = []
-
-    async def collect(event: NotificationEvent) -> None:
-        events.append(event)
-
-    app = App(
-        Settings(
-            encryption_key="ab" * 32,
-            db_path=tmp_path / "notify.sqlite3",
-            log_path=tmp_path / "logs" / "notify.log",
-        ),
-        collect,
-    )
+    app = _app(tmp_path, "notify", lambda e: _ret(events.append(e)))
     await app._emit_notification(
         event_key="app:test:ready",
         kind="engine.ready",
@@ -277,545 +226,258 @@ async def test_app_accepts_structured_notifier_callback_and_emits_explicit_event
         account_id="copyc1",
     )
     await app.stop()
-
-    assert events[0].event_key == "app:test:ready"
-    assert events[0].account_id == "copyc1"
-    assert events[0].kind == "engine.ready"
-    assert events[0].severity == NotificationSeverity.INFO
-    assert events[0].text == "plain ready"
-
-
-@pytest.mark.asyncio
-async def test_app_confirmation_isolated_notifier_failure_still_starts_postfill():
-    class BrokenNotifier:
-        async def emit(self, event):
-            del event
-            raise RuntimeError("outbox unavailable")
-
-    class Coordinator:
-        def __init__(self):
-            self.confirmed = []
-
-        async def on_command_confirmed(self, account_id, action):
-            self.confirmed.append((account_id, action))
-
-    app = App.__new__(App)
-    app.notifier = BrokenNotifier()
-    app.coordinator = Coordinator()
-    action = ExecutionAction(
-        kind=ActionKind.MARKET_OPEN,
-        symbol="BTCUSDT",
-        payload={"symbol": "BTCUSDT"},
-        client_order_id="ct-test",
-        replaces_client_order_id=None,
-        priority=1,
+    e = events[0]
+    assert (e.event_key, e.account_id, e.kind, e.severity, e.text) == (
+        "app:test:ready",
+        "copyc1",
+        "engine.ready",
+        NotificationSeverity.INFO,
+        "plain ready",
     )
 
-    await app._on_confirmed("copyc1", action, "abc123")
 
-    assert app.coordinator.confirmed == [("copyc1", action)]
+async def test_app_confirmation_isolated_notifier_failure_still_starts_postfill():
+    confirmed = []
+
+    async def broken(_e):
+        raise RuntimeError("outbox unavailable")
+
+    app = App.__new__(App)
+    app.notifier = SimpleNamespace(emit=broken)
+    app.coordinator = SimpleNamespace(
+        on_command_confirmed=lambda a, x: _ret(confirmed.append((a, x)))
+    )
+    action = make_open_action(payload={"symbol": "BTCUSDT"}, client_order_id="ct-test")
+    await app._on_confirmed("copyc1", action, "abc123")
+    assert confirmed == [("copyc1", action)]
 
 
 def test_app_composes_leverage_control_plane(tmp_path):
-    """The coordinator must read leverage from the shared RAM control-plane,
-    never from per-client TTL caches on the trading path."""
-    from copytradeaster.trading.leverage import LeverageManager
-
-    app = App(
-        Settings(
-            encryption_key="ab" * 32,
-            db_path=tmp_path / "lev.sqlite3",
-            log_path=tmp_path / "logs" / "lev.log",
-        )
-    )
+    app = _app(tmp_path, "lev")
     assert isinstance(app.leverage, LeverageManager)
-    assert app.coordinator._leverage is app.leverage  # noqa: SLF001
-    assert app.leverage._symbols == tuple(  # noqa: SLF001
-        dict.fromkeys(s.strip().upper() for s in app.cfg.symbol_whitelist)
-    )
+    assert app.coordinator._leverage is app.leverage
+    expected = tuple(dict.fromkeys(s.strip().upper() for s in app.cfg.symbol_whitelist))
+    assert app.leverage._symbols == expected
 
 
 def test_master_entry_admission_requires_ready_connected_and_clean_projection():
     app = App.__new__(App)
-    app._entry_admission_ready = True
-    app._stream_connected = True
-    app.cfg = SimpleNamespace(max_followers=10)
-    app.follower_registry = FollowerRegistry()
+    app._entry_admission_ready, app._stream_connected = True, True
+    app.cfg, app.follower_registry = SimpleNamespace(max_followers=10), FollowerRegistry()
     app.projector = SimpleNamespace(dirty_symbols=frozenset())
     assert app._master_entry_admitted() is True
-
     app.projector.dirty_symbols = frozenset({"BTCUSDT"})
     assert app._master_entry_admitted() is False
-
-    app.projector.dirty_symbols = frozenset()
-    app._stream_connected = False
+    app.projector.dirty_symbols, app._stream_connected = frozenset(), False
     assert app._master_entry_admitted() is False
-
-    app._stream_connected = True
-    app._entry_admission_ready = False
+    app._stream_connected, app._entry_admission_ready = True, False
     assert app._master_entry_admitted() is False
 
 
-@pytest.mark.asyncio
 async def test_successful_master_boundary_republishes_system_state_after_degraded_clears():
-    """A follower snapshot sampled while the master boundary is fail-closed
-    must not be the browser's last word after the same boundary proves READY.
-
-    Dashboard/Positions/Status derive global readiness from app_state, not AccountState.
-    The recovery therefore needs a presentation invalidation even when the
-    follower state itself didn't change and no extra Aster read is warranted.
-    """
-
-    sequence: list[tuple] = []
-
-    class SettingsDouble:
-        async def set_flag(self, key, value):
-            sequence.append(("flag", key, value))
-
-        async def clear_degraded(self):
-            sequence.append(("clear-degraded",))
-
-    class ProjectorDouble:
-        state = object()
-
-        def __init__(self):
-            self.generation = 0
-            self.dirty_symbols = frozenset()
-
-        async def rebuild_full(self, client, account_id):
-            del client
-            assert account_id == "main"
-            self.generation += 1
-            self.dirty_symbols = frozenset()
-
-        def mark_dirty(self, *symbols):
-            self.dirty_symbols = frozenset(symbols)
-
-    class ReconcilerDouble:
-        async def reconcile(self, state, reason):
-            del state, reason
-            return ReconcileReport(per_account={"copyc1": 0}, authoritative=True)
-
-    app = App.__new__(App)
-    app.master_client = object()
-    app.projector = ProjectorDouble()
-    app.reconciler = ReconcilerDouble()
-    app.settings = SettingsDouble()
+    seq: list[tuple] = []
+    settings = SimpleNamespace(
+        set_flag=lambda k, v: _ret(seq.append(("flag", k, v))),
+        clear_degraded=lambda: _ret(seq.append(("clear-degraded",))),
+    )
+    reconciler = SimpleNamespace(
+        reconcile=lambda _s, reason="": _ret(
+            ReconcileReport(per_account={"copyc1": 0}, authoritative=True)
+        )
+    )
+    app = _boundary_app(ready=True, settings=settings, reconciler=reconciler)
     app.follower_registry = FollowerRegistry([FollowerRuntime("copyc1", object(), identity=None)])
     app.follower_snapshots = FollowerSnapshotStore()
-    app.follower_snapshots.publish(
-        AccountState(
-            account_id="copyc1",
-            available_usdt=Decimal("1000"),
-            positions={},
-            open_orders=[],
-        )
-    )
-    original = app.follower_snapshots.get("copyc1")
-    assert original is not None
+    app.follower_snapshots.publish(AccountState("copyc1", Decimal("1000"), {}, []))
+    orig = app.follower_snapshots.get("copyc1")
+    assert orig is not None
     app.follower_snapshots.subscribe(
-        lambda publication: sequence.append(
-            (
-                "snapshot",
-                publication.source,
-                publication.resources,
-                publication.captured_at,
-            )
-        )
+        lambda p: seq.append(("snapshot", p.source, p.resources, p.captured_at))
     )
-    app._stream_connected = True
-    app._stream_epoch = 1
-    app._master_event_seq = 0
-    app._entry_admission_ready = True
-    app._stream_ready = asyncio.Event()
-    app._stream_ready.set()
-    app._ready = True
-    app._master_boundary_active = False
-    app._master_boundary_lock = asyncio.Lock()
-    app._master_recovery_requested = asyncio.Event()
-    app._notification_token = "live-state-boundary"
-
-    async def no_failures(report):
-        del report
-        return []
-
-    async def no_unsettled(account_ids):
-        del account_ids
-        return []
-
-    async def converged(report):
-        del report
-        return None
-
-    app._record_sweep_failures = no_failures
-    app._unsettled_for = no_unsettled
-    app._sweep_hold_reason = converged
-
+    app._record_sweep_failures = lambda _r: _ret([])
+    app._unsettled_for = lambda _a: _ret([])
+    app._sweep_hold_reason = lambda _r: _ret(None)
     assert await app._establish_master_boundary("periodic-snapshot") is True
-
-    clear_index = sequence.index(("clear-degraded",))
-    recovery = [item for item in sequence[clear_index + 1 :] if item[0] == "snapshot"]
-    assert recovery == [
-        (
-            "snapshot",
-            "system-state",
-            frozenset({"dashboard", "positions", "status"}),
-            original.captured_at,
-        )
+    idx = seq.index(("clear-degraded",))
+    expected_res = frozenset({"dashboard", "positions", "status"})
+    assert [i for i in seq[idx + 1 :] if i[0] == "snapshot"] == [
+        ("snapshot", "system-state", expected_res, orig.captured_at)
     ]
 
 
-@pytest.mark.asyncio
 async def test_stream_startup_timeout_selects_real_rest_fallback(monkeypatch):
-    app = App.__new__(App)
-    app._stream_ready = asyncio.Event()
-    app._notification_token = "test-token"
-    events: list[NotificationEvent] = []
-
-    async def collect(event_key, kind, severity, text, account_id=None):
-        events.append(
-            NotificationEvent(
-                event_key=event_key,
-                kind=kind,
-                severity=severity,
-                text=text,
-                account_id=account_id,
-            )
-        )
-
-    app._emit_notification = collect
+    app, events = App.__new__(App), []
+    app._stream_ready, app._notification_token = asyncio.Event(), "test-token"
+    app._emit_notification = lambda **kw: _ret(events.append(NotificationEvent(**kw)))
     monkeypatch.setattr(app_module, "STREAM_READY_TIMEOUT_S", 0.001)
-
     assert await app._wait_for_stream_startup() is False
-    assert events[0].kind == "engine.stream_fallback"
-    assert events[0].account_id == "main"
+    assert events[0].kind == "engine.stream_fallback" and events[0].account_id == "main"
 
 
 def test_ingest_overflow_marks_dropped_symbol_dirty_and_requests_recovery():
-    app = App.__new__(App)
+    app, marked = App.__new__(App), []
     app.projector = SimpleNamespace(generation=7)
-    app._ingest_queue = asyncio.Queue(maxsize=1)
-    app._ingest_dropped = 0
-    marked: list[tuple[dict, str]] = []
+    app._ingest_queue, app._ingest_dropped = asyncio.Queue(maxsize=1), 0
     app._mark_master_dirty = lambda raw, reason: marked.append((raw, reason))
-
     first = {"e": "ORDER_TRADE_UPDATE", "E": 1, "o": {"s": "BTCUSDT", "x": "TRADE"}}
     second = {"e": "ORDER_TRADE_UPDATE", "E": 2, "o": {"s": "ETHUSDT", "x": "TRADE"}}
     app._enqueue(first)
     app._enqueue(second)
-
-    assert app._ingest_dropped == 1
-    assert marked == [(first, "ingest-overflow")]
     queued = app._ingest_queue.get_nowait()
-    assert queued.raw == second
-    assert queued.generation == 7
+    assert app._ingest_dropped == 1 and marked == [(first, "ingest-overflow")]
+    assert queued.raw == second and queued.generation == 7
 
 
-@pytest.mark.asyncio
 async def test_ingest_backlog_age_matches_master_freshness_boundary(monkeypatch):
-    """`== 5s` stays valid; `> 5s` is stale and requires a REST boundary."""
-    app = App.__new__(App)
-    applied: list[tuple[dict, int]] = []
-    marked: list[tuple[dict, str]] = []
-
-    class Projector:
-        async def apply_raw(self, raw, *, generation):
-            applied.append((raw, generation))
-
-    app.projector = Projector()
+    app, applied, marked = App.__new__(App), [], []
+    app.projector = SimpleNamespace(
+        apply_raw=lambda raw, *, generation: _ret(applied.append((raw, generation)))
+    )
     app._mark_master_dirty = lambda raw, reason: marked.append((raw, reason))
     monkeypatch.setattr(app_module.time, "monotonic", lambda: 100.0)
-    at_boundary = {"e": "ACCOUNT_UPDATE", "E": 1}
-    over_boundary = {"e": "ACCOUNT_UPDATE", "E": 2}
-
-    await app._consume(
-        MasterIngestEnvelope(
-            raw=at_boundary,
-            generation=3,
-            received_at=100.0 - MASTER_INGEST_MAX_AGE_S,
-        )
-    )
-    await app._consume(
-        MasterIngestEnvelope(
-            raw=over_boundary,
-            generation=3,
-            received_at=100.0 - MASTER_INGEST_MAX_AGE_S - 0.001,
-        )
-    )
-
-    assert applied == [(at_boundary, 3)]
-    assert marked == [(over_boundary, "ingest-backlog-stale")]
+    at_b, over_b = {"e": "ACCOUNT_UPDATE", "E": 1}, {"e": "ACCOUNT_UPDATE", "E": 2}
+    await app._consume(MasterIngestEnvelope(at_b, 3, 100.0 - MASTER_INGEST_MAX_AGE_S))
+    await app._consume(MasterIngestEnvelope(over_b, 3, 100.0 - MASTER_INGEST_MAX_AGE_S - 0.001))
+    assert applied == [(at_b, 3)] and marked == [(over_b, "ingest-backlog-stale")]
 
 
 def _observe_app(*, network_name: str = "TESTNET"):
-    from copytradeaster.aster.models import OrderDTO
-    from tests.unit.aster.test_trading_api import ORDER_RESPONSE
-
-    app = App.__new__(App)
-    app.cfg = SimpleNamespace(
-        dry_run=False,
-        network_profile=SimpleNamespace(name=network_name),
+    app, observed = App.__new__(App), {}
+    app.cfg = SimpleNamespace(dry_run=False, network_profile=SimpleNamespace(name=network_name))
+    app.follower_registry = SimpleNamespace(get=lambda _aid: SimpleNamespace(execution_mode="REAL"))
+    app.history = SimpleNamespace(
+        observe_order=lambda sc, _o, **kw: _ret(observed.__setitem__("scope", sc))
     )
-    app.follower_registry = SimpleNamespace(
-        get=lambda account_id: SimpleNamespace(execution_mode="REAL")
-    )
-    observed = {}
-
-    async def observe_order(scope, order, *, kind, command_key, observed_at):
-        observed["scope"] = scope
-
-    app.history = SimpleNamespace(observe_order=observe_order)
     app.history_mark_dirty = None
     order = OrderDTO.model_validate({**ORDER_RESPONSE, "symbol": "BTCUSDT"})
-    params = {"account_id": "copy1", "command_key": "cmd-1", "kind": "MARKET_OPEN"}
-    return app, order, params, observed
+    return (
+        app,
+        order,
+        {"account_id": "copy1", "command_key": "cmd-1", "kind": "MARKET_OPEN"},
+        observed,
+    )
 
 
-@pytest.mark.asyncio
 async def test_observe_history_order_marks_symbol_dirty():
-    app, order, params, observed = _observe_app()
+    app, order, params, obs = _observe_app()
     hints = []
     app.history_mark_dirty = lambda a, e, s: hints.append((a, e, s))
     await app._observe_history_order(order=order, **params)
-    assert observed["scope"].account_id == "copy1"
-    assert hints == [("copy1", "testnet", "BTCUSDT")]
+    assert obs["scope"].account_id == "copy1" and hints == [("copy1", "testnet", "BTCUSDT")]
 
 
-@pytest.mark.asyncio
 async def test_observe_history_order_survives_broken_hint():
-    app, order, params, observed = _observe_app()
-
-    def broken(account_id, environment, symbol):
-        raise RuntimeError("hint sink down")
-
-    app.history_mark_dirty = broken
-    await app._observe_history_order(order=order, **params)
-    assert observed["scope"].account_id == "copy1"
-
-
-@pytest.mark.asyncio
-async def test_observe_history_order_uses_network_profile_scope():
-    app, order, params, observed = _observe_app(network_name="MAINNET")
-    await app._observe_history_order(order=order, **params)
-    assert observed["scope"].environment == "mainnet"
-
-
-@pytest.mark.asyncio
-async def test_on_master_critical_does_not_block_ingest_loop_and_recovers_asynchronously():
-    """on_master_critical returns immediately off ingest_loop so queued frames are never starved."""
-    from copytradeaster.trading.master_boundary import (
-        MasterIngestEnvelope,
-        ensure_master_recovery_task,
-        ingest_loop,
-        master_recovery_loop,
-        on_master_critical,
+    app, order, params, obs = _observe_app()
+    app.history_mark_dirty = lambda _a, _e, _s: (_ for _ in ()).throw(
+        RuntimeError("hint sink down")
     )
+    await app._observe_history_order(order=order, **params)
+    assert obs["scope"].account_id == "copy1"
 
-    boundary_started = asyncio.Event()
-    release_boundary = asyncio.Event()
-    boundary_reasons: list[str] = []
-    consumed_events: list[str] = []
 
-    class _Projector:
-        def __init__(self) -> None:
-            self.dirty_symbols: frozenset[str] = frozenset()
+async def test_observe_history_order_uses_network_profile_scope():
+    app, order, params, obs = _observe_app(network_name="MAINNET")
+    await app._observe_history_order(order=order, **params)
+    assert obs["scope"].environment == "mainnet"
 
-        def mark_dirty(self, *symbols: str) -> None:
-            self.dirty_symbols = frozenset(symbols or ("*",))
 
-    app = App.__new__(App)
-    app.stop_event = asyncio.Event()
-    app._ingest_queue = asyncio.Queue(maxsize=16)
-    app._pending_generations = {}
-    app._entry_admission_ready = True
-    app._ready = True
-    app._stream_ready = asyncio.Event()
-    app._stream_ready.set()
-    app._master_boundary_active = False
-    app._master_recovery_requested = asyncio.Event()
-    app._master_recovery_reason = ""
-    app._master_recovery_task = None
-    app.projector = _Projector()
+async def test_on_master_critical_does_not_block_ingest_loop_and_recovers_asynchronously():
+    started, release, reasons, consumed = asyncio.Event(), asyncio.Event(), [], []
+    app = _boundary_app(ready=True)
+    app.stop_event, app._ingest_queue = asyncio.Event(), asyncio.Queue(maxsize=16)
+    app._pending_generations, app._master_recovery_reason, app._master_recovery_task = {}, "", None
 
-    async def _consume(envelope: MasterIngestEnvelope) -> None:
-        event_type = str(envelope.raw.get("e", ""))
-        consumed_events.append(event_type)
-        if event_type == "MARGIN_CALL":
+    async def _consume(env: MasterIngestEnvelope) -> None:
+        et = str(env.raw.get("e", ""))
+        consumed.append(et)
+        if et == "MARGIN_CALL":
             await on_master_critical(app, "margin_call")
 
-    async def _establish_master_boundary(reason: str) -> bool:
-        boundary_reasons.append(reason)
-        boundary_started.set()
-        await release_boundary.wait()
+    async def _establish(reason: str) -> bool:
+        reasons.append(reason)
+        started.set()
+        await release.wait()
         app.projector.dirty_symbols = frozenset()
-        app._entry_admission_ready = True
-        app._ready = True
+        app._entry_admission_ready = app._ready = True
         app._stream_ready.set()
         return True
 
-    app._consume = _consume
-    app._establish_master_boundary = _establish_master_boundary
+    app._consume, app._establish_master_boundary = _consume, _establish
     app._ensure_master_recovery_task = lambda: ensure_master_recovery_task(app)
     app._master_recovery_loop = lambda: master_recovery_loop(app)
-
-    app._ingest_queue.put_nowait(
-        MasterIngestEnvelope(raw={"e": "MARGIN_CALL", "E": 1}, generation=1, received_at=1.0)
-    )
-    app._ingest_queue.put_nowait(
-        MasterIngestEnvelope(raw={"e": "ORDER_TRADE_UPDATE", "E": 2}, generation=1, received_at=1.0)
-    )
-
-    ingest_task = asyncio.create_task(ingest_loop(app))
+    app._ingest_queue.put_nowait(MasterIngestEnvelope({"e": "MARGIN_CALL", "E": 1}, 1, 1.0))
+    app._ingest_queue.put_nowait(MasterIngestEnvelope({"e": "ORDER_TRADE_UPDATE", "E": 2}, 1, 1.0))
+    task = asyncio.create_task(ingest_loop(app))
     try:
-        # Both envelopes drain immediately even while establish_master_boundary is still blocked!
         await asyncio.wait_for(app._ingest_queue.join(), timeout=1.0)
-        assert consumed_events == ["MARGIN_CALL", "ORDER_TRADE_UPDATE"]
-        assert app._ingest_queue.empty() is True
-        # Fail-closed took effect immediately before boundary finished.
-        assert app._ready is False
-        assert app._entry_admission_ready is False
-        assert app._stream_ready.is_set() is False
+        assert consumed == ["MARGIN_CALL", "ORDER_TRADE_UPDATE"] and app._ingest_queue.empty()
+        assert not app._ready and not app._entry_admission_ready and not app._stream_ready.is_set()
         assert app.projector.dirty_symbols == frozenset({"*"})
-
-        await asyncio.wait_for(boundary_started.wait(), timeout=1.0)
-        assert boundary_reasons == ["critical:margin_call"]
-        release_boundary.set()
-        assert app._master_recovery_task is not None
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        assert reasons == ["critical:margin_call"]
+        release.set()
         await asyncio.wait_for(app._master_recovery_task, timeout=1.0)
-        assert app._ready is True
-        assert app.projector.dirty_symbols == frozenset()
+        assert app._ready and app.projector.dirty_symbols == frozenset()
     finally:
         app.stop_event.set()
-        ingest_task.cancel()
+        task.cancel()
         with suppress(asyncio.CancelledError):
-            await ingest_task
+            await task
 
 
-@pytest.mark.asyncio
 async def test_master_recovery_loop_emits_critical_notification_on_critical_failure():
-    from copytradeaster.notifications.models import NotificationSeverity
-    from copytradeaster.trading.master_boundary import master_recovery_loop
-
-    not_ready_reasons: list[str] = []
-    notifications: list[dict] = []
-
+    reasons, notifs = [], []
     app = App.__new__(App)
-    app.stop_event = asyncio.Event()
-    app._master_recovery_requested = asyncio.Event()
+    app.stop_event, app._master_recovery_requested = asyncio.Event(), asyncio.Event()
     app._master_recovery_requested.set()
-    app._master_recovery_reason = "critical:margin_call"
-    app._notification_token = "tok-1"
+    app._master_recovery_reason, app._notification_token = "critical:margin_call", "tok-1"
 
-    async def _fail_boundary(_reason: str) -> bool:
+    async def _fail(_reason: str) -> bool:
         raise TimeoutError("exchange timeout")
 
-    async def _set_not_ready(reason: str) -> None:
-        not_ready_reasons.append(reason)
-
-    async def _emit_notification(**kwargs) -> None:
-        notifications.append(kwargs)
-
-    app._establish_master_boundary = _fail_boundary
-    app._set_master_not_ready = _set_not_ready
-    app._emit_notification = _emit_notification
-
+    app._establish_master_boundary = _fail
+    app._set_master_not_ready = lambda r: _ret(reasons.append(r))
+    app._emit_notification = lambda **kw: _ret(notifs.append(kw))
     await master_recovery_loop(app)
-    assert len(not_ready_reasons) == 1
-    assert not_ready_reasons[0].startswith("critical-resnapshot:margin_call:")
-    assert len(notifications) == 1
-    assert notifications[0]["kind"] == "engine.critical_recovery"
-    assert notifications[0]["severity"] is NotificationSeverity.CRITICAL
+    assert len(reasons) == 1 and reasons[0].startswith("critical-resnapshot:margin_call:")
+    assert len(notifs) == 1 and notifs[0]["kind"] == "engine.critical_recovery"
+    assert notifs[0]["severity"] is NotificationSeverity.CRITICAL
 
 
-@pytest.mark.asyncio
 async def test_establish_master_boundary_drains_active_executor_mutation_and_still_fails_closed():
-    """R3: wait for active executor lock before failing; orphaned unsettled still raises."""
-    from copytradeaster.trading.reconciler import ReconcileReport
-
-    class _FakeExecutor:
+    class _Exec:
         def __init__(self) -> None:
-            self._locks: dict[str, asyncio.Lock] = {"copyc1": asyncio.Lock()}
+            self._locks = {"copyc1": asyncio.Lock()}
 
-        async def wait_until_idle(self, account_id: str) -> None:
-            async with self._locks.setdefault(account_id, asyncio.Lock()):
+        async def wait_until_idle(self, aid: str) -> None:
+            async with self._locks.setdefault(aid, asyncio.Lock()):
                 return
 
-    class _Projector:
-        state = object()
-        generation = 0
-        dirty_symbols: frozenset[str] = frozenset()
-
-        def mark_dirty(self, *symbols: str) -> None:
-            self.dirty_symbols = frozenset(symbols)
-
-        async def rebuild_full(self, _client, _account_id: str) -> None:
-            self.generation += 1
-            self.dirty_symbols = frozenset()
-
-    class _Reconciler:
-        async def reconcile(self, _state, reason: str = ""):
-            del reason
-            return ReconcileReport(per_account={"copyc1": 0})
-
-    class _Settings:
-        async def set_flag(self, _key: str, _value: str) -> None:
-            return None
-
-        async def clear_degraded(self) -> None:
-            return None
-
-    def _make_app(executor: _FakeExecutor, in_flight: list[dict[str, str]]) -> App:
-        app = App.__new__(App)
-        app.master_client = object()
-        app.projector = _Projector()
-        app.reconciler = _Reconciler()
-        app.executor = executor
-        app.settings = _Settings()
-        app._stream_connected = True
-        app._stream_epoch = 1
-        app._master_event_seq = 0
-        app._entry_admission_ready = False
-        app._stream_ready = asyncio.Event()
-        app._ready = False
-        app._master_boundary_active = False
-        app._master_boundary_lock = asyncio.Lock()
-        app._master_recovery_requested = asyncio.Event()
-        app._notification_token = "r3-test"
-
-        async def _no_failures(_report):
-            return []
-
-        async def _unsettled(account_ids: set[str]):
-            return [row for row in in_flight if row["account_id"] in account_ids]
-
-        async def _converged(_report):
-            return None
-
-        async def _noop_notify(**_kwargs):
-            return None
-
-        app._record_sweep_failures = _no_failures
-        app._unsettled_for = _unsettled
-        app._sweep_hold_reason = _converged
-        app._emit_notification = _noop_notify
+    def _make(ex: _Exec, in_flight: list[dict[str, str]]) -> App:
+        st = SimpleNamespace(set_flag=lambda _k, _v: _ret(), clear_degraded=lambda: _ret())
+        rec = SimpleNamespace(
+            reconcile=lambda _s, reason="": _ret(ReconcileReport(per_account={"copyc1": 0}))
+        )
+        app = _boundary_app(ready=False, settings=st, reconciler=rec, executor=ex)
+        app._record_sweep_failures = lambda _r: _ret([])
+        app._unsettled_for = lambda aids: _ret([r for r in in_flight if r["account_id"] in aids])
+        app._sweep_hold_reason = lambda _r: _ret(None)
+        app._emit_notification = lambda **_kw: _ret()
         return app
 
-    # Case 1: live concurrent PLACE_STOP holds executor lock and confirms 20ms later.
-    live_in_flight = [{"account_id": "copyc1", "status": "SENDING"}]
-    live_exec = _FakeExecutor()
-    live_app = _make_app(live_exec, live_in_flight)
+    live_if, live_ex = [{"account_id": "copyc1", "status": "SENDING"}], _Exec()
+    live_app = _make(live_ex, live_if)
 
-    async def _finish_stop() -> None:
-        async with live_exec._locks["copyc1"]:
+    async def _finish() -> None:
+        async with live_ex._locks["copyc1"]:
             await asyncio.sleep(0.02)
-            live_in_flight.clear()
+            live_if.clear()
 
-    holder = asyncio.create_task(_finish_stop())
-    await asyncio.sleep(0)  # let holder acquire the executor lock
+    holder = asyncio.create_task(_finish())
+    await asyncio.sleep(0)
     assert await live_app._establish_master_boundary("periodic-snapshot") is True
     await holder
 
-    # Case 2: orphaned SENDING row (no active lock) still fails closed immediately.
-    orphan_app = _make_app(_FakeExecutor(), [{"account_id": "copyc1", "status": "SENDING"}])
+    orphan = _make(_Exec(), [{"account_id": "copyc1", "status": "SENDING"}])
     with pytest.raises(RuntimeError, match="close-only follower reconciliation incomplete"):
-        await orphan_app._establish_master_boundary("periodic-snapshot")
+        await orphan._establish_master_boundary("periodic-snapshot")

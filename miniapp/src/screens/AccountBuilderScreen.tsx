@@ -1,128 +1,62 @@
-/** Account + Builder screen (nested, Stage 3 part 2 P2.6, эталон 07-account-builder). */
-
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { DISCONNECT_CONFIRM_BODY, DISCONNECT_CONFIRM_TITLE, reasonCopy, stateCopy } from '../accountBuilder'
 import type { AuthContext } from '../api'
-import { AccountBrand, ErrorBox, Row, Sheet } from '../components/ui'
+import { ErrorBox, Row, ScreenFrame, Sheet } from '../components/ui'
 import { describeError } from '../errors'
 import { formatDateFromMs, formatFeeRate, formatTime } from '../format'
-import {
-  DISCONNECT_CONFIRM_BODY,
-  DISCONNECT_CONFIRM_TITLE,
-  reasonCopy,
-  stateCopy,
-} from '../accountBuilder'
+import type { MiniAppResources } from '../resources'
 import { AGENT_EVIDENCE_EXPIRED_NOTE, TRANSPORT_STALE_WARNING } from '../systemStatus'
-import type { AccountBuilderDTO } from '../types'
-import { railSpeaks } from '../live'
-import { MiniAppResources } from '../resources'
-import { useLiveSnapshot, useResource, useScreenResources } from '../useResource'
-import { strengthForMutation, useUnknownMutationResolver } from '../useMutation'
 import { useAccountBuilderActions, type ReauthState } from '../useAccountBuilderActions'
+import { useUnknownMutationResolver } from '../useMutation'
+import { useResourceScreen, useScreenResources } from '../useResource'
 
-type LoadState =
-  | { kind: 'loading' }
-  | { kind: 'ready'; dto: AccountBuilderDTO; transportStale: boolean; evidenceExpired: boolean }
-  | { kind: 'error'; code: string }
-
-const REAUTH_BUTTON_LABEL: Record<ReauthState['kind'], string> = {
-  idle: 'Переавторизовать',
-  preparing: 'Готовим данные…',
-  signing: 'Ожидает подписи…',
-  submitting: 'Подтверждаем…',
-  failed: 'Переавторизовать',
+const REAUTH_LABEL: Record<ReauthState['kind'], string> = {
+  idle: 'Переавторизовать', preparing: 'Готовим данные…', signing: 'Ожидает подписи…',
+  submitting: 'Подтверждаем…', failed: 'Переавторизовать',
 }
+const LOADING_SKELETONS = [
+  { height: 148, label: 'Загрузка аккаунта' },
+  { height: 64, label: 'Загрузка проверки' },
+  { height: 220 },
+]
+const permText = (val: boolean | null | undefined, yes: string, no: string) =>
+  val == null ? 'Не удалось проверить' : val ? yes : no
 
 export function AccountBuilderScreen({
-  auth,
-  accountMasked,
-  environment,
-  active = true,
-  onNotConnected,
-  resources: providedResources,
-  foregroundSignal,
-  setBackOverride,
+  auth, accountMasked, environment, active = true, onNotConnected,
+  resources: providedResources, foregroundSignal, setBackOverride,
 }: {
-  auth: AuthContext
-  accountMasked?: string | null
-  environment?: string | null
-  active?: boolean
-  onNotConnected: () => void
-  resources?: MiniAppResources
-  foregroundSignal?: number
-  /** Nested-shell modal stack hook: visible confirmation Sheet handles Back first. */
+  auth: AuthContext; accountMasked?: string | null; environment?: string | null; active?: boolean
+  onNotConnected: () => void; resources?: MiniAppResources; foregroundSignal?: number
   setBackOverride?: (handler: (() => boolean) | null) => void
 }) {
   const [openedAt] = useState(() => Date.now())
   const [expiryReached, setExpiryReached] = useState(false)
   const resources = useScreenResources(providedResources, auth)
-  const liveSnapshot = useLiveSnapshot(resources)
-  const ownerMutationState = resources.mutationState('account-builder')
-  const ownerActing = ownerMutationState !== null
-  const ownerActive = ownerMutationState === 'active'
+  const ownerState = resources.mutationState('account-builder')
+  const ownerActing = ownerState !== null
+  const ownerActive = ownerState === 'active'
   const ownerUnknownReason = resources.mutationUnknownReason('account-builder')
 
-  // P0-FE-LOCK: force strength='strong' when reauthorization outcome is unknown
-  // so uncertainty resolves automatically even on a healthy live WebSocket.
-  const { snapshot, refresh: refreshResource } = useResource({
-    resources,
-    key: 'accountBuilder',
-    active,
-    strength: strengthForMutation('weak', ownerUnknownReason === 'account-reauthorize'),
-    foregroundSignal,
+  const { snapshot, refresh: refreshResource, transportUnhealthy, railOwnsOutage } = useResourceScreen({
+    resources, key: 'accountBuilder', active, strength: 'weak',
+    forceStrong: ownerUnknownReason === 'account-reauthorize', foregroundSignal,
   })
-  const resourceDto = snapshot.data
+  const dto = snapshot.data
   const expired = Boolean(
-    resourceDto?.agent_expires_at_ms &&
-      (resourceDto.agent_expires_at_ms <= openedAt ||
-        resourceDto.agent_expires_at_ms <= snapshot.receivedAt ||
-        expiryReached),
+    dto?.agent_expires_at_ms &&
+      (dto.agent_expires_at_ms <= openedAt || dto.agent_expires_at_ms <= snapshot.receivedAt || expiryReached),
   )
-  const builderTransportUnhealthy =
-    snapshot.error !== null || liveSnapshot.health === 'stale'
-  const evidenceExpired = expired && resourceDto !== null
-  const railOwnsOutage = railSpeaks(liveSnapshot, resourceDto !== null)
-  const resourceTransportStale =
-    resourceDto !== null && builderTransportUnhealthy && !railOwnsOutage && !evidenceExpired
-  const load: LoadState = resourceDto
-    ? {
-        kind: 'ready',
-        dto: resourceDto,
-        transportStale: resourceTransportStale,
-        evidenceExpired,
-      }
-    : snapshot.error
-      ? { kind: 'error', code: snapshot.error }
-      : { kind: 'loading' }
+  const evidenceExpired = expired && dto !== null
+  const transportStale = dto !== null && transportUnhealthy && !railOwnsOutage && !evidenceExpired
 
-  useUnknownMutationResolver({
-    resources,
-    mutationKey: 'account-builder',
-    snapshot,
-    onlyReason: 'account-reauthorize',
-  })
+  useUnknownMutationResolver({ resources, mutationKey: 'account-builder', snapshot, onlyReason: 'account-reauthorize' })
 
   const {
-    refreshing,
-    reauth,
-    setReauth,
-    pendingDisconnect,
-    setPendingDisconnect,
-    acting,
-    fatalError,
-    refresh,
-    startReauthorize,
-    signReauthorize,
-    startDisconnect,
-    confirmDisconnect,
+    refreshing, reauth, setReauth, pendingDisconnect, setPendingDisconnect,
+    acting, fatalError, refresh, startReauthorize, signReauthorize, startDisconnect, confirmDisconnect,
   } = useAccountBuilderActions({
-    auth,
-    environment,
-    resources,
-    resourceDto,
-    ownerActing,
-    ownerUnknownReason,
-    refreshResource,
-    onNotConnected,
+    auth, environment, resources, resourceDto: dto, ownerActing, ownerUnknownReason, refreshResource, onNotConnected,
   })
 
   const closeDisconnectSheetFromBack = useCallback(() => {
@@ -137,237 +71,113 @@ export function AccountBuilderScreen({
   }, [closeDisconnectSheetFromBack, pendingDisconnect, setBackOverride])
 
   useEffect(() => {
-    const expiresAt = resourceDto?.agent_expires_at_ms ?? null
+    const expiresAt = dto?.agent_expires_at_ms ?? null
     // oxlint-disable-next-line react/set-state-in-effect
     setExpiryReached(false)
     if (!expiresAt) return
     let timer: number | null = null
     const arm = () => {
       const remaining = expiresAt - Date.now()
-      if (remaining <= 0) {
-        setExpiryReached(true)
-        return
-      }
+      if (remaining <= 0) { setExpiryReached(true); return }
       timer = window.setTimeout(arm, Math.min(remaining, 2_147_483_647))
     }
     arm()
-    return () => {
-      if (timer !== null) window.clearTimeout(timer)
-    }
-  }, [resourceDto?.agent_expires_at_ms])
+    return () => { if (timer !== null) window.clearTimeout(timer) }
+  }, [dto?.agent_expires_at_ms])
 
   const reproofedExpiry = useRef<number | null>(null)
   useEffect(() => {
-    if (!expired || resourceDto === null) return
-    const deadline = resourceDto.agent_expires_at_ms ?? null
+    if (!expired || !dto) return
+    const deadline = dto.agent_expires_at_ms ?? null
     if (reproofedExpiry.current === deadline) return
     reproofedExpiry.current = deadline
     void refreshResource('weak').catch(() => {})
-  }, [expired, refreshResource, resourceDto])
+  }, [expired, refreshResource, dto])
 
-  const brand = <AccountBrand accountMasked={accountMasked} environment={environment} />
-
-  if (load.kind === 'loading') {
+  if (!dto) {
     return (
-      <div className="screen">
-        {brand}
-        <h1 className="h1" style={{ marginTop: 4 }}>
-          Подключение Aster
-        </h1>
-        <div className="skeleton" style={{ minHeight: 148 }} aria-label="Загрузка аккаунта" />
-        <div className="skeleton" style={{ minHeight: 64 }} aria-label="Загрузка проверки" />
-        <div className="skeleton" style={{ minHeight: 220 }} />
-      </div>
+      <ScreenFrame
+        title="Подключение Aster" accountMasked={accountMasked} environment={environment}
+        loading={!snapshot.error} skeletons={LOADING_SKELETONS} error={snapshot.error} showErrorCode
+      />
     )
   }
 
-  if (load.kind === 'error') {
-    const error = describeError(load.code)
-    return (
-      <div className="screen">
-        {brand}
-        <h1 className="h1" style={{ marginTop: 4 }}>
-          Подключение Aster
-        </h1>
-        <ErrorBox title={error.title} hint={error.hint} code={load.code} />
-      </div>
-    )
-  }
-
-  const { dto, transportStale, evidenceExpired: expiredEvidence } = load
   const hero = transportStale
     ? { label: 'Данные устарели', tone: 'warning' as const }
-    : expiredEvidence
+    : evidenceExpired
       ? { label: 'Требуется проверка', tone: 'warning' as const }
       : stateCopy(dto.state)
-  const canReauthorize = dto.remediation === 'reauthorize'
-  const reauthBusy =
-    reauth.kind === 'preparing' || reauth.kind === 'signing' || reauth.kind === 'submitting'
+  const reauthBusy = reauth.kind === 'preparing' || reauth.kind === 'signing' || reauth.kind === 'submitting'
+  const accountRows: Array<[string, string]> = [
+    ['Aster-аккаунт', dto.account_masked ?? '—'],
+    ['Agent', dto.signer_masked ?? '—'],
+    ...(dto.identity_source === 'builder'
+      ? [
+          ['Builder', dto.builder_name || '—'],
+          ['Адрес Builder', dto.builder_address_masked ?? '—'],
+          ['Комиссия Builder', dto.max_fee_rate ? formatFeeRate(dto.max_fee_rate) : '—'],
+        ] as Array<[string, string]>
+      : [['Builder', 'Не используется'] as [string, string]]),
+  ]
+  const permRows: Array<[string, string, string?]> = [
+    ['Торговля фьючерсами', permText(dto.permission.can_perp_trade, 'Разрешена', 'Запрещена'), dto.permission.can_perp_trade === false ? 'tone-danger' : undefined],
+    ['Вывод средств', permText(dto.permission.can_withdraw, 'Разрешён', 'Запрещён'), dto.permission.can_withdraw ? 'tone-danger' : undefined],
+    ['Действует до', dto.agent_expires_at_ms ? formatDateFromMs(dto.agent_expires_at_ms) : 'Неизвестно'],
+    ['Подтверждение Builder', dto.verified_at ? formatTime(dto.verified_at) : dto.state === 'not_applicable' ? 'Не требуется' : 'Нет подтверждения'],
+    ...(dto.last_check_at ? [['Последняя проверка', formatTime(dto.last_check_at)] as [string, string]] : []),
+  ]
 
   return (
-    <div className="screen">
-      {brand}
-      <h1 className="h1" style={{ marginTop: 4 }}>
-        Подключение Aster
-      </h1>
-
+    <ScreenFrame title="Подключение Aster" accountMasked={accountMasked} environment={environment}>
       <section className={`status-hero tone-${hero.tone}`} aria-live="polite">
         <div className="status-hero-state">{hero.label}</div>
         <div className="status-hero-reason">{reasonCopy(dto.reason)}</div>
         <span className={`dot ${hero.tone === 'muted' ? '' : hero.tone}`} aria-hidden />
       </section>
-
-      {transportStale && (
-        <div className="transport-stale" role="status">
-          {TRANSPORT_STALE_WARNING}
-        </div>
-      )}
-
-      {expiredEvidence && !transportStale && (
-        <div className="stale-note" role="status">
-          {AGENT_EVIDENCE_EXPIRED_NOTE}
-        </div>
-      )}
-
+      {transportStale && <div className="transport-stale" role="status">{TRANSPORT_STALE_WARNING}</div>}
+      {evidenceExpired && !transportStale && <div className="stale-note" role="status">{AGENT_EVIDENCE_EXPIRED_NOTE}</div>}
       <div className="kv-list" aria-label="Данные аккаунта">
-        <Row label="Aster-аккаунт" value={dto.account_masked ?? '—'} />
-        <Row label="Agent" value={dto.signer_masked ?? '—'} />
-        {dto.identity_source === 'builder' ? (
-          <>
-            <Row label="Builder" value={dto.builder_name || '—'} />
-            <Row label="Адрес Builder" value={dto.builder_address_masked ?? '—'} />
-            <Row
-              label="Комиссия Builder"
-              value={dto.max_fee_rate ? formatFeeRate(dto.max_fee_rate) : '—'}
-            />
-          </>
-        ) : (
-          <Row label="Builder" value="Не используется" />
-        )}
+        {accountRows.map(([label, value]) => <Row key={label} label={label} value={value} />)}
       </div>
-
       <div className="kv-list" aria-label="Разрешения Agent">
-        <Row
-          label="Торговля фьючерсами"
-          value={dto.permission.can_perp_trade == null ? 'Не удалось проверить' : dto.permission.can_perp_trade ? 'Разрешена' : 'Запрещена'}
-          valueClass={dto.permission.can_perp_trade === false ? 'tone-danger' : undefined}
-        />
-        <Row
-          label="Вывод средств"
-          value={dto.permission.can_withdraw == null ? 'Не удалось проверить' : dto.permission.can_withdraw ? 'Разрешён' : 'Запрещён'}
-          valueClass={dto.permission.can_withdraw ? 'tone-danger' : undefined}
-        />
-        <Row
-          label="Действует до"
-          value={dto.agent_expires_at_ms ? formatDateFromMs(dto.agent_expires_at_ms) : 'Неизвестно'}
-        />
-        <Row
-          label="Подтверждение Builder"
-          value={
-            dto.verified_at
-              ? formatTime(dto.verified_at)
-              : dto.state === 'not_applicable'
-                ? 'Не требуется'
-                : 'Нет подтверждения'
-          }
-        />
-        {dto.last_check_at && <Row label="Последняя проверка" value={formatTime(dto.last_check_at)} />}
+        {permRows.map(([label, value, valueClass]) => <Row key={label} label={label} value={value} valueClass={valueClass} />)}
       </div>
-
       {fatalError && <ErrorBox title="Действие не выполнено" hint={describeError(fatalError).hint} code={fatalError} />}
-
       <div className="actions">
-        <button
-          type="button"
-          className="btn btn-secondary"
-          disabled={refreshing || reauthBusy || acting || ownerActive}
-          onClick={() => void refresh()}
-        >
+        <button type="button" className="btn btn-secondary" disabled={refreshing || reauthBusy || acting || ownerActive} onClick={() => void refresh()}>
           {refreshing ? 'Проверяем…' : 'Перепроверить разрешения'}
         </button>
-
-        {canReauthorize && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={reauthBusy || refreshing || acting || ownerActing}
-            onClick={() => void startReauthorize()}
-          >
-            {REAUTH_BUTTON_LABEL[reauth.kind]}
+        {dto.remediation === 'reauthorize' && (
+          <button type="button" className="btn btn-primary" disabled={reauthBusy || refreshing || acting || ownerActing} onClick={() => void startReauthorize()}>
+            {REAUTH_LABEL[reauth.kind]}
           </button>
         )}
       </div>
-
       {reauth.kind === 'signing' && (
         <section className="info-box" aria-live="polite">
-          <span>
-            Подпишите обновление авторизации тем же кошельком. Новый Agent не создаётся, аккаунт
-            останется на паузе.
-          </span>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={ownerActing}
-            onClick={() => void signReauthorize()}
-          >
-            Подписать в кошельке
-          </button>
+          <span>Подпишите обновление авторизации тем же кошельком. Новый Agent не создаётся, аккаунт останется на паузе.</span>
+          <button type="button" className="btn btn-primary" disabled={ownerActing} onClick={() => void signReauthorize()}>Подписать в кошельке</button>
         </section>
       )}
-
       {reauth.kind === 'failed' && (
-        <ErrorBox
-          title="Переавторизация не выполнена"
-          hint={describeError(reauth.code).hint}
-          code={reauth.code}
-        >
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => setReauth({ kind: 'idle' })}
-          >
-            Закрыть
-          </button>
+        <ErrorBox title="Переавторизация не выполнена" hint={describeError(reauth.code).hint} code={reauth.code}>
+          <button type="button" className="btn btn-secondary" onClick={() => setReauth({ kind: 'idle' })}>Закрыть</button>
         </ErrorBox>
       )}
-
       <div className="actions actions-danger">
-        <button
-          type="button"
-          className="btn btn-danger"
-          disabled={acting || reauthBusy || ownerActing}
-          onClick={() => void startDisconnect()}
-        >
+        <button type="button" className="btn btn-danger" disabled={acting || reauthBusy || ownerActing} onClick={() => void startDisconnect()}>
           {acting && !pendingDisconnect ? 'Готовим…' : 'Отключить аккаунт'}
         </button>
       </div>
-
       {pendingDisconnect && (
-        <Sheet
-          title={DISCONNECT_CONFIRM_TITLE}
-          body={DISCONNECT_CONFIRM_BODY}
-          onClose={() => {
-            if (!acting) setPendingDisconnect(null)
-          }}
-        >
-          <button
-            type="button"
-            className="btn btn-danger"
-            disabled={acting || ownerActing}
-            onClick={() => void confirmDisconnect()}
-          >
+        <Sheet title={DISCONNECT_CONFIRM_TITLE} body={DISCONNECT_CONFIRM_BODY} onClose={() => { if (!acting) setPendingDisconnect(null) }}>
+          <button type="button" className="btn btn-danger" disabled={acting || ownerActing} onClick={() => void confirmDisconnect()}>
             {acting || ownerActing ? 'Отключаем…' : 'Подтвердить отключение'}
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => setPendingDisconnect(null)}
-            disabled={acting}
-          >
-            Отмена
-          </button>
+          <button type="button" className="btn btn-secondary" onClick={() => setPendingDisconnect(null)} disabled={acting}>Отмена</button>
         </Sheet>
       )}
-    </div>
+    </ScreenFrame>
   )
 }

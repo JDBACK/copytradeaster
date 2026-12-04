@@ -1,32 +1,67 @@
-"""Activity timeline, trade history, episode money, and event feed DTOs."""
+"""Position summaries, activity timeline, trade history, episode money, and event feed DTOs."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 
-from copytradeaster.application.dto.positions import PositionSide
+from copytradeaster.application.dto.status import SystemState
+
+
+class PositionSide(StrEnum):
+    LONG = "LONG"
+    SHORT = "SHORT"
+
+
+class PositionProtectionState(StrEnum):
+    PROTECTED = "protected"
+    MISSING_STOP = "missing_stop"
+    PARTIAL_STOP = "partial_stop"
+    DUPLICATE_STOP = "duplicate_stop"
+    UNCONFIRMED = "unconfirmed"
+
+
+@dataclass(frozen=True, slots=True)
+class PositionSummaryDTO:
+    symbol: str
+    side: PositionSide
+    qty: Decimal
+    entry_price: Decimal
+    mark_price: Decimal
+    unrealized_profit: Decimal
+    leverage: int
+    protection_state: PositionProtectionState
+    stop_price: Decimal | None = None
+    take_profit_price: Decimal | None = None
+    risk_to_stop_usdt: Decimal | None = None
+    quantity_asset: str | None = None
+    trade_ref: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PositionPageDTO:
+    positions: tuple[PositionSummaryDTO, ...] = ()
+    count: int = 0
+    system_state: SystemState = SystemState.UNKNOWN
+    snapshot_captured_at: datetime | None = None
+    is_stale: bool = False
+    message: str | None = None
 
 
 class ActivityCategory(StrEnum):
-    """High-level grouping for the read-only Activity timeline."""
-
     TRADE = "trade"
     SYSTEM = "system"
 
 
 class ActivityStatus(StrEnum):
-    """Terminal or in-flight state exposed to the Mini App."""
-
     COMPLETED = "completed"
     PENDING = "pending"
     FAILED = "failed"
 
 
 class ActivityFilter(StrEnum):
-    """Filter values accepted by the activity use case and HTTP endpoint."""
-
     ALL = "all"
     TRADE = "trade"
     SYSTEM = "system"
@@ -34,8 +69,6 @@ class ActivityFilter(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ActivityItem:
-    """Safe Activity DTO shown in the Mini App timeline."""
-
     category: ActivityCategory
     title: str
     status: ActivityStatus
@@ -55,8 +88,6 @@ class ActivityPage:
 
 
 class HistoryQuality(StrEnum):
-    """Episode completeness as proven by the history layer."""
-
     COMPLETE = "complete"
     PARTIAL_HISTORY = "partial_history"
 
@@ -74,8 +105,6 @@ class EpisodeSource(StrEnum):
 
 
 class MoneyState(StrEnum):
-    """Per-component money completeness as proven by the C5 accountant."""
-
     COMPLETE = "complete"
     PARTIAL = "partial"
     UNAVAILABLE = "unavailable"
@@ -83,8 +112,6 @@ class MoneyState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class MoneyComponent:
-    """One proven cost component: canonical amount plus its own proof state."""
-
     known_amount: str
     state: MoneyState
     issues: tuple[str, ...] = ()
@@ -92,8 +119,6 @@ class MoneyComponent:
 
 @dataclass(frozen=True, slots=True)
 class EpisodeMoneyView:
-    """Proof-driven money for one episode (C5, plan §23.6)."""
-
     gross: str
     net: str | None
     commission: MoneyComponent
@@ -107,8 +132,6 @@ class EpisodeMoneyView:
 
 @dataclass(frozen=True, slots=True)
 class TradeListItem:
-    """One follower episode for the closed/open lists."""
-
     trade_ref: str
     symbol: str
     quantity_asset: str | None
@@ -138,8 +161,6 @@ class TradeListPage:
 
 @dataclass(frozen=True, slots=True)
 class FillFacts:
-    """One episode share of one exchange execution (C2, plan §23.3)."""
-
     trade_id: str
     order_id: str
     side: str
@@ -155,8 +176,6 @@ class FillFacts:
 
 @dataclass(frozen=True, slots=True)
 class TradeEventItem:
-    """Structured user event: the frontend formats copy, never facts."""
-
     event_ref: str
     kind: str
     trade_ref: str | None
@@ -167,8 +186,6 @@ class TradeEventItem:
 
 @dataclass(frozen=True, slots=True)
 class TradeEventsPage:
-    """One episode's fills plus its user events, paged independently."""
-
     fills: tuple[FillFacts, ...] = ()
     events: tuple[TradeEventItem, ...] = ()
     next_cursor: str | None = None
@@ -180,8 +197,6 @@ class TradeEventsPage:
 
 @dataclass(frozen=True, slots=True)
 class PendingOperation:
-    """One unsettled journal command, without ids or payloads."""
-
     symbol: str | None
     operation: str
     state: str
@@ -199,8 +214,6 @@ class ActivityFeedPage:
 
 @dataclass(frozen=True, slots=True)
 class TradeDetailDTO:
-    """One episode with its money breakdown and provenance."""
-
     trade: TradeListItem
     entry_qty: str
     exit_qty: str
@@ -212,26 +225,3 @@ class TradeDetailDTO:
     position_side: str
     result_state: str = "gross_only"
     money: EpisodeMoneyView | None = None
-
-
-__all__ = [
-    "ActivityCategory",
-    "ActivityFeedPage",
-    "ActivityFilter",
-    "ActivityItem",
-    "ActivityPage",
-    "ActivityStatus",
-    "EpisodeMoneyView",
-    "EpisodeSource",
-    "FillFacts",
-    "HistoryQuality",
-    "MoneyComponent",
-    "MoneyState",
-    "PendingOperation",
-    "TradeDetailDTO",
-    "TradeEventItem",
-    "TradeEventsPage",
-    "TradeListItem",
-    "TradeListPage",
-    "TradeState",
-]

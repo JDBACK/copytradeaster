@@ -1,27 +1,10 @@
-/** Pure System Status view-model (Stage 3 part 2, P2.5).
- *
- * Maps the authoritative backend StatusDTO into row values shown on the
- * System Status screen.  Nothing here invents facts: health comes only from
- * `dto.state`, and an unknown runtime remediation value is never executable. */
-
 import { isBuilderVerified } from './accountBuilder'
 import { formatTime } from './format'
-import {
-  formatAge,
-  type LabeledTone,
-  type StatusTone,
-  type TrustItem,
-} from './statusTones'
+import { formatAge, type LabeledTone, type StatusTone, type TrustItem } from './statusTones'
 import { TRUST_STEP } from './trustSteps'
 import type {
-  AsterState,
-  CopyState,
-  PermissionsState,
-  StatusDTO,
-  StatusReason,
-  StatusRemediation,
-  StatusState,
-  SystemState,
+  AsterState, CopyState, PermissionsState, StatusDTO, StatusReason,
+  StatusRemediation, StatusState, SystemState,
 } from './types'
 
 export { formatAge, type StatusTone }
@@ -29,6 +12,8 @@ export type StatusValue = LabeledTone
 export type StatusTrustItem = TrustItem
 
 const UNKNOWN_STATUS: StatusValue = { label: 'Неизвестно', tone: 'muted' }
+const UNCHECKED_PERMISSIONS: StatusValue = { label: 'Не проверены', tone: 'muted' }
+const PERMISSION_EVIDENCE_TTL_S = 60
 
 const OVERALL_MAP: Record<StatusState, StatusValue> = {
   ready: { label: 'Всё работает', tone: 'success' },
@@ -80,46 +65,29 @@ const REASON_COPY_MAP: Record<StatusReason, string | null> = {
   copy_degraded: 'Копирование требует проверки.',
 }
 
-/** Overall health block: only backend `state=ready` reads healthy. */
-export function overallValue(state: StatusState | undefined): StatusValue {
-  return (state && OVERALL_MAP[state]) || UNKNOWN_STATUS
-}
+const lookupValue = <K extends string>(
+  map: Partial<Record<K, StatusValue>>,
+  key: K | undefined,
+  fallback: StatusValue = UNKNOWN_STATUS,
+): StatusValue => (key && map[key]) || fallback
 
-export function systemRowValue(state: SystemState | undefined): StatusValue {
-  return (state && SYSTEM_ROW_MAP[state]) || UNKNOWN_STATUS
-}
+export const overallValue = (state: StatusState | undefined): StatusValue => lookupValue(OVERALL_MAP, state)
+export const systemRowValue = (state: SystemState | undefined): StatusValue => lookupValue(SYSTEM_ROW_MAP, state)
+export const copyRowValue = (state: CopyState | undefined): StatusValue => lookupValue(COPY_ROW_MAP, state)
+export const asterRowValue = (state: AsterState | undefined): StatusValue => lookupValue(ASTER_ROW_MAP, state)
+export const permissionsRowValue = (state: PermissionsState | undefined): StatusValue =>
+  lookupValue(PERMISSIONS_ROW_MAP, state, UNCHECKED_PERMISSIONS)
 
-export function copyRowValue(state: CopyState | undefined): StatusValue {
-  return (state && COPY_ROW_MAP[state]) || UNKNOWN_STATUS
-}
-
-export function asterRowValue(state: AsterState | undefined): StatusValue {
-  return (state && ASTER_ROW_MAP[state]) || UNKNOWN_STATUS
-}
-
-export function permissionsRowValue(state: PermissionsState | undefined): StatusValue {
-  return (state && PERMISSIONS_ROW_MAP[state]) || { label: 'Не проверены', tone: 'muted' }
-}
-
-/** Backend evidence TTL for a signed permission check (service.py). */
-const PERMISSION_EVIDENCE_TTL_S = 60
-
-/** Does the app have to re-prove permissions on open? */
 export function needsPermissionReproof(dto: {
   permissions_state: PermissionsState
   age_seconds?: number | null
 }): boolean {
   if (dto.permissions_state !== 'valid') return true
-  const age = dto.age_seconds
-  if (typeof age !== 'number' || !Number.isFinite(age)) return true
-  return age > PERMISSION_EVIDENCE_TTL_S
+  return typeof dto.age_seconds !== 'number' || !Number.isFinite(dto.age_seconds) || dto.age_seconds > PERMISSION_EVIDENCE_TTL_S
 }
 
 export function positionsRowValue(count: number | null | undefined): StatusValue {
-  if (typeof count !== 'number' || !Number.isFinite(count)) {
-    return { label: '—', tone: 'muted' }
-  }
-  return { label: String(count), tone: 'muted' }
+  return { label: typeof count === 'number' && Number.isFinite(count) ? String(count) : '—', tone: 'muted' }
 }
 
 export function lastCheckRowValue(
@@ -130,37 +98,21 @@ export function lastCheckRowValue(
   return { label: `${formatTime(lastCheckAt)} · ${formatAge(ageSeconds)}`, tone: 'muted' }
 }
 
-/** Typed reason copy; null means no banner (fresh `none`). */
-export function reasonCopy(reason: StatusReason | undefined): string | null {
-  if (!reason) return null
-  return REASON_COPY_MAP[reason] ?? null
+export const reasonCopy = (reason: StatusReason | undefined): string | null =>
+  reason ? (REASON_COPY_MAP[reason] ?? null) : null
+
+export function remediationOf(remediation: StatusRemediation | string | null | undefined): StatusRemediation | null {
+  return remediation === 'refresh' || remediation === 'open_bot' ? remediation : null
 }
 
-/** Closed remediation mapping: unknown runtime values never execute. */
-export function remediationOf(
-  remediation: StatusRemediation | string | null | undefined,
-): StatusRemediation | null {
-  if (remediation === 'refresh' || remediation === 'open_bot') return remediation
-  return null
-}
-
-/** Trust rail over StatusDTO evidence (Кошелёк -> Agent -> Builder -> Сверка). */
 export function statusTrust(dto: StatusDTO): StatusTrustItem[] {
   return [
     { key: 'wallet', label: TRUST_STEP.wallet, done: Boolean(dto.account_masked) },
-    {
-      key: 'agent',
-      label: TRUST_STEP.agent,
-      done: Boolean(dto.signer_masked) && dto.permissions_state === 'valid',
-    },
+    { key: 'agent', label: TRUST_STEP.agent, done: Boolean(dto.signer_masked) && dto.permissions_state === 'valid' },
     { key: 'builder', label: TRUST_STEP.builder, done: isBuilderVerified(dto) },
     { key: 'sync', label: TRUST_STEP.sync, done: dto.state === 'ready' },
   ]
 }
 
-/** Marker shown when the transport failed but a previous DTO stays on screen. */
-export const TRANSPORT_STALE_WARNING =
-  'Связь с сервером потеряна. Показаны последние полученные данные.'
-
-/** Marker for our own verification deadline passing, not a transport failure. */
+export const TRANSPORT_STALE_WARNING = 'Связь с сервером потеряна. Показаны последние полученные данные.'
 export const AGENT_EVIDENCE_EXPIRED_NOTE = 'Срок подтверждения истёк — проверяем заново.'

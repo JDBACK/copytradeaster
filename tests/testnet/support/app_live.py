@@ -20,9 +20,9 @@ async def arm_manual_master_admission(app: Any, client: Any) -> None:
     await app.projector.rebuild_full(client, "main")
     if app.projector.dirty_symbols:
         pytest.fail(f"master baseline stayed dirty: {sorted(app.projector.dirty_symbols)}")
-    app._stream_connected = True  # noqa: SLF001 - explicit live harness seam
-    app._entry_admission_ready = True  # noqa: SLF001 - explicit live harness seam
-    if not app._master_entry_admitted():  # noqa: SLF001 - assert the exact production predicate
+    app._stream_connected = True
+    app._entry_admission_ready = True
+    if not app._master_entry_admitted():
         pytest.fail("controlled master admission could not be established")
 
 

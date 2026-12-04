@@ -7,498 +7,178 @@ from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from aiogram import Bot, F, Router
+from aiogram import Bot, Router
 from aiogram.exceptions import AiogramError
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import Message
 
-from copytradeaster.application.models import (
-    ApplicationError,
-    ApplicationProtocol,
-    Confirmation,
-    ConfirmationAction,
-    CopyState,
-    DashboardDTO,
-    RiskUpdateInput,
-    UserContext,
-)
-from copytradeaster.config import Settings
+from copytradeaster.application import models as m
+from copytradeaster.telegram import menu as tg_menu
 from copytradeaster.telegram.confirmations import SingleUseConfirmationStore
 from copytradeaster.telegram.flow import RiskFlow
-from copytradeaster.telegram.menu import (
-    MenuAction,
-    MenuCallback,
-    MenuEngine,
-    MenuView,
-    render_account,
-    render_confirmation,
-    render_error,
-    render_prompt,
-)
 from copytradeaster.telegram.routers.common import (
+    MenuCall,
     _admin_allowed,
-    _callback_scope,
-    _open_callback_view,
+    _open_view,
+    register_menu_action,
 )
 
-_CONFIRMATION_ACTION_MAP: dict[MenuAction, ConfirmationAction] = {
-    MenuAction.RESUME: ConfirmationAction.RESUME,
-    MenuAction.DISCONNECT: ConfirmationAction.DISCONNECT,
-    MenuAction.ADMIN_PAUSE: ConfirmationAction.GLOBAL_PAUSE,
-    MenuAction.ADMIN_RESUME: ConfirmationAction.GLOBAL_RESUME,
-    MenuAction.ADMIN_EMERGENCY: ConfirmationAction.GLOBAL_EMERGENCY,
+_CONFIRMATION_ACTION_MAP: dict[tg_menu.MenuAction, m.ConfirmationAction] = {
+    tg_menu.MenuAction.RESUME: m.ConfirmationAction.RESUME,
+    tg_menu.MenuAction.DISCONNECT: m.ConfirmationAction.DISCONNECT,
+    tg_menu.MenuAction.ADMIN_PAUSE: m.ConfirmationAction.GLOBAL_PAUSE,
+    tg_menu.MenuAction.ADMIN_RESUME: m.ConfirmationAction.GLOBAL_RESUME,
+    tg_menu.MenuAction.ADMIN_EMERGENCY: m.ConfirmationAction.GLOBAL_EMERGENCY,
 }
 _ADMIN_CONFIRM_MENU_ACTIONS = frozenset(
     {
-        MenuAction.ADMIN_PAUSE,
-        MenuAction.ADMIN_RESUME,
-        MenuAction.ADMIN_EMERGENCY,
+        tg_menu.MenuAction.ADMIN_PAUSE,
+        tg_menu.MenuAction.ADMIN_RESUME,
+        tg_menu.MenuAction.ADMIN_EMERGENCY,
     }
 )
 _ADMIN_CONFIRM_HANDLERS: dict[
-    ConfirmationAction,
-    Callable[[ApplicationProtocol, int, Confirmation], Awaitable[Any]],
+    m.ConfirmationAction,
+    Callable[[m.ApplicationProtocol, int, m.Confirmation], Awaitable[Any]],
 ] = {
-    ConfirmationAction.GLOBAL_PAUSE: lambda app, uid, conf: app.admin_pause(uid, conf),
-    ConfirmationAction.GLOBAL_RESUME: lambda app, uid, conf: app.admin_resume(uid, conf),
-    ConfirmationAction.GLOBAL_EMERGENCY: lambda app, uid, conf: app.admin_emergency(uid, conf),
+    m.ConfirmationAction.GLOBAL_PAUSE: lambda app, uid, conf: app.admin_pause(uid, conf),
+    m.ConfirmationAction.GLOBAL_RESUME: lambda app, uid, conf: app.admin_resume(uid, conf),
+    m.ConfirmationAction.GLOBAL_EMERGENCY: lambda app, uid, conf: app.admin_emergency(uid, conf),
 }
 
 
-def create_settings_router(
-    confirmations: SingleUseConfirmationStore | None = None,
-) -> Router:
+def _confirm_target(call: MenuCall) -> tuple[int, int | None]:
+    msg = call.query.message
+    return (
+        msg.chat.id if hasattr(msg, "chat") else call.ctx.chat_id,
+        msg.message_id if hasattr(msg, "message_id") else None,
+    )
+
+
+def create_settings_router(confirmations: SingleUseConfirmationStore | None = None) -> Router:
     router = Router(name="telegram_settings")
-    confirmation_store = confirmations or SingleUseConfirmationStore()
+    store = confirmations or SingleUseConfirmationStore()
+    act = tg_menu.MenuAction
 
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.STATUS))
-    async def status(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if accepted:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.status(user_context.user_id, callback_data.revision + 1),
-                )
+    async def _risk_edit(c: MenuCall) -> tg_menu.MenuView:
+        if c.data.key != "risk":
+            await c.state.clear()
+            return tg_menu.render_error("Доступно только изменение риска на стоп.", c.rev)
+        await c.state.update_data(risk_field=c.data.key)
+        await c.state.set_state(RiskFlow.value)
+        return tg_menu.render_prompt(
+            "Введите риск на стоп в процентах (например, 1).\nМожно отменить командой /cancel.",
+            c.rev,
+        )
 
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.STATUS_REFRESH))
-    async def status_refresh(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if accepted:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.status(
-                        user_context.user_id,
-                        callback_data.revision + 1,
-                        refresh=True,
-                    ),
-                )
+    async def _risk_preset(c: MenuCall) -> tg_menu.MenuView:
+        frac = _parse_risk_preset(c.data.key, c.data.page)
+        await c.require_app().update_risk(c.uid, m.RiskUpdateInput(risk_percent=frac))
+        return await c.menu.risk(c.uid, c.rev)
 
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.RISK))
-    async def risk(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if accepted:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.risk(user_context.user_id, callback_data.revision + 1),
-                )
+    async def _notifications_toggle(c: MenuCall) -> tg_menu.MenuView:
+        app = c.require_app()
+        await app.set_notifications(c.uid, not (await app.notification_settings(c.uid)).enabled)
+        return await c.menu.notifications(c.uid, c.rev)
 
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.RISK_EDIT))
-    async def risk_edit(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        menu: MenuEngine,
-        bot: Bot,
-        state: FSMContext,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(query, callback_data, menu, user_context) as accepted:
-            if not accepted:
-                return
-            if callback_data.key != "risk":
-                await state.clear()
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    render_error(
-                        "Доступно только изменение риска на стоп.", callback_data.revision + 1
-                    ),
-                )
-                return
-            await state.update_data(risk_field=callback_data.key)
-            await state.set_state(RiskFlow.value)
-            await _open_callback_view(
-                menu,
-                bot,
-                query,
-                user_context,
-                _risk_prompt(callback_data.key, callback_data.revision + 1),
-            )
+    async def _account(c: MenuCall) -> tg_menu.MenuView:
+        dto = await c.menu.application.dashboard(c.uid) if c.menu.application else m.DashboardDTO()
+        if dto.copy_state is m.CopyState.EMPTY or dto.account_id is None:
+            return await c.menu.dashboard(c.uid, c.rev)
+        return tg_menu.render_account(
+            dto, c.rev, direct_onboarding_enabled=bool(c.settings and c.settings.is_testnet)
+        )
 
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.RISK_PRESET))
-    async def risk_preset(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if not accepted:
-                return
-            try:
-                if application is None:
-                    raise ApplicationError("application protocol is not configured")
-                fraction = _parse_risk_preset(callback_data.key, callback_data.page)
-                await application.update_risk(
-                    user_context.user_id,
-                    RiskUpdateInput(risk_percent=fraction),
-                )
-                view = await menu.risk(user_context.user_id, callback_data.revision + 1)
-            except (ApplicationError, ValueError):
-                view = render_error("Это значение риска недоступно.", callback_data.revision + 1)
-            await _open_callback_view(menu, bot, query, user_context, view)
+    async def _pause(c: MenuCall) -> tg_menu.MenuView:
+        await c.require_app().pause(c.uid)
+        return await c.menu.dashboard(c.uid, c.rev)
+
+    async def _request_confirmation(c: MenuCall) -> tg_menu.MenuView:
+        app = c.require_app()
+        if c.data.action in _ADMIN_CONFIRM_MENU_ACTIONS and not _admin_allowed(c.ctx, c.settings):
+            raise m.ApplicationError("admin access denied")
+        conf = await app.begin_confirmation(c.uid, _CONFIRMATION_ACTION_MAP[c.data.action])
+        chat_id, msg_id = _confirm_target(c)
+        await store.put(conf, user_id=c.uid, chat_id=chat_id, message_id=msg_id)
+        return tg_menu.render_confirmation(conf, c.rev)
+
+    async def _confirm(c: MenuCall) -> tg_menu.MenuView:
+        chat_id, msg_id = _confirm_target(c)
+        conf = await store.consume(c.data.token, user_id=c.uid, chat_id=chat_id, message_id=msg_id)
+        if conf is None or conf.action.value != c.data.key:
+            return tg_menu.render_error("Подтверждение устарело. Откройте меню заново.", c.rev)
+        app = c.require_app()
+        if (admin_handler := _ADMIN_CONFIRM_HANDLERS.get(conf.action)) is not None:
+            if not _admin_allowed(c.ctx, c.settings):
+                raise m.ApplicationError("admin access denied")
+            await admin_handler(app, c.uid, conf)
+            return await c.menu.admin(c.uid, c.rev)
+        await app.confirm_action(c.uid, conf)
+        return await c.menu.dashboard(c.uid, c.rev)
+
+    for action, fn, err in (
+        (act.STATUS, lambda c: c.menu.status(c.uid, c.rev), None),
+        (act.STATUS_REFRESH, lambda c: c.menu.status(c.uid, c.rev, refresh=True), None),
+        (act.RISK, lambda c: c.menu.risk(c.uid, c.rev), None),
+        (act.ACTIVITY, lambda c: c.menu.activity(c.uid, revision=c.rev), None),
+        (act.PAGE, lambda c: c.menu.activity(c.uid, page=c.page, revision=c.rev), None),
+        (act.NOTIFICATIONS, lambda c: c.menu.notifications(c.uid, c.rev), None),
+        (act.NOTIFICATIONS_TOGGLE, _notifications_toggle, "Уведомления временно недоступны."),
+        (act.ACCOUNT, _account, None),
+        (act.PAUSE, _pause, "Не удалось поставить копирование на паузу."),
+        (set(_CONFIRMATION_ACTION_MAP), _request_confirmation, "Операция временно недоступна."),
+        (act.CONFIRM, _confirm, "Операция не выполнена. Проверьте статус."),
+    ):
+        register_menu_action(router, action, fn, error_text=err)
+
+    register_menu_action(router, act.RISK_EDIT, _risk_edit, clear_fsm=False)
+    register_menu_action(
+        router,
+        act.RISK_PRESET,
+        _risk_preset,
+        error_text="Это значение риска недоступно.",
+        catch=(m.ApplicationError, ValueError),
+    )
 
     @router.message(StateFilter(RiskFlow.value))
     async def risk_value(
         message: Message,
         state: FSMContext,
-        menu: MenuEngine,
+        menu: tg_menu.MenuEngine,
         bot: Bot,
-        application: ApplicationProtocol | None,
-        user_context: UserContext,
+        application: m.ApplicationProtocol | None,
+        user_context: m.UserContext,
     ) -> None:
-        data = await state.get_data()
-        field = str(data.get("risk_field", ""))
+        field = str((await state.get_data()).get("risk_field", ""))
         try:
             values = _parse_risk_value(field, message.text or "")
             if application is None:
-                raise ApplicationError("application protocol is not configured")
+                raise m.ApplicationError("application protocol is not configured")
             await application.update_risk(user_context.user_id, values)
             await state.clear()
-            await _send_dashboard_after_message(menu, bot, user_context)
-        except (ApplicationError, ValueError):
+            await _open_view(menu, bot, user_context, await menu.dashboard(user_context.user_id))
+        except (m.ApplicationError, ValueError):
             with contextlib.suppress(AiogramError):
                 await message.answer("Значение не прошло проверку. Попробуйте ещё раз или /cancel.")
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ACTIVITY))
-    async def activity(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if accepted:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.activity(user_context.user_id, revision=callback_data.revision + 1),
-                )
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.PAGE))
-    async def activity_page(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if accepted:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.activity(
-                        user_context.user_id,
-                        page=max(0, callback_data.page),
-                        revision=callback_data.revision + 1,
-                    ),
-                )
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.NOTIFICATIONS))
-    async def notifications(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if accepted:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.notifications(user_context.user_id, callback_data.revision + 1),
-                )
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.NOTIFICATIONS_TOGGLE))
-    async def notifications_toggle(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if not accepted:
-                return
-            try:
-                if application is None:
-                    raise ApplicationError("application protocol is not configured")
-                notif_settings = await application.notification_settings(user_context.user_id)
-                await application.set_notifications(
-                    user_context.user_id, not notif_settings.enabled
-                )
-                view = await menu.notifications(user_context.user_id, callback_data.revision + 1)
-            except ApplicationError:
-                view = render_error("Уведомления временно недоступны.", callback_data.revision + 1)
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.ACCOUNT))
-    async def account(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if not accepted:
-                return
-            dto = DashboardDTO()
-            if menu.application is not None:
-                dto = await menu.application.dashboard(user_context.user_id)
-            if dto.copy_state is CopyState.EMPTY or dto.account_id is None:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    await menu.dashboard(user_context.user_id, callback_data.revision + 1),
-                )
-                return
-            await _open_callback_view(
-                menu,
-                bot,
-                query,
-                user_context,
-                render_account(
-                    dto,
-                    callback_data.revision + 1,
-                    direct_onboarding_enabled=settings.is_testnet,
-                ),
-            )
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.PAUSE))
-    async def pause(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if not accepted:
-                return
-            try:
-                if application is None:
-                    raise ApplicationError("application protocol is not configured")
-                await application.pause(user_context.user_id)
-                view = await menu.dashboard(user_context.user_id, callback_data.revision + 1)
-            except ApplicationError:
-                view = render_error(
-                    "Не удалось поставить копирование на паузу.", callback_data.revision + 1
-                )
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action.in_(set(_CONFIRMATION_ACTION_MAP))))
-    async def request_confirmation(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if not accepted:
-                return
-            try:
-                if application is None:
-                    raise ApplicationError("application protocol is not configured")
-                if callback_data.action in _ADMIN_CONFIRM_MENU_ACTIONS and not _admin_allowed(
-                    user_context, settings
-                ):
-                    raise ApplicationError("admin access denied")
-                action = _CONFIRMATION_ACTION_MAP[callback_data.action]
-                confirmation = await application.begin_confirmation(user_context.user_id, action)
-                message = query.message
-                await confirmation_store.put(
-                    confirmation,
-                    user_id=user_context.user_id,
-                    chat_id=message.chat.id if hasattr(message, "chat") else user_context.chat_id,
-                    message_id=message.message_id if hasattr(message, "message_id") else None,
-                )
-                view = render_confirmation(confirmation, callback_data.revision + 1)
-            except ApplicationError:
-                view = render_error("Операция временно недоступна.", callback_data.revision + 1)
-            await _open_callback_view(menu, bot, query, user_context, view)
-
-    @router.callback_query(MenuCallback.filter(F.action == MenuAction.CONFIRM))
-    async def confirm(
-        query: CallbackQuery,
-        callback_data: MenuCallback,
-        state: FSMContext,
-        menu: MenuEngine,
-        bot: Bot,
-        user_context: UserContext,
-        application: ApplicationProtocol | None,
-        settings: Settings,
-    ) -> None:
-        async with _callback_scope(
-            query, callback_data, menu, user_context, state=state, clear_fsm=True
-        ) as accepted:
-            if not accepted:
-                return
-            message = query.message
-            confirmation = await confirmation_store.consume(
-                callback_data.token,
-                user_id=user_context.user_id,
-                chat_id=message.chat.id if hasattr(message, "chat") else user_context.chat_id,
-                message_id=message.message_id if hasattr(message, "message_id") else None,
-            )
-            if confirmation is None or confirmation.action.value != callback_data.key:
-                await _open_callback_view(
-                    menu,
-                    bot,
-                    query,
-                    user_context,
-                    render_error(
-                        "Подтверждение устарело. Откройте меню заново.", callback_data.revision + 1
-                    ),
-                )
-                return
-            try:
-                if application is None:
-                    raise ApplicationError("application protocol is not configured")
-                admin_handler = _ADMIN_CONFIRM_HANDLERS.get(confirmation.action)
-                if admin_handler is not None:
-                    if not _admin_allowed(user_context, settings):
-                        raise ApplicationError("admin access denied")
-                    await admin_handler(application, user_context.user_id, confirmation)
-                    view = await menu.admin(user_context.user_id, callback_data.revision + 1)
-                else:
-                    await application.confirm_action(user_context.user_id, confirmation)
-                    view = await menu.dashboard(user_context.user_id, callback_data.revision + 1)
-            except ApplicationError:
-                view = render_error(
-                    "Операция не выполнена. Проверьте статус.", callback_data.revision + 1
-                )
-            await _open_callback_view(menu, bot, query, user_context, view)
 
     return router
 
 
-def _risk_prompt(field: str, revision: int) -> MenuView:
-    if field != "risk":
-        return render_error("Доступно только изменение риска на стоп.", revision)
-    label = "риск на стоп в процентах (например, 1)"
-    return render_prompt(f"Введите {label}.\nМожно отменить командой /cancel.", revision)
-
-
 def _parse_risk_preset(key: str, page: int) -> Decimal:
-    if key == "risk":
-        if not 0 < page < 100:
-            raise ValueError("invalid risk preset")
+    if key == "risk" and 0 < page < 100:
         return Decimal(page) / Decimal(100)
     if key.startswith("risk_"):
-        raw = key.removeprefix("risk_")
         try:
-            fraction = Decimal(raw)
+            frac = Decimal(key.removeprefix("risk_"))
         except InvalidOperation as exc:
             raise ValueError("invalid risk preset") from exc
-        if not fraction.is_finite() or not Decimal(0) < fraction < Decimal(1):
-            raise ValueError("invalid risk preset")
-        return fraction
+        if frac.is_finite() and Decimal(0) < frac < Decimal(1):
+            return frac
     raise ValueError("invalid risk preset")
 
 
-def _parse_risk_value(field: str, raw: str) -> RiskUpdateInput:
+def _parse_risk_value(field: str, raw: str) -> m.RiskUpdateInput:
     if field != "risk":
         raise ValueError("only risk percent can be changed")
     value_text = raw.strip().replace(",", ".").removesuffix("%").strip()
@@ -510,26 +190,4 @@ def _parse_risk_value(field: str, raw: str) -> RiskUpdateInput:
         raise ValueError("invalid risk value") from exc
     if not value.is_finite() or not 0 < value < 100:
         raise ValueError("percentage must be in (0, 100)")
-    fraction = value / Decimal(100)
-    return RiskUpdateInput(risk_percent=fraction)
-
-
-async def _send_dashboard_after_message(
-    menu: MenuEngine,
-    bot: Bot,
-    context: UserContext,
-) -> None:
-    await menu.open(
-        bot,
-        user_id=context.user_id,
-        chat_id=context.chat_id,
-        view=await menu.dashboard(context.user_id),
-    )
-
-
-__all__ = [
-    "_ADMIN_CONFIRM_HANDLERS",
-    "_parse_risk_preset",
-    "_parse_risk_value",
-    "create_settings_router",
-]
+    return m.RiskUpdateInput(risk_percent=value / Decimal(100))

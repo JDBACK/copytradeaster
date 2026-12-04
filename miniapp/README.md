@@ -1,80 +1,42 @@
-# ASTER COPY — Mini App
+# ASTER COPY Mini App
 
-Telegram Mini App для Builder-авторизации, управления follower account и
-просмотра состояния копитрейдинга через общий application layer.
-Стек: Vite + React 19 + TypeScript, без UI-кита — кастомные токены из
-`docs/reports/STAGE3_MINI_APP_UX_PLAN_2026-08.md` §5.
+Telegram Mini App for Builder authorization, follower account management, and live viewing of positions, trade history, and activity over the shared `UserApplicationService`. Stack: Vite 8, React 19, TypeScript, and vanilla CSS tokens (`src/index.css` and `src/styles/`).
 
-## Экраны и live-поведение
+## Screens and live mode
 
-1. **Session gate** — server-derived доступ: loading / pending / rejected / invalid.
-2. **Builder wizard** — trust rail `Wallet → Agent → Builder → Sync`,
-   review разрешений и fee до подписи, одна combined-подпись
-   `approveAgent` (EIP-712, chainId 56) кошельком пользователя.
-3. **Success** — подключено, копирование на паузе, срок авторизации.
-4. **Root AppShell** — четыре вкладки: `Главная`, `Позиции`, `Активность`,
-   `Настройки`; nested screens включают Risk, Notifications, System Status,
-   Account Builder и историю сделок.
+1. **Session gate**: server-derived access states (`loading`, `pending`, `rejected`, `invalid`, `recovery_required`).
+2. **Builder wizard**: trust rail (`Кошелёк`, `Agent`, `Builder`, `Сверка`), pre-signature permission and fee inspection, and one combined EIP-712 `approveAgent` signature (chainId 56).
+3. **Success**: paused-connection confirmation and authorization expiry summary.
+4. **AppShell**: 4 root tabs (`Главная`, `Позиции`, `Активность`, `Настройки`) plus nested screens (Risk, Notifications, System Status, Account Builder, Security, Help, Trade List, Trade Detail).
 
-Позиции, PnL, история и статус получают resource invalidations через
-аутентифицированный single-use-ticket WebSocket. При разрыве остаётся последний
-подтверждённый снимок и показывается stale-rail; штатной refresh-кнопки нет,
-единственный ручной путь — pull-to-refresh сверху shell.
+Live updates arrive over an authenticated single-use-ticket WebSocket using first-frame auth (`{"type":"auth","ticket":"..."}`). On disconnect, the last confirmed snapshot stays on screen behind the stale rail; no manual refresh button exists, and pull-to-refresh at the top of the shell is the sole manual refresh path.
 
-## Запуск (локальная разработка)
+## Local development
 
 ```bash
-# 1) Бэкенд-процесс с ботом + aiohttp-транспортом (.env):
-#    CT_MINIAPP_ENABLED=true
-#    CT_MINIAPP_STATIC_DIR=miniapp/dist
-#    CT_MINIAPP_PUBLIC_URL=https://<tunnel>.trycloudflare.com   # авто-кнопка
-#    CT_MINIAPP_DEV_UNSIGNED=true          # только для браузерной разработки
-#    CT_MINIAPP_DEV_USER_ID=<ваш telegram id>
 pnpm install
-pnpm build                                # соберёт dist/ для раздачи бэкендом
-
-# 2) Публичный HTTPS туннель (Telegram требует https):
-#    Либо полный запуск всего стека: ./scripts/dev-up.sh
-#    Либо ручной cloudflared: cloudflared tunnel --url http://127.0.0.1:8080
-# 3) Dev-сервер фронтенда с hot-reload (проксирует /miniapp/api на :8080):
-VITE_DEV_USER_ID=<ваш telegram id> pnpm dev
+pnpm build                                   # builds dist/ served by the backend at /miniapp/
+VITE_DEV_USER_ID=<telegram_id> pnpm dev      # HMR with /miniapp/api proxy to 127.0.0.1:8080
 ```
 
-Два режима проверки:
+Launch the full stack with tunnel and Telegram menu-button convergence from the repo root via `./scripts/dev-up.sh`. For browser testing outside Telegram, set `CT_MINIAPP_DEV_UNSIGNED=true` and `CT_MINIAPP_DEV_USER_ID=<telegram_id>` in `.env` (loopback and Testnet only; `vite build` fails closed if `VITE_DEV_USER_ID` is set).
 
-- **Браузер (Chrome + MetaMask)** — фронтенд `pnpm dev`, сервер с
-  `CT_MINIAPP_DEV_UNSIGNED=true`: initData нет, сессия строится из
-  `X-Dev-User-Id` (fail-closed, только testnet). Кошелёк подключается через
-  `window.ethereum`.
-- **Telegram** — `pnpm build` + туннель + `CT_MINIAPP_PUBLIC_URL`: бот сам
-  ставит WebApp-кнопку меню. В webview Telegram провайдера нет — включается
-  WalletConnect (см. ниже).
+## WalletConnect in Telegram WebView
 
-## WalletConnect (для приёмки из Telegram)
-
-Telegram webview не инжектит `window.ethereum`, поэтому там подключение идёт
-через WalletConnect (`@walletconnect/ethereum-provider`, чанк грузится лениво).
-Для активации нужен бесплатный project ID (cloud.reown.com):
+Telegram WebView does not inject `window.ethereum`, so wallet connection falls back to a lazy `@walletconnect/ethereum-provider` chunk. Provide a Reown Cloud project ID at build time to enable it:
 
 ```bash
-VITE_WC_PROJECT_ID=<project id> pnpm build
+VITE_WC_PROJECT_ID=<project_id> pnpm build
 ```
 
-Без project ID кнопка WalletConnect не появляется — работает только injected
-провайдер.
+Without `VITE_WC_PROJECT_ID`, only injected EIP-1193 providers are available.
 
-## Тесты и качество
+## Checks
 
 ```bash
-pnpm test      # vitest: api-client, wizard reducer, home view-model, wallet adapter
-pnpm lint      # oxlint
-pnpm build     # tsc -b && vite build
+pnpm lint       # oxlint
+pnpm test       # vitest run
+pnpm build      # tsc -b && vite build (0 .map files in dist/)
 ```
 
-## Текущий scope
-
-В production bundle входят полный 4-табовый shell, account lifecycle,
-revoke/disconnect, `builder+feeRate` в регулярной торговле, account-owned
-история и live presentation. Реализация и acceptance S1–S3/Part 2 описаны в
-`docs/reports/STAGE3_PART2_PROGRESS_2026-09.md` и
-`docs/reports/MINIAPP_LIVE_MODE_PLAN_2026-09.md`.
+Detailed frontend architecture and cache/live contracts live in [miniapp/AGENTS.md](AGENTS.md) and [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md).

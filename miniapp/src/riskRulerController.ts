@@ -1,84 +1,43 @@
-/** Imperative DOM controller for the snap-strip RiskRuler (S2.5 + S3.4).
- *
- * Isolates scroll geometry, rAF settle animation, pointer-capture mouse drag,
- * gated vertical wheel conversion, keyboard picks and save-freeze cleanup from
- * the React component wrapper so RiskRuler.tsx stays declarative and short.
- * Live scroll frames compare directly against the controller's active fraction
- * instead of querying `[aria-checked="true"]` on every frame. */
-
 import {
-  DRAG_THRESHOLD_PX,
-  SETTLE_QUIET_MS,
-  SETTLE_STABLE_FRAMES,
-  animationDurationMs,
-  clampScroll,
-  easeOutCubic,
-  shouldSelectionHaptic,
-  wheelIntent,
+  DRAG_THRESHOLD_PX, SETTLE_QUIET_MS, SETTLE_STABLE_FRAMES,
+  animationDurationMs, clampScroll, easeOutCubic, shouldSelectionHaptic, wheelIntent,
 } from './riskRuler'
 import { hapticImpact, hapticSelectionChanged } from './telegram'
 
-interface AnimatorState {
-  generation: number
-  raf: number
-  fraction: string
-}
-
-interface DragState {
-  pointerId: number
-  startX: number
-  startLeft: number
-  moved: boolean
-  captured: boolean
-}
+interface DragState { pointerId: number; startX: number; startLeft: number; moved: boolean; captured: boolean }
+type RafSlot = 'scroll' | 'center' | 'wheel' | 'settle' | 'drag' | 'anim'
+type ControllerOpts = { steps: string[]; active: string; disabled: boolean; onPick: RiskPickHandler }
 
 export type RiskPickHandler = (fraction: string, opts?: { silent?: boolean }) => void
 
-/** Exact edge padding so the first/last cell centers precisely under the
- *  fixed cursor regardless of bleed margins or WebKit scroll re-snapping. */
 export function fitRulerPadding(strip: HTMLElement): void {
   const pad = Math.max(0, strip.clientWidth / 2 - 32)
   strip.style.paddingLeft = `${pad}px`
   strip.style.paddingRight = `${pad}px`
 }
 
-/** Paint the fish-eye: per-tick `--off` (0 at the strip center -> 1 at the
- *  edge) drives tick scale/label fade in CSS.  Reads and writes are batched to
- *  avoid layout thrashing on every scroll frame. */
 export function paintRuler(strip: HTMLElement): string | null {
-  const stripRect = strip.getBoundingClientRect()
-  const mid = stripRect.left + stripRect.width / 2
-  const half = Math.max(stripRect.width / 2, 1)
-  const nodes = strip.querySelectorAll('[data-fraction]')
-  const reads: { el: HTMLElement; center: number }[] = []
-  for (const node of nodes) {
-    const el = node as HTMLElement
-    const rect = el.getBoundingClientRect()
-    reads.push({ el, center: rect.left + rect.width / 2 })
-  }
+  const sr = strip.getBoundingClientRect()
+  const mid = sr.left + sr.width / 2
+  const half = Math.max(sr.width / 2, 1)
+  // Batch layout reads before style writes to avoid per-tick layout thrashing.
+  const reads = Array.from(strip.querySelectorAll<HTMLElement>('[data-fraction]'), (el) => {
+    const r = el.getBoundingClientRect()
+    return { el, center: r.left + r.width / 2 }
+  })
   let best: string | null = null
   let bestDist = Number.POSITIVE_INFINITY
   for (const { el, center } of reads) {
     const dist = Math.abs(center - mid)
     el.style.setProperty('--off', Math.min(1, dist / half).toFixed(3))
-    if (dist < bestDist) {
-      bestDist = dist
-      best = el.dataset.fraction ?? null
-    }
+    if (dist < bestDist) { bestDist = dist; best = el.dataset.fraction ?? null }
   }
   return best
 }
 
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  )
-}
-
-function tickSelector(fraction: string): string {
-  return `[data-fraction="${CSS.escape(fraction)}"]`
-}
+const prefersReducedMotion = () =>
+  typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+const tickSelector = (fraction: string) => `[data-fraction="${CSS.escape(fraction)}"]`
 
 export class RiskRulerController {
   private strip: HTMLDivElement | null = null
@@ -90,76 +49,47 @@ export class RiskRulerController {
   private announced: string
   private lastSilent: string
   private lastStepHapticAt: number | null = null
-
-  private scrollRaf: number | null = null
-  private centerRaf: number | null = null
-  private animator: AnimatorState | null = null
+  private rafs: Partial<Record<RafSlot, number>> = {}
+  private animating = false
   private motionGen = 0
   private wheelAcc = 0
-  private wheelRaf: number | null = null
   private settleTimer: number | null = null
-  private settleRaf: number | null = null
-  private settleLeft = 0
-  private settleStable = 0
   private drag: DragState | null = null
-  private dragRaf: number | null = null
   private pendingLeft = 0
-  private blurHandler: (() => void) | null = null
   private suppressClick = false
   private activated = false
-
   private resizeObserver: ResizeObserver | null = null
-  private onScrollEndListener: (() => void) | null = null
-  private onWheelListener: ((event: WheelEvent) => void) | null = null
-  private onDocumentPointerDown: ((event: Event) => void) | null = null
+  private domAc: AbortController | null = null
+  private blurAc: AbortController | null = null
 
-  constructor(opts: {
-    steps: string[]
-    active: string
-    disabled: boolean
-    onPick: RiskPickHandler
-  }) {
+  constructor(opts: ControllerOpts) {
     this.steps = opts.steps
-    this.active = opts.active
-    this.disabled = opts.disabled
-    this.wasDisabled = opts.disabled
+    this.active = this.announced = this.lastSilent = opts.active
+    this.disabled = this.wasDisabled = opts.disabled
     this.onPick = opts.onPick
-    this.announced = opts.active
-    this.lastSilent = opts.active
   }
 
-  update(opts: {
-    steps: string[]
-    active: string
-    disabled: boolean
-    onPick: RiskPickHandler
-  }): void {
+  update(opts: ControllerOpts): void {
     this.steps = opts.steps
-    if (opts.active !== this.active) {
-      this.active = opts.active
-      this.lastSilent = opts.active
-    }
+    if (opts.active !== this.active) this.active = this.lastSilent = opts.active
     this.onPick = opts.onPick
     const prevDisabled = this.wasDisabled
-    this.disabled = opts.disabled
-    if (this.strip) {
-      if (opts.disabled) {
-        this.interruptMotion()
-        if (this.drag !== null) this.endDragCleanup()
-        this.centerImmediately(this.active)
-      } else if (prevDisabled) {
-        this.centerImmediately(this.active)
-        paintRuler(this.strip)
-      }
+    this.disabled = this.wasDisabled = opts.disabled
+    if (!this.strip) return
+    if (opts.disabled) {
+      this.interruptMotion()
+      if (this.drag) this.endDragCleanup()
+      this.centerImmediately(this.active)
+    } else if (prevDisabled) {
+      this.centerImmediately(this.active)
+      paintRuler(this.strip)
     }
-    this.wasDisabled = opts.disabled
   }
 
   attach(strip: HTMLDivElement): void {
     if (this.strip === strip) return
     this.detach()
     this.strip = strip
-
     fitRulerPadding(strip)
     if (this.active) this.centerImmediately(this.active)
     paintRuler(strip)
@@ -174,79 +104,56 @@ export class RiskRulerController {
       this.resizeObserver.observe(strip)
     }
 
-    if ('onscrollend' in strip) {
-      this.onScrollEndListener = () => this.finalizeSettle()
-      strip.addEventListener('scrollend', this.onScrollEndListener)
-    }
-
-    this.onWheelListener = (event: WheelEvent) => this.handleWheel(event)
-    strip.addEventListener('wheel', this.onWheelListener, { passive: false })
-
-    this.onDocumentPointerDown = (event: Event) => {
-      if (this.strip && event.target instanceof Node && !this.strip.contains(event.target)) {
-        this.activated = false
-      }
-    }
-    document.addEventListener('pointerdown', this.onDocumentPointerDown, true)
+    const ac = new AbortController()
+    this.domAc = ac
+    if ('onscrollend' in strip) strip.addEventListener('scrollend', () => this.finalizeSettle(), { signal: ac.signal })
+    strip.addEventListener('wheel', (e: WheelEvent) => this.handleWheel(e), { passive: false, signal: ac.signal })
+    document.addEventListener(
+      'pointerdown',
+      (e: Event) => { if (this.strip && e.target instanceof Node && !this.strip.contains(e.target)) this.activated = false },
+      { capture: true, signal: ac.signal },
+    )
   }
 
   detach(): void {
     this.interruptMotion()
     this.endDragCleanup()
-    if (this.resizeObserver) {
-      this.resizeObserver.disconnect()
-      this.resizeObserver = null
-    }
-    if (this.strip && this.onScrollEndListener) {
-      this.strip.removeEventListener('scrollend', this.onScrollEndListener)
-      this.onScrollEndListener = null
-    }
-    if (this.strip && this.onWheelListener) {
-      this.strip.removeEventListener('wheel', this.onWheelListener)
-      this.onWheelListener = null
-    }
-    if (this.onDocumentPointerDown) {
-      document.removeEventListener('pointerdown', this.onDocumentPointerDown, true)
-      this.onDocumentPointerDown = null
-    }
-    this.strip = null
+    this.resizeObserver?.disconnect()
+    this.domAc?.abort()
+    this.resizeObserver = this.domAc = this.strip = null
   }
 
-  private cancelScrollWork(): void {
-    if (this.scrollRaf !== null) {
-      cancelAnimationFrame(this.scrollRaf)
-      this.scrollRaf = null
-    }
-    if (this.settleTimer !== null) {
-      window.clearTimeout(this.settleTimer)
-      this.settleTimer = null
-    }
-    if (this.settleRaf !== null) {
-      cancelAnimationFrame(this.settleRaf)
-      this.settleRaf = null
-    }
+  private clearRaf(slot: RafSlot): void {
+    if (this.rafs[slot] !== undefined) { cancelAnimationFrame(this.rafs[slot]!); delete this.rafs[slot] }
+  }
+
+  private maxScroll = (strip: HTMLElement) => Math.max(0, strip.scrollWidth - strip.clientWidth)
+
+  private centerDelta(strip: HTMLElement, fraction: string): number | null {
+    const el = strip.querySelector<HTMLElement>(tickSelector(fraction))
+    if (!el) return null
+    const sr = strip.getBoundingClientRect()
+    const er = el.getBoundingClientRect()
+    return er.left + er.width / 2 - (sr.left + sr.width / 2)
+  }
+
+  private commitPick(best: string): void {
+    if (best === this.announced) return
+    this.announced = this.lastSilent = best
+    this.onPick(best)
   }
 
   private stopAnimator(): void {
     this.motionGen += 1
-    if (this.animator !== null) {
-      cancelAnimationFrame(this.animator.raf)
-      this.animator = null
-    }
+    this.clearRaf('anim')
+    this.animating = false
     this.strip?.classList.remove('animating')
   }
 
   private interruptMotion(): void {
     this.stopAnimator()
-    this.cancelScrollWork()
-    if (this.centerRaf !== null) {
-      cancelAnimationFrame(this.centerRaf)
-      this.centerRaf = null
-    }
-    if (this.wheelRaf !== null) {
-      cancelAnimationFrame(this.wheelRaf)
-      this.wheelRaf = null
-    }
+    for (const slot of ['scroll', 'settle', 'center', 'wheel'] as const) this.clearRaf(slot)
+    if (this.settleTimer !== null) { window.clearTimeout(this.settleTimer); this.settleTimer = null }
     this.wheelAcc = 0
   }
 
@@ -254,18 +161,15 @@ export class RiskRulerController {
     const strip = this.strip
     if (!strip) return
     const jump = (): number | null => {
-      const el = strip.querySelector(tickSelector(fraction)) as HTMLElement | null
-      if (!el) return null
-      const stripRect = strip.getBoundingClientRect()
-      const elRect = el.getBoundingClientRect()
-      const delta = elRect.left + elRect.width / 2 - (stripRect.left + stripRect.width / 2)
+      const delta = this.centerDelta(strip, fraction)
+      if (delta === null) return null
       strip.scrollTo({ left: strip.scrollLeft + delta, behavior: 'auto' })
       return delta
     }
     jump()
-    if (this.centerRaf !== null) cancelAnimationFrame(this.centerRaf)
-    this.centerRaf = requestAnimationFrame(() => {
-      this.centerRaf = null
+    this.clearRaf('center')
+    this.rafs.center = requestAnimationFrame(() => {
+      delete this.rafs.center
       if (this.strip !== strip) return
       const residual = jump()
       if (residual !== null && Math.abs(residual) > 1) paintRuler(strip)
@@ -275,61 +179,40 @@ export class RiskRulerController {
   private animateToStep(fraction: string): void {
     const strip = this.strip
     if (!strip) return
-    if (prefersReducedMotion()) {
-      this.centerImmediately(fraction)
-      return
-    }
-    const el = strip.querySelector(tickSelector(fraction)) as HTMLElement | null
-    if (!el) return
-    const stripRect = strip.getBoundingClientRect()
-    const elRect = el.getBoundingClientRect()
-    const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth)
+    if (prefersReducedMotion()) { this.centerImmediately(fraction); return }
+    const delta = this.centerDelta(strip, fraction)
+    if (delta === null) return
     const from = strip.scrollLeft
-    const target = clampScroll(
-      from + elRect.left + elRect.width / 2 - (stripRect.left + stripRect.width / 2),
-      0,
-      maxScroll,
-    )
-    if (Math.abs(target - from) <= 1) {
-      paintRuler(strip)
-      return
-    }
+    const target = clampScroll(from + delta, 0, this.maxScroll(strip))
+    if (Math.abs(target - from) <= 1) { paintRuler(strip); return }
     this.stopAnimator()
-    const generation = this.motionGen
+    const gen = this.motionGen
     const duration = animationDurationMs(Math.abs(target - from))
     const start = performance.now()
+    this.animating = true
     strip.classList.add('animating')
-    const state: AnimatorState = { generation, raf: 0, fraction }
-    this.animator = state
     const step = () => {
-      if (this.animator !== state || this.motionGen !== generation) return
+      if (!this.animating || this.motionGen !== gen) return
       const t = Math.min(1, (performance.now() - start) / duration)
       strip.scrollLeft = from + (target - from) * easeOutCubic(t)
-      if (t < 1) {
-        state.raf = requestAnimationFrame(step)
-        return
-      }
-      this.animator = null
+      if (t < 1) { this.rafs.anim = requestAnimationFrame(step); return }
+      delete this.rafs.anim
+      this.animating = false
       strip.classList.remove('animating')
-      if (this.centerRaf !== null) cancelAnimationFrame(this.centerRaf)
-      this.centerRaf = requestAnimationFrame(() => {
-        this.centerRaf = null
-        if (this.motionGen !== generation || this.strip !== strip) return
-        this.centerImmediately(fraction)
+      this.clearRaf('center')
+      this.rafs.center = requestAnimationFrame(() => {
+        delete this.rafs.center
+        if (this.motionGen === gen && this.strip === strip) this.centerImmediately(fraction)
       })
     }
-    state.raf = requestAnimationFrame(step)
+    this.rafs.anim = requestAnimationFrame(step)
   }
 
   private finalizeSettle(): void {
     const strip = this.strip
-    if (!strip || this.disabled) return
-    if (this.animator !== null || this.drag !== null) return
+    if (!strip || this.disabled || this.animating || this.drag) return
     const best = paintRuler(strip)
-    if (best === null || best === this.announced) return
-    this.announced = best
-    this.lastSilent = best
-    this.onPick(best)
+    if (best !== null) this.commitPick(best)
   }
 
   private scheduleSettleFallback(): void {
@@ -338,109 +221,77 @@ export class RiskRulerController {
       this.settleTimer = null
       const node = this.strip
       if (!node) return
-      this.settleLeft = node.scrollLeft
-      this.settleStable = 0
+      let lastLeft = node.scrollLeft
+      let stable = 0
       const check = () => {
-        this.settleRaf = null
-        if (this.disabled || this.animator !== null || this.drag !== null) return
-        const left = node.scrollLeft
-        if (left === this.settleLeft) this.settleStable += 1
-        else {
-          this.settleLeft = left
-          this.settleStable = 0
-        }
-        if (this.settleStable >= SETTLE_STABLE_FRAMES) this.finalizeSettle()
-        else this.settleRaf = requestAnimationFrame(check)
+        delete this.rafs.settle
+        if (this.disabled || this.animating || this.drag) return
+        if (node.scrollLeft === lastLeft) stable += 1
+        else { lastLeft = node.scrollLeft; stable = 0 }
+        if (stable >= SETTLE_STABLE_FRAMES) this.finalizeSettle()
+        else this.rafs.settle = requestAnimationFrame(check)
       }
-      this.settleRaf = requestAnimationFrame(check)
+      this.rafs.settle = requestAnimationFrame(check)
     }, SETTLE_QUIET_MS)
   }
 
   private settleAfterDrag(animate: boolean): void {
-    const strip = this.strip
-    if (!strip) return
-    const best = paintRuler(strip)
+    const best = this.strip ? paintRuler(this.strip) : null
     if (best === null) return
-    if (best !== this.announced) {
-      this.announced = best
-      this.lastSilent = best
-      this.onPick(best)
-    }
+    this.commitPick(best)
     if (animate) this.animateToStep(best)
     else this.centerImmediately(best)
   }
 
   private endDragCleanup(): void {
-    const strip = this.strip
-    const state = this.drag
-    if (state?.captured && strip && typeof strip.releasePointerCapture === 'function') {
-      try {
-        strip.releasePointerCapture(state.pointerId)
-      } catch {
-        /* capture already lost */
-      }
+    if (this.drag?.captured && this.strip && typeof this.strip.releasePointerCapture === 'function') {
+      try { this.strip.releasePointerCapture(this.drag.pointerId) } catch {}
     }
     this.drag = null
-    if (this.dragRaf !== null) {
-      cancelAnimationFrame(this.dragRaf)
-      this.dragRaf = null
-    }
-    strip?.classList.remove('dragging')
-    if (this.blurHandler !== null) {
-      window.removeEventListener('blur', this.blurHandler)
-      this.blurHandler = null
-    }
+    this.clearRaf('drag')
+    this.strip?.classList.remove('dragging')
+    this.blurAc?.abort()
+    this.blurAc = null
   }
 
   private handleWheel(event: WheelEvent): void {
     const strip = this.strip
     if (!strip || this.disabled) return
-    const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth)
     const decision = wheelIntent({
-      deltaX: event.deltaX,
-      deltaY: event.deltaY,
-      deltaMode: event.deltaMode,
-      ctrlKey: event.ctrlKey,
-      metaKey: event.metaKey,
-      activated: this.activated,
-      scrollLeft: strip.scrollLeft,
-      maxScroll,
-      pagePx: strip.clientWidth,
+      deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode,
+      ctrlKey: event.ctrlKey, metaKey: event.metaKey, activated: this.activated,
+      scrollLeft: strip.scrollLeft, maxScroll: this.maxScroll(strip), pagePx: strip.clientWidth,
     })
     if (decision.action !== 'convert') return
     event.preventDefault()
     this.interruptMotion()
     this.wheelAcc += decision.px
-    if (this.wheelRaf === null) {
-      this.wheelRaf = requestAnimationFrame(() => {
-        this.wheelRaf = null
-        const node = this.strip
+    if (this.rafs.wheel === undefined) {
+      this.rafs.wheel = requestAnimationFrame(() => {
+        delete this.rafs.wheel
         const acc = this.wheelAcc
         this.wheelAcc = 0
-        if (!node || this.disabled) return
-        const limit = Math.max(0, node.scrollWidth - node.clientWidth)
-        node.scrollLeft = clampScroll(node.scrollLeft + acc, 0, limit)
+        if (this.strip && !this.disabled) {
+          this.strip.scrollLeft = clampScroll(this.strip.scrollLeft + acc, 0, this.maxScroll(this.strip))
+        }
       })
     }
   }
 
   handleScroll = (): void => {
     if (this.disabled) return
-    if (this.scrollRaf === null) {
-      this.scrollRaf = requestAnimationFrame(() => {
-        this.scrollRaf = null
-        const strip = this.strip
-        if (!strip || this.disabled) return
-        const best = paintRuler(strip)
-        if (this.animator !== null || best === null) return
-        if (best !== this.active && best !== this.lastSilent) {
-          this.lastSilent = best
-          this.onPick(best, { silent: true })
-          const now = performance.now()
-          if (shouldSelectionHaptic(this.lastStepHapticAt, now)) {
-            this.lastStepHapticAt = now
-            hapticSelectionChanged()
-          }
+    if (this.rafs.scroll === undefined) {
+      this.rafs.scroll = requestAnimationFrame(() => {
+        delete this.rafs.scroll
+        if (!this.strip || this.disabled) return
+        const best = paintRuler(this.strip)
+        if (this.animating || best === null || best === this.active || best === this.lastSilent) return
+        this.lastSilent = best
+        this.onPick(best, { silent: true })
+        const now = performance.now()
+        if (shouldSelectionHaptic(this.lastStepHapticAt, now)) {
+          this.lastStepHapticAt = now
+          hapticSelectionChanged()
         }
       })
     }
@@ -452,121 +303,92 @@ export class RiskRulerController {
     this.interruptMotion()
     this.suppressClick = false
     if (fraction !== this.active) hapticImpact('light')
-    this.announced = fraction
-    this.lastSilent = fraction
+    this.announced = this.lastSilent = fraction
     this.onPick(fraction)
     this.animateToStep(fraction)
-    const el = this.strip?.querySelector(tickSelector(fraction)) as HTMLElement | null
-    el?.focus({ preventScroll: true })
+    this.strip?.querySelector<HTMLElement>(tickSelector(fraction))?.focus({ preventScroll: true })
   }
 
-  onPointerDown = (event: { pointerType: string; button: number; pointerId: number; clientX: number }): void => {
+  onPointerDown = (e: { pointerType: string; button: number; pointerId: number; clientX: number }): void => {
     this.activated = true
     if (this.disabled) return
     this.interruptMotion()
     this.suppressClick = false
-    if (event.pointerType !== 'mouse' || event.button !== 0) return
-    const strip = this.strip
-    if (!strip) return
-    this.drag = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startLeft: strip.scrollLeft,
-      moved: false,
-      captured: false,
-    }
+    if (e.pointerType !== 'mouse' || e.button !== 0 || !this.strip) return
+    this.drag = { pointerId: e.pointerId, startX: e.clientX, startLeft: this.strip.scrollLeft, moved: false, captured: false }
   }
 
-  onPointerMove = (event: { pointerId: number; clientX: number }): void => {
+  onPointerMove = (e: { pointerId: number; clientX: number }): void => {
     const state = this.drag
     const strip = this.strip
-    if (!state || !strip || event.pointerId !== state.pointerId) return
-    const dx = event.clientX - state.startX
+    if (!state || !strip || e.pointerId !== state.pointerId) return
+    const dx = e.clientX - state.startX
     if (!state.moved) {
       if (Math.abs(dx) <= DRAG_THRESHOLD_PX) return
       state.moved = true
       if (typeof strip.setPointerCapture === 'function') {
-        try {
-          strip.setPointerCapture(event.pointerId)
-          state.captured = true
-        } catch {
-          /* capture unsupported: drag still works inside the strip */
-        }
+        try { strip.setPointerCapture(e.pointerId); state.captured = true } catch {}
       }
       strip.classList.add('dragging')
-      const onWindowBlur = () => {
-        if (this.drag === null) return
+      const blurAc = new AbortController()
+      this.blurAc = blurAc
+      window.addEventListener('blur', () => {
+        if (!this.drag) return
         this.endDragCleanup()
         this.settleAfterDrag(false)
-      }
-      this.blurHandler = onWindowBlur
-      window.addEventListener('blur', onWindowBlur)
+      }, { signal: blurAc.signal })
     }
     this.pendingLeft = state.startLeft - dx
-    if (this.dragRaf === null) {
-      this.dragRaf = requestAnimationFrame(() => {
-        this.dragRaf = null
-        const node = this.strip
-        if (!node || this.drag === null) return
-        node.scrollLeft = this.pendingLeft
+    if (this.rafs.drag === undefined) {
+      this.rafs.drag = requestAnimationFrame(() => {
+        delete this.rafs.drag
+        if (this.strip && this.drag) this.strip.scrollLeft = this.pendingLeft
       })
     }
   }
 
-  onPointerUp = (event: { pointerId: number }): void => {
+  onPointerUp = (e: { pointerId: number }): void => {
     const state = this.drag
-    if (!state || event.pointerId !== state.pointerId) return
-    const moved = state.moved
+    if (!state || e.pointerId !== state.pointerId) return
+    const { moved } = state
     this.endDragCleanup()
     if (!moved) return
     this.suppressClick = true
     this.settleAfterDrag(true)
   }
 
-  onPointerCancel = (event: { pointerId: number }): void => {
-    const state = this.drag
-    if (!state || event.pointerId !== state.pointerId) return
+  private cancelDrag = (e: { pointerId: number }): void => {
+    if (!this.drag || e.pointerId !== this.drag.pointerId) return
     this.endDragCleanup()
     this.settleAfterDrag(false)
   }
 
-  onLostPointerCapture = (event: { pointerId: number }): void => {
-    const state = this.drag
-    if (!state || event.pointerId !== state.pointerId) return
-    this.endDragCleanup()
-    this.settleAfterDrag(false)
-  }
+  onPointerCancel = this.cancelDrag
+  onLostPointerCapture = this.cancelDrag
 
   onBlur = (relatedTarget: EventTarget | null): void => {
-    if (!(relatedTarget instanceof Node) || !this.strip?.contains(relatedTarget)) {
-      this.activated = false
-    }
+    if (!(relatedTarget instanceof Node) || !this.strip?.contains(relatedTarget)) this.activated = false
   }
 
-  onClickCapture = (event: { stopPropagation: () => void; preventDefault: () => void }): void => {
-    if (this.suppressClick) {
-      this.suppressClick = false
-      event.stopPropagation()
-      event.preventDefault()
-    }
+  onClickCapture = (e: { stopPropagation: () => void; preventDefault: () => void }): void => {
+    if (!this.suppressClick) return
+    this.suppressClick = false
+    e.stopPropagation()
+    e.preventDefault()
   }
 
-  onKeyDown = (event: { key: string; preventDefault: () => void }): void => {
-    if (this.disabled || this.steps.length === 0) return
-    const index = this.steps.indexOf(this.active)
-    let next = -1
-    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-      next = Math.min(this.steps.length - 1, index + 1)
-    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-      next = Math.max(0, index - 1)
-    } else if (event.key === 'Home') {
-      next = 0
-    } else if (event.key === 'End') {
-      next = this.steps.length - 1
-    } else {
-      return
+  onKeyDown = (e: { key: string; preventDefault: () => void }): void => {
+    if (this.disabled || !this.steps.length) return
+    const idx = this.steps.indexOf(this.active)
+    const last = this.steps.length - 1
+    const target: Record<string, number> = {
+      ArrowRight: Math.min(last, idx + 1), ArrowDown: Math.min(last, idx + 1),
+      ArrowLeft: Math.max(0, idx - 1), ArrowUp: Math.max(0, idx - 1),
+      Home: 0, End: last,
     }
-    event.preventDefault()
+    const next = target[e.key]
+    if (next === undefined) return
+    e.preventDefault()
     this.tap(this.steps[next])
   }
 }

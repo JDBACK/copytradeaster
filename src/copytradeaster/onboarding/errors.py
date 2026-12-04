@@ -1,4 +1,4 @@
-"""Safe, typed errors for the direct onboarding application service."""
+"""Safe, typed errors for direct and Builder onboarding services."""
 
 from __future__ import annotations
 
@@ -26,9 +26,6 @@ class OnboardingErrorCode(StrEnum):
     POSITION_MODE_MISMATCH = "position_mode_mismatch"
     COMMIT_FAILED = "commit_failed"
     ACTIVATION_FAILED = "activation_failed"
-    # Builder (Mini App) flow: the user's wallet signs, the backend verifies
-    # and submits.  These codes stay secret-safe across the application
-    # boundary exactly like the direct-flow codes above.
     BUILDER_CONFIG_MISSING = "builder_config_missing"
     APPROVAL_EXPIRED = "approval_expired"
     APPROVAL_UNKNOWN = "approval_unknown"
@@ -44,97 +41,60 @@ class OnboardingErrorCode(StrEnum):
     REAUTHORIZE_UNAVAILABLE = "reauthorize_unavailable"
 
 
+_C = OnboardingErrorCode
 _MESSAGES: dict[OnboardingErrorCode, str] = {
-    OnboardingErrorCode.INVALID_INPUT: (
-        "API wallet address и private key должны быть одной парой."
-    ),
-    OnboardingErrorCode.INVALID_CONFIG: "Конфигурация onboarding недействительна.",
-    OnboardingErrorCode.TESTNET_REQUIRED: "Direct onboarding разрешён только для Aster testnet.",
-    OnboardingErrorCode.OWNER_CONFLICT: "У пользователя уже есть подключённый аккаунт.",
-    OnboardingErrorCode.USER_ADDRESS_CONFLICT: (
-        "Этот адрес обычного тестового кошелька уже подключён."
-    ),
-    OnboardingErrorCode.MASTER_ADDRESS: (
-        "Этот адрес обычного тестового кошелька используется как источник."
-    ),
-    OnboardingErrorCode.AGENT_NOT_FOUND: (
-        "API wallet сгенерирован, но не авторизован обычным кошельком."
-    ),
-    OnboardingErrorCode.AGENT_INVALID: "Ответ Agent недействителен или неполон.",
-    OnboardingErrorCode.AGENT_SIGNER_MISMATCH: (
-        "API wallet address и private key не являются одной парой."
-    ),
-    OnboardingErrorCode.AGENT_READ_PERMISSION: "Для API wallet не включено чтение.",
-    OnboardingErrorCode.AGENT_PERP_PERMISSION: ("Для API wallet не включена perpetual trading."),
-    OnboardingErrorCode.AGENT_WITHDRAW_PERMISSION: "Для API wallet включён вывод средств.",
-    OnboardingErrorCode.AGENT_EXPIRED: "Срок действия API wallet истёк или скоро закончится.",
-    OnboardingErrorCode.AGENT_IP_WHITELIST: "IP restrictions API wallet не соответствуют политике.",
-    OnboardingErrorCode.SIGNED_READ_FAILED: ("Не удалось безопасно прочитать testnet account."),
-    OnboardingErrorCode.ACCOUNT_NOT_FLAT: (
-        "Счёт не пустой: нужны нулевые позиции и отсутствие открытых ордеров."
-    ),
-    OnboardingErrorCode.OPEN_ORDERS_PRESENT: "На счёте есть открытые ордера.",
-    OnboardingErrorCode.POSITION_MODE_MISMATCH: "Режим счёта не Hedge.",
-    OnboardingErrorCode.COMMIT_FAILED: "Не удалось атомарно сохранить onboarding.",
-    OnboardingErrorCode.ACTIVATION_FAILED: (
-        "Аккаунт сохранён на паузе; runtime activation требует повтора."
-    ),
-    OnboardingErrorCode.BUILDER_CONFIG_MISSING: (
+    _C.INVALID_INPUT: "API wallet address и private key должны быть одной парой.",
+    _C.INVALID_CONFIG: "Конфигурация onboarding недействительна.",
+    _C.TESTNET_REQUIRED: "Direct onboarding разрешён только для Aster testnet.",
+    _C.OWNER_CONFLICT: "У пользователя уже есть подключённый аккаунт.",
+    _C.USER_ADDRESS_CONFLICT: "Этот адрес обычного тестового кошелька уже подключён.",
+    _C.MASTER_ADDRESS: "Этот адрес обычного тестового кошелька используется как источник.",
+    _C.AGENT_NOT_FOUND: "API wallet сгенерирован, но не авторизован обычным кошельком.",
+    _C.AGENT_INVALID: "Ответ Agent недействителен или неполон.",
+    _C.AGENT_SIGNER_MISMATCH: "API wallet address и private key не являются одной парой.",
+    _C.AGENT_READ_PERMISSION: "Для API wallet не включено чтение.",
+    _C.AGENT_PERP_PERMISSION: "Для API wallet не включена perpetual trading.",
+    _C.AGENT_WITHDRAW_PERMISSION: "Для API wallet включён вывод средств.",
+    _C.AGENT_EXPIRED: "Срок действия API wallet истёк или скоро закончится.",
+    _C.AGENT_IP_WHITELIST: "IP restrictions API wallet не соответствуют политике.",
+    _C.SIGNED_READ_FAILED: "Не удалось безопасно прочитать testnet account.",
+    _C.ACCOUNT_NOT_FLAT: "Счёт не пустой: нужны нулевые позиции и отсутствие открытых ордеров.",
+    _C.OPEN_ORDERS_PRESENT: "На счёте есть открытые ордера.",
+    _C.POSITION_MODE_MISMATCH: "Режим счёта не Hedge.",
+    _C.COMMIT_FAILED: "Не удалось атомарно сохранить onboarding.",
+    _C.ACTIVATION_FAILED: "Аккаунт сохранён на паузе; runtime activation требует повтора.",
+    _C.BUILDER_CONFIG_MISSING: (
         "Builder-подключение временно недоступно: конфигурация билдера не готова."
     ),
-    OnboardingErrorCode.APPROVAL_EXPIRED: (
-        "Заявка на авторизацию истекла. Начните подключение заново."
-    ),
-    OnboardingErrorCode.APPROVAL_UNKNOWN: (
-        "Заявка на авторизацию не найдена. Начните подключение заново."
-    ),
-    OnboardingErrorCode.APPROVAL_SIGNATURE_REQUIRED: (
-        "Для этой заявки ещё требуется подпись кошелька."
-    ),
-    OnboardingErrorCode.SIGNATURE_MISMATCH: (
+    _C.APPROVAL_EXPIRED: "Заявка на авторизацию истекла. Начните подключение заново.",
+    _C.APPROVAL_UNKNOWN: "Заявка на авторизацию не найдена. Начните подключение заново.",
+    _C.APPROVAL_SIGNATURE_REQUIRED: "Для этой заявки ещё требуется подпись кошелька.",
+    _C.SIGNATURE_MISMATCH: (
         "Подпись выполнена другим кошельком. Подключите тот же кошелёк и повторите."
     ),
-    OnboardingErrorCode.AGENT_SUBMIT_FAILED: (
-        "Aster не принял авторизацию Agent. Попробуйте ещё раз."
-    ),
-    OnboardingErrorCode.APPROVAL_STATUS_UNKNOWN: (
+    _C.AGENT_SUBMIT_FAILED: "Aster не принял авторизацию Agent. Попробуйте ещё раз.",
+    _C.APPROVAL_STATUS_UNKNOWN: (
         "Aster ещё не подтвердил результат авторизации. Повторите проверку без новой подписи."
     ),
-    OnboardingErrorCode.AGENT_NOT_CONFIRMED: (
-        "Aster не подтвердил авторизацию Agent после подписи."
-    ),
-    OnboardingErrorCode.BUILDER_NOT_CONFIRMED: (
-        "Aster не подтвердил авторизацию Builder после подписи."
-    ),
-    OnboardingErrorCode.BUILDER_MISMATCH: ("Подтверждённый Builder не совпадает с ожидаемым."),
-    OnboardingErrorCode.BUILDER_FEE_MISMATCH: (
-        "Подтверждённая комиссия Builder не совпадает с согласованной."
-    ),
-    OnboardingErrorCode.IDENTITY_CHANGED: (
-        "Аккаунт изменился во время проверки. Повторите действие."
-    ),
-    OnboardingErrorCode.REAUTHORIZE_UNAVAILABLE: ("Переавторизация недоступна для этого аккаунта."),
+    _C.AGENT_NOT_CONFIRMED: "Aster не подтвердил авторизацию Agent после подписи.",
+    _C.BUILDER_NOT_CONFIRMED: "Aster не подтвердил авторизацию Builder после подписи.",
+    _C.BUILDER_MISMATCH: "Подтверждённый Builder не совпадает с ожидаемым.",
+    _C.BUILDER_FEE_MISMATCH: "Подтверждённая комиссия Builder не совпадает с согласованной.",
+    _C.IDENTITY_CHANGED: "Аккаунт изменился во время проверки. Повторите действие.",
+    _C.REAUTHORIZE_UNAVAILABLE: "Переавторизация недоступна для этого аккаунта.",
 }
 
 
 class OnboardingError(Exception):
-    """An operator-safe failure with no exchange or credential payload."""
+    """Operator-safe failure with no exchange or credential payload."""
 
-    def __init__(
-        self,
-        code: OnboardingErrorCode,
-        *,
-        exchange_code: int | None = None,
-    ) -> None:
+    def __init__(self, code: OnboardingErrorCode, *, exchange_code: int | None = None) -> None:
         self.code = code
         self.exchange_code = exchange_code
         self.message = _MESSAGES[code]
-        # Never append the raw exchange message: it may echo request material.
+        # Never append raw exchange messages: they may echo signed request material.
         super().__init__(self.message)
 
     def __repr__(self) -> str:
         suffix = "" if self.exchange_code is None else f", exchange_code={self.exchange_code}"
         return f"OnboardingError(code={self.code.value!r}{suffix})"
-
-
-__all__ = ["OnboardingError", "OnboardingErrorCode"]

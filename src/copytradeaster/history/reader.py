@@ -1,80 +1,52 @@
-"""Bounded inclusive history windows with explicit incomplete coverage.
-
-Splitting by time works for both streams, including income without a documented
-ID/page cursor. A saturated single millisecond cannot prove completeness.
-The caller persists returned facts and retries unresolved windows; it must not
-advance a coverage checkpoint past a gap.
-"""
+"""Bounded inclusive history windows with explicit incomplete coverage."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from copytradeaster.aster.models import IncomeDTO, OrderDTO, UserTradeDTO
 
+_MAX_WINDOW_MS = 7 * 86400000
+
 
 class HistoryReadClient(Protocol):
     async def query_order(
-        self,
-        account_id: str,
-        symbol: str,
-        *,
-        orig_client_order_id: str,
+        self, account_id: str, symbol: str, *, orig_client_order_id: str
     ) -> OrderDTO | None: ...
-
     async def user_trades(
-        self,
-        account_id: str,
-        symbol: str,
-        *,
-        start_time: int,
-        end_time: int,
-        limit: int,
+        self, account_id: str, symbol: str, *, start_time: int, end_time: int, limit: int
     ) -> list[UserTradeDTO]: ...
-
     async def income_history(
-        self,
-        account_id: str,
-        *,
-        start_time: int,
-        end_time: int,
-        limit: int,
+        self, account_id: str, *, start_time: int, end_time: int, limit: int
     ) -> list[IncomeDTO]: ...
+
+
+def _check_bounds(start: int, end: int, label: str, max_span: int | None = None) -> None:
+    if type(start) is not int or type(end) is not int:
+        raise ValueError(f"{label} timestamps must be integers")
+    if start < 0 or end < start or (max_span is not None and end - start > max_span):
+        suffix = " and at most seven days" if max_span is not None else ""
+        raise ValueError(f"{label} must be ordered{suffix}")
 
 
 @dataclass(frozen=True, slots=True)
 class Window:
-    """One exchange-sized request range: ordered, at most seven days."""
-
     start: int
     end: int
 
     def __post_init__(self) -> None:
-        if type(self.start) is not int or type(self.end) is not int:
-            raise ValueError("window timestamps must be integers")
-        if self.start < 0 or not 0 <= self.end - self.start <= 7 * 86400000:
-            raise ValueError("window must be ordered and at most seven days")
+        _check_bounds(self.start, self.end, "window", _MAX_WINDOW_MS)
 
 
 @dataclass(frozen=True, slots=True)
 class Span:
-    """An unbounded ordered range for import hints, replay and reads.
-
-    Seven days bound the exchange request (``Window``), never the retained
-    history: import chunks a span into windows across sweeps, and replay
-    reads the full span from durable storage.
-    """
-
     start: int
     end: int
 
     def __post_init__(self) -> None:
-        if type(self.start) is not int or type(self.end) is not int:
-            raise ValueError("span timestamps must be integers")
-        if self.start < 0 or self.end < self.start:
-            raise ValueError("span must be ordered")
+        _check_bounds(self.start, self.end, "span")
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +58,17 @@ class WindowRead[T]:
     requests: int
 
 
+def merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge adjacent or overlapping inclusive integer intervals."""
+    merged: list[list[int]] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(lo, hi) for lo, hi in merged]
+
+
 async def read_windows[T: (UserTradeDTO, IncomeDTO)](
     fetch: Callable[[Window], Awaitable[list[T]]],
     window: Window,
@@ -93,38 +76,30 @@ async def read_windows[T: (UserTradeDTO, IncomeDTO)](
     limit: int = 1000,
     request_budget: int = 8,
 ) -> WindowRead[T]:
-    """At most request_budget calls; cancellation/errors propagate without checkpoint."""
+    """Read at most request_budget pages; bisect saturated windows without advancing gaps."""
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("invalid page limit")
     if type(request_budget) is not int or not 1 <= request_budget <= 100:
         raise ValueError("invalid request budget")
-    pending = [window]
-    complete: list[Window] = []
-    saturated: list[Window] = []
-    rows: list[T] = []
-    requests = 0
-    while pending and requests < request_budget:
-        current = pending.pop()
-        page = await fetch(current)
-        requests += 1
-        if len(page) > limit or any(not current.start <= row.time <= current.end for row in page):
+    pending, complete, saturated, rows, reqs = [window], [], [], [], 0
+    while pending and reqs < request_budget:
+        cur = pending.pop()
+        page = await fetch(cur)
+        reqs += 1
+        if len(page) > limit or any(not cur.start <= r.time <= cur.end for r in page):
             raise ValueError("history page outside requested bounds")
         if len(page) < limit:
             rows.extend(page)
-            complete.append(current)
-        elif current.start == current.end:
-            # Keep known facts, but never claim this millisecond is complete.
+            complete.append(cur)
+        elif cur.start == cur.end:
+            # Exchange has no cursor below 1ms; keep facts without marking complete.
             rows.extend(page)
-            saturated.append(current)
+            saturated.append(cur)
         else:
-            mid = (current.start + current.end) // 2
-            pending.extend((Window(mid + 1, current.end), Window(current.start, mid)))
+            mid = (cur.start + cur.end) // 2
+            pending.extend((Window(mid + 1, cur.end), Window(cur.start, mid)))
     return WindowRead(
-        tuple(rows),
-        tuple(complete),
-        tuple(reversed(pending)),
-        tuple(saturated),
-        requests,
+        tuple(rows), tuple(complete), tuple(reversed(pending)), tuple(saturated), reqs
     )
 
 
@@ -138,37 +113,21 @@ class HistoryReader:
         )
 
     async def fills(
-        self,
-        account_id: str,
-        symbol: str,
-        window: Window,
-        *,
-        request_budget: int = 8,
+        self, aid: str, sym: str, window: Window, *, request_budget: int = 8
     ) -> WindowRead[UserTradeDTO]:
-        async def fetch(part: Window) -> list[UserTradeDTO]:
-            return await self._client.user_trades(
-                account_id,
-                symbol,
-                start_time=part.start,
-                end_time=part.end,
-                limit=1000,
-            )
-
-        return await read_windows(fetch, window, request_budget=request_budget)
+        c = self._client
+        return await read_windows(
+            lambda p: c.user_trades(aid, sym, start_time=p.start, end_time=p.end, limit=1000),
+            window,
+            request_budget=request_budget,
+        )
 
     async def income(
-        self,
-        account_id: str,
-        window: Window,
-        *,
-        request_budget: int = 8,
+        self, aid: str, window: Window, *, request_budget: int = 8
     ) -> WindowRead[IncomeDTO]:
-        async def fetch(part: Window) -> list[IncomeDTO]:
-            return await self._client.income_history(
-                account_id,
-                start_time=part.start,
-                end_time=part.end,
-                limit=1000,
-            )
-
-        return await read_windows(fetch, window, request_budget=request_budget)
+        c = self._client
+        return await read_windows(
+            lambda p: c.income_history(aid, start_time=p.start, end_time=p.end, limit=1000),
+            window,
+            request_budget=request_budget,
+        )

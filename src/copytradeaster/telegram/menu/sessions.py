@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from aiogram.types import InlineKeyboardMarkup
 
+from copytradeaster.domain.coercion import BoundedTTLMap, as_utc_datetime
 from copytradeaster.telegram.menu.callbacks import Screen
 
 DEFAULT_MAX_MENU_SESSIONS = 512
 DEFAULT_MENU_SESSION_TTL_S = 24 * 3600.0
+_SessionKey = tuple[int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,9 +26,7 @@ class MenuView:
     revision: int
 
     def __post_init__(self) -> None:
-        # Telegram applies the 4096-character limit after entity parsing.  All
-        # Stage 2 views use plain text, so a deterministic clip is sufficient
-        # and prevents a dynamic activity/detail value from breaking a render.
+        # Telegram rejects messages over 4096 UTF-16/plain chars.
         if len(self.text) > 4096:
             object.__setattr__(self, "text", f"{self.text[:4093]}…")
 
@@ -54,97 +53,63 @@ class MenuSessionStore:
     ) -> None:
         if max_entries <= 0 or ttl_seconds <= 0:
             raise ValueError("menu session bounds must be positive")
-        self._max_entries = int(max_entries)
-        self._ttl = timedelta(seconds=float(ttl_seconds))
-        self._clock = clock
-        self._sessions: OrderedDict[tuple[int, int, int], MenuSession] = OrderedDict()
-        self._locks: dict[tuple[int, int, int], asyncio.Lock] = {}
+        self._ttl_s, self._clock = float(ttl_seconds), clock
+        self._store: BoundedTTLMap[_SessionKey, MenuSession] = BoundedTTLMap(
+            ttl_s=self._ttl_s, max_entries=int(max_entries), clock=self._now
+        )
+        self._sessions = self._store._entries
+        self._locks: dict[_SessionKey, asyncio.Lock] = {}
         self._guard = asyncio.Lock()
 
-    def _drop_lock_if_idle(self, key: tuple[int, int, int]) -> None:
-        lock = self._locks.get(key)
-        if lock is not None and not lock.locked():
+    def _now(self) -> float:
+        return self._clock().timestamp()
+
+    def _drop_idle(self, key: _SessionKey) -> None:
+        if (lock := self._locks.get(key)) is not None and not lock.locked():
             self._locks.pop(key, None)
 
-    def _prune_unlocked(self) -> None:
-        cutoff = self._clock() - self._ttl
-        expired = [
-            key
-            for key, session in self._sessions.items()
-            if (
-                session.updated_at.astimezone(UTC)
-                if session.updated_at.tzinfo is not None
-                else session.updated_at.replace(tzinfo=UTC)
-            )
-            <= cutoff
-        ]
-        for key in expired:
-            self._sessions.pop(key, None)
-            self._drop_lock_if_idle(key)
-
-        while len(self._sessions) > self._max_entries:
-            evicted_key, _ = self._sessions.popitem(last=False)
-            self._drop_lock_if_idle(evicted_key)
-
-        # Clean up any idle locks orphaned from invalidated or expired anchors.
+    def _prune(self, now: float | None = None) -> None:
+        self._store.prune(self._now() if now is None else now)
         for key in tuple(self._locks):
             if key not in self._sessions:
-                self._drop_lock_if_idle(key)
-
-    async def _lock_for(self, key: tuple[int, int, int]) -> asyncio.Lock:
-        async with self._guard:
-            self._prune_unlocked()
-            return self._locks.setdefault(key, asyncio.Lock())
+                self._drop_idle(key)
 
     @asynccontextmanager
     async def serialized(self, user_id: int, chat_id: int, message_id: int) -> AsyncIterator[None]:
         key = (user_id, chat_id, message_id)
-        lock = await self._lock_for(key)
+        async with self._guard:
+            self._prune()
+            lock = self._locks.setdefault(key, asyncio.Lock())
         try:
             async with lock:
                 yield
         finally:
             async with self._guard:
                 if key not in self._sessions:
-                    self._drop_lock_if_idle(key)
+                    self._drop_idle(key)
 
     async def remember(self, session: MenuSession) -> None:
         key = (session.user_id, session.chat_id, session.message_id)
+        now = self._now()
+        updated = (as_utc_datetime(session.updated_at) or self._clock()).timestamp()
         async with self._guard:
-            self._sessions[key] = session
-            self._sessions.move_to_end(key)
-            self._prune_unlocked()
+            self._store.set(key, session, ttl_s=updated + self._ttl_s - now, now=now)
+            self._prune(now)
 
     async def get(self, user_id: int, chat_id: int, message_id: int) -> MenuSession | None:
-        key = (user_id, chat_id, message_id)
         async with self._guard:
-            self._prune_unlocked()
-            session = self._sessions.get(key)
-            if session is not None:
-                self._sessions.move_to_end(key)
-            return session
+            now = self._now()
+            self._prune(now)
+            return self._store.get((user_id, chat_id, message_id), now=now)
 
     async def invalidate(self, user_id: int, chat_id: int, message_id: int) -> None:
         key = (user_id, chat_id, message_id)
         async with self._guard:
-            self._sessions.pop(key, None)
-            self._drop_lock_if_idle(key)
+            self._store.pop(key, None)
+            self._drop_idle(key)
 
     async def accept_revision(
-        self,
-        user_id: int,
-        chat_id: int,
-        message_id: int,
-        revision: int,
+        self, user_id: int, chat_id: int, message_id: int, revision: int
     ) -> bool:
         session = await self.get(user_id, chat_id, message_id)
         return session is not None and session.revision == revision
-
-
-__all__ = [
-    "DEFAULT_MAX_MENU_SESSIONS",
-    "DEFAULT_MENU_SESSION_TTL_S",
-    "MenuSession",
-    "MenuSessionStore",
-    "MenuView",
-]

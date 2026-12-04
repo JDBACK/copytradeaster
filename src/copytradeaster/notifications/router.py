@@ -1,27 +1,16 @@
-"""Recipient routing and durable SQLite enqueue boundary."""
+"""Recipient routing and durable SQLite notification enqueue boundary."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
+from copytradeaster.domain.coercion import as_utc_datetime
 from copytradeaster.domain.models import ActionKind, ExecutionAction
 from copytradeaster.logging_utils import get_logger
-from copytradeaster.notifications.console import ConsoleNotifier
-from copytradeaster.notifications.formatter import format_confirmed_action
-from copytradeaster.notifications.models import (
-    NotificationEvent,
-    NotificationSeverity,
-    clip_plain_text,
-)
-from copytradeaster.notifications.money import EpisodeMoneyReader
-from copytradeaster.notifications.protocol import Notifier, as_notifier
-from copytradeaster.notifications.trade_cards import (
-    event_notification_action,
-    format_user_event,
-)
 from copytradeaster.storage.events import StoredEvent
 from copytradeaster.storage.history import HistoryScope
 from copytradeaster.storage.repositories import (
@@ -30,36 +19,19 @@ from copytradeaster.storage.repositories import (
     TelegramUserRepo,
 )
 
+from .console import ConsoleNotifier
+from .formatter import format_confirmed_action
+from .models import NotificationEvent, NotificationSeverity, clip_plain_text
+from .money import EpisodeMoneyReader
+from .protocol import Notifier, as_notifier
+from .trade_cards import event_notification_action, format_user_event
+
 log = get_logger(__name__)
-_RECOVERY_WARN_KINDS = frozenset({"PROTECTION_UNCONFIRMED", "CONNECTIVITY_LOST"})
-
-
-def _recovery_severity(kind: str) -> NotificationSeverity:
-    """Lost protection and lost connectivity warn; trade facts inform."""
-    if kind in _RECOVERY_WARN_KINDS:
-        return NotificationSeverity.WARN
-    return NotificationSeverity.INFO
-
-
-def _safe_created_at(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        try:
-            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            parsed = datetime.now(UTC)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+_WARN_KINDS = frozenset({"PROTECTION_UNCONFIRMED", "CONNECTIVITY_LOST"})
 
 
 class NotificationRouter:
-    """Structured notifier that fans events into console and SQLite outbox.
-
-    The router only performs a short database enqueue.  It never calls a Bot
-    API and therefore cannot make a trading result wait for Telegram.
-    """
+    """Structured notifier fanning events into console and SQLite outbox."""
 
     def __init__(
         self,
@@ -73,119 +45,100 @@ class NotificationRouter:
         money: EpisodeMoneyReader | None = None,
     ) -> None:
         self._db = db
-        self._user_events_only = user_events_only
+        self._user_events_only, self._money = user_events_only, money
         self._users = users or TelegramUserRepo(db)
         self._outbox = outbox or NotificationOutboxRepo(db)
-        self._admin_ids = frozenset(int(value) for value in admin_ids)
+        self._admin_ids = frozenset(int(v) for v in admin_ids)
         self._console = as_notifier(console or ConsoleNotifier())
-        self._money = money
 
     @staticmethod
     def _deliverable(row: Any | None) -> bool:
         if row is None:
             return False
-        keys = set(row.keys()) if hasattr(row, "keys") else set()
-        access_ok = bool(row["access_enabled"]) if "access_enabled" in keys else True
-        return access_ok and bool(row["notifications_enabled"]) and row["blocked_at"] is None
-
-    async def _admin_recipients(self) -> list[Any]:
-        if not self._admin_ids:
-            return []
-        rows = await self._users.notification_recipients(
-            telegram_user_ids=self._admin_ids,
+        d = dict(row)
+        return (
+            bool(d.get("access_enabled", True))
+            and bool(d["notifications_enabled"])
+            and d["blocked_at"] is None
         )
-        return [row for row in rows if self._deliverable(row)]
 
     async def _recipients(self, event: NotificationEvent) -> list[Any]:
-        recipients: dict[int, Any] = {}
+        found: dict[int, Any] = {}
         if event.account_id is not None:
             owner = await self._users.by_account(event.account_id)
             if self._deliverable(owner):
-                recipients[int(owner["telegram_user_id"])] = owner
+                found[int(owner["telegram_user_id"])] = owner
             if event.severity != NotificationSeverity.CRITICAL:
-                return list(recipients.values())
-
-        for admin in await self._admin_recipients():
-            recipients[int(admin["telegram_user_id"])] = admin
-        return list(recipients.values())
+                return list(found.values())
+        if self._admin_ids:
+            for adm in await self._users.notification_recipients(telegram_user_ids=self._admin_ids):
+                if self._deliverable(adm):
+                    found[int(adm["telegram_user_id"])] = adm
+        return list(found.values())
 
     @staticmethod
     def plan_outbox_rows(
         event: NotificationEvent, recipients: Iterable[Any]
     ) -> list[dict[str, Any]]:
         """Build one durable outbox row per recipient without touching the DB."""
+        base = {
+            "event_key": event.event_key,
+            "account_id": event.account_id,
+            "kind": event.kind,
+            "severity": str(event.severity),
+            "text": clip_plain_text(event.text),
+            "created_at": event.created_at,
+            "updated_at": event.created_at,
+            "trade_ref": event.trade_ref,
+            "action": event.action,
+        }
         return [
-            {
-                "event_key": event.event_key,
-                "account_id": event.account_id,
-                "telegram_user_id": int(row["telegram_user_id"]),
-                "chat_id": int(row["chat_id"]),
-                "kind": event.kind,
-                "severity": str(event.severity),
-                "text": clip_plain_text(event.text),
-                "created_at": event.created_at,
-                "updated_at": event.created_at,
-                "trade_ref": event.trade_ref,
-                "action": event.action,
-            }
-            for row in recipients
+            {**base, "telegram_user_id": int(r["telegram_user_id"]), "chat_id": int(r["chat_id"])}
+            for r in recipients
         ]
 
     async def prepare_user_event_notification(
         self, stored: StoredEvent, *, scope: HistoryScope | None = None
     ) -> tuple[NotificationEvent, list[Any]] | None:
         """Format one stored event and resolve recipients before any commit."""
-        record = stored.event
-        money = None
-        if (
-            self._money is not None
-            and record.kind == "POSITION_CLOSED"
-            and record.trade_ref
-            and scope is not None
-        ):
+        rec, money = stored.event, None
+        if self._money and rec.kind == "POSITION_CLOSED" and rec.trade_ref and scope is not None:
             try:
-                money = (await self._money.money_for(scope, record.trade_ref)).get(record.trade_ref)
-            except Exception:  # noqa: BLE001 - money is presentation only
+                money = (await self._money.money_for(scope, rec.trade_ref)).get(rec.trade_ref)
+            except Exception:
                 log.warning("episode money lookup failed account_id=%s", scope.account_id)
-                money = None
-        text = format_user_event(record, money=money)
-        event = NotificationEvent(
-            event_key=f"user-event:{record.event_ref}",
-            account_id=stored.scope.account_id,
-            kind=f"user.{record.kind}",
-            severity=_recovery_severity(record.kind),
-            text=text,
-            created_at=datetime.fromtimestamp(record.occurred_at / 1000, tz=UTC),
-            trade_ref=record.trade_ref,
-            action=event_notification_action(record.kind),
+        sev = NotificationSeverity.WARN if rec.kind in _WARN_KINDS else NotificationSeverity.INFO
+        ev = NotificationEvent(
+            f"user-event:{rec.event_ref}",
+            f"user.{rec.kind}",
+            sev,
+            format_user_event(rec, money=money),
+            datetime.fromtimestamp(rec.occurred_at / 1000, tz=UTC),
+            stored.scope.account_id,
+            rec.trade_ref,
+            event_notification_action(rec.kind),
         )
-        recipients = await self._recipients(event)
-        if not recipients:
-            return None
-        return (event, recipients)
+        return (ev, rcpt) if (rcpt := await self._recipients(ev)) else None
 
     async def emit(self, event: NotificationEvent) -> None:
         try:
             await self._console.emit(event)
-        except Exception:  # noqa: BLE001 - local sink must not affect trading
+        except Exception:
             log.exception("console notification sink failed")
-
         if self._user_events_only and event.kind == "execution.confirmed":
-            return  # Execution acknowledgement is not a position fact.
-        recipients = await self._recipients(event)
-        if not recipients:
             return
-        if event.action == "reentry_prompt" and event.trade_ref and self._db is not None:
-            owner_id = int(recipients[0]["telegram_user_id"])
-            try:
-                await self._db.execute_write(
-                    "UPDATE reentry_prompts SET telegram_user_id=? "
-                    "WHERE token=? AND telegram_user_id IS NULL",
-                    (owner_id, event.trade_ref),
-                )
-            except Exception:  # noqa: BLE001 - best-effort user binding on outbox enqueue
-                log.warning("reentry prompt user binding failed account_id=%s", event.account_id)
-        await self._outbox.enqueue_many(self.plan_outbox_rows(event, recipients))
+        if rcpt := await self._recipients(event):
+            if event.action == "reentry_prompt" and event.trade_ref and self._db is not None:
+                owner_id = int(rcpt[0]["telegram_user_id"])
+                try:
+                    await self._db.execute_write(
+                        "UPDATE reentry_prompts SET telegram_user_id=? "
+                        "WHERE token=? AND telegram_user_id IS NULL",
+                        (owner_id, event.trade_ref),
+                    )
+                except Exception:
+                    log.warning("reentry prompt user binding failed account_id=%s", event.account_id)
+            await self._outbox.enqueue_many(self.plan_outbox_rows(event, rcpt))
 
     async def __call__(self, event: NotificationEvent) -> None:
         await self.emit(event)
@@ -194,65 +147,43 @@ class NotificationRouter:
         return await self._outbox.counts()
 
     async def recover_confirmed_commands(
-        self,
-        commands: CommandRepo,
-        *,
-        since: datetime | str,
-        limit: int = 1000,
+        self, commands: CommandRepo, *, since: datetime | str, limit: int = 1000
     ) -> int:
         """Recover recent confirmations after a durable caller-supplied floor."""
         if self._user_events_only:
             return 0
         recovered = 0
-        for row in await commands.confirmed(since=since, limit=limit):
-            command_key = str(row["command_key"])
-            event_key = f"command:{command_key}"
-            if await self._outbox.has_event(event_key):
+        for raw_row in await commands.confirmed(since=since, limit=limit):
+            row = dict(raw_row)
+            key = f"command:{row['command_key']}"
+            if await self._outbox.has_event(key):
                 continue
-            account_id = str(row["account_id"])
-            payload: dict[str, Any] = {}
-            raw_payload = (
-                row.get("payload") if isinstance(row, dict) else getattr(row, "payload", None)
-            )
-            if raw_payload:
-                try:
-                    payload = (
-                        json.loads(raw_payload)
-                        if isinstance(raw_payload, str)
-                        else dict(raw_payload)
-                    )
-                except Exception:
-                    payload = {}
-            symbol = str(payload.get("symbol") or "symbol")
+            acct, payload = str(row["account_id"]), {}
+            if raw := row.get("payload"):
+                with contextlib.suppress(Exception):
+                    payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
             try:
                 kind = ActionKind(str(row["kind"]))
             except Exception:
                 kind = ActionKind.MARKET_OPEN
-            coid = (
-                row.get("client_order_id")
-                if isinstance(row, dict)
-                else getattr(row, "client_order_id", None)
+            act = ExecutionAction(
+                kind,
+                str(payload.get("symbol") or "symbol"),
+                payload,
+                row.get("client_order_id"),
+                None,
+                int(row.get("priority", 1)),
             )
-            raw_prio = (
-                row.get("priority", 1) if isinstance(row, dict) else getattr(row, "priority", 1)
-            )
-            action = ExecutionAction(
-                kind=kind,
-                symbol=symbol,
-                payload=payload,
-                client_order_id=coid,
-                replaces_client_order_id=None,
-                priority=int(raw_prio),
-            )
-            text = format_confirmed_action(action, account_id=account_id)
+            ts = row.get("updated_at") or row.get("created_at")
+            created = as_utc_datetime(ts) if isinstance(ts, (datetime, str)) else None
             await self.emit(
                 NotificationEvent(
-                    event_key=event_key,
-                    account_id=account_id,
-                    kind="execution.confirmed",
-                    severity=NotificationSeverity.INFO,
-                    text=text,
-                    created_at=_safe_created_at(row["updated_at"] or row["created_at"]),
+                    key,
+                    "execution.confirmed",
+                    NotificationSeverity.INFO,
+                    format_confirmed_action(act, account_id=acct),
+                    created or datetime.now(UTC),
+                    acct,
                 )
             )
             recovered += 1

@@ -1,16 +1,11 @@
-"""Coverage for the heavier CLI commands (reconcile, emergency-close-all,
-approve-builder, run dispatch) with respx intercepting all HTTP."""
-
-from pathlib import Path
+from __future__ import annotations
 
 import httpx
-import pytest
 import respx
 
 from copytradeaster.cli.main import _approve_builder, _emergency_close_all, _reconcile
-from copytradeaster.storage.database import Database
-
-BASE = "https://fapi.asterdex-testnet.com"
+from tests.support.factories import TEST_MAIN_KEY
+from tests.unit.cli.conftest import TESTNET_BASE, seed_cli_accounts
 
 EXCHANGE_INFO = {
     "symbols": [
@@ -32,7 +27,16 @@ EXCHANGE_INFO = {
     ],
     "rateLimits": [],
 }
-
+BALANCE_OK = [
+    {
+        "asset": "USDT",
+        "balance": "1000",
+        "crossWalletBalance": "1000",
+        "crossUnPnl": "0",
+        "availableBalance": "1000",
+        "maxWithdrawAmount": "1000",
+    }
+]
 ORDER_OK = {
     "orderId": 1,
     "clientOrderId": "ct-x",
@@ -52,7 +56,6 @@ ORDER_OK = {
     "timeInForce": "GTC",
     "updateTime": 1,
 }
-
 POSITION_OPEN = {
     "symbol": "BTCUSDT",
     "positionAmt": "0.05",
@@ -66,117 +69,45 @@ POSITION_OPEN = {
 }
 
 
-@pytest.fixture
-def env(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("CT_DB_PATH", str(tmp_path / "heavy.sqlite3"))
-    monkeypatch.setenv("CT_ENCRYPTION_KEY", "ab" * 32)
-    monkeypatch.setenv("CT_REST_BASE_URL", BASE)
-    return tmp_path
-
-
-async def seed_account(env):
-    from copytradeaster.credentials.service import SqliteCredentials
-
-    db = Database(Path(__import__("os").environ["CT_DB_PATH"]))
-    await db.connect()
-    await db.migrate()
-    creds = SqliteCredentials(db, bytes.fromhex("ab" * 32))
-    await creds.import_identity(
-        account_id="main",
-        user="0x" + "bb" * 20,
-        signer_private_key_hex="0x" + "11" * 32,
-        role="master",
-        label="main test",
-        main_private_key_hex="0x" + "55" * 32,
-    )
-    await creds.import_identity(
-        account_id="copyc1",
-        user="0x" + "aa" * 20,
-        signer_private_key_hex="0x" + "33" * 32,
-        role="follower",
-        label="copyc1",
-    )
-    await db.close()
+def _mock_reads(position_snapshots=None) -> None:
+    respx.get(f"{TESTNET_BASE}/fapi/v3/time").respond(json={"serverTime": 1_000})
+    respx.get(f"{TESTNET_BASE}/fapi/v3/exchangeInfo").respond(json=EXCHANGE_INFO)
+    respx.get(f"{TESTNET_BASE}/fapi/v3/balance").respond(json=BALANCE_OK)
+    respx.get(f"{TESTNET_BASE}/fapi/v3/openOrders").respond(json=[])
+    if position_snapshots is None:
+        respx.get(f"{TESTNET_BASE}/fapi/v3/positionRisk").respond(json=[])
+    else:
+        it = iter(position_snapshots)
+        respx.get(f"{TESTNET_BASE}/fapi/v3/positionRisk").mock(
+            side_effect=lambda _req: httpx.Response(200, json=next(it, []))
+        )
 
 
 @respx.mock
-async def test_reconcile_creates_and_reports(env, capsys):
-    await seed_account(env)
-    respx.get(f"{BASE}/fapi/v3/time").respond(json={"serverTime": 1_000})
-    respx.get(f"{BASE}/fapi/v3/exchangeInfo").respond(json=EXCHANGE_INFO)
-    respx.get(f"{BASE}/fapi/v3/balance").respond(
-        json=[
-            {
-                "asset": "USDT",
-                "balance": "1000",
-                "crossWalletBalance": "1000",
-                "crossUnPnl": "0",
-                "availableBalance": "1000",
-                "maxWithdrawAmount": "1000",
-            }
-        ]
-    )
-    respx.get(f"{BASE}/fapi/v3/positionRisk").respond(json=[])
-    respx.get(f"{BASE}/fapi/v3/openOrders").respond(json=[])
-    rc = await _reconcile(None)
-    out = capsys.readouterr().out
-    assert rc == 0
-    assert "copyc1: commands created: 0" in out
+async def test_reconcile_creates_and_reports(cli_env, capsys):
+    _, db_path = cli_env
+    await seed_cli_accounts(db_path)
+    _mock_reads()
+    assert await _reconcile(None) == 0
+    assert "copyc1: commands created: 0" in capsys.readouterr().out
 
 
 @respx.mock
-async def test_emergency_close_all_flattens(env, capsys):
-    await seed_account(env)
-    respx.get(f"{BASE}/fapi/v3/time").respond(json={"serverTime": 1_000})
-    respx.get(f"{BASE}/fapi/v3/exchangeInfo").respond(json=EXCHANGE_INFO)
-    respx.get(f"{BASE}/fapi/v3/balance").respond(
-        json=[
-            {
-                "asset": "USDT",
-                "balance": "1000",
-                "crossWalletBalance": "1000",
-                "crossUnPnl": "0",
-                "availableBalance": "1000",
-                "maxWithdrawAmount": "1000",
-            }
-        ]
-    )
-    position_snapshots = iter([[POSITION_OPEN], [], [], []])
-
-    def position_risk_response(_request):
-        return httpx.Response(200, json=next(position_snapshots, []))
-
-    respx.get(f"{BASE}/fapi/v3/positionRisk").mock(side_effect=position_risk_response)
-    respx.get(f"{BASE}/fapi/v3/openOrders").respond(json=[])
-    respx.post(f"{BASE}/fapi/v3/order").respond(json=ORDER_OK)
-    rc = await _emergency_close_all()
-    out = capsys.readouterr().out
-    assert rc == 0
-    assert "flat verified twice" in out
+async def test_emergency_close_all_flattens(cli_env, capsys):
+    _, db_path = cli_env
+    await seed_cli_accounts(db_path)
+    _mock_reads([[POSITION_OPEN], [], [], []])
+    respx.post(f"{TESTNET_BASE}/fapi/v3/order").respond(json=ORDER_OK)
+    assert await _emergency_close_all() == 0
+    assert "flat verified twice" in capsys.readouterr().out
 
 
 @respx.mock
-async def test_approve_builder_reports_responses(env, capsys):
-    await seed_account(env)
-    # add main key by re-import with main key
-    from copytradeaster.credentials.service import SqliteCredentials
-
-    db = Database(Path(__import__("os").environ["CT_DB_PATH"]))
-    await db.connect()
-    creds = SqliteCredentials(db, bytes.fromhex("ab" * 32))
-    await creds.load()
-    await creds.import_identity(
-        account_id="copyc1",
-        user="0x" + "aa" * 20,
-        signer_private_key_hex="0x" + "33" * 32,
-        role="follower",
-        label="copyc1",
-        main_private_key_hex="0x" + "44" * 32,
-    )
-    await db.close()
-
-    respx.post(f"{BASE}/fapi/v3/approveAgent").respond(json={"code": 0, "msg": "ok"})
-    respx.post(f"{BASE}/fapi/v3/approveBuilder").respond(json={"code": 0, "msg": "ok"})
+async def test_approve_builder_reports_responses(cli_env, capsys):
+    _, db_path = cli_env
+    await seed_cli_accounts(db_path, follower_main_key=TEST_MAIN_KEY)
+    respx.post(f"{TESTNET_BASE}/fapi/v3/approveAgent").respond(json={"code": 0, "msg": "ok"})
+    respx.post(f"{TESTNET_BASE}/fapi/v3/approveBuilder").respond(json={"code": 0, "msg": "ok"})
     rc = await _approve_builder("all", "0.0001")
     captured = capsys.readouterr()
     assert rc == 0, captured.out + captured.err
@@ -184,9 +115,9 @@ async def test_approve_builder_reports_responses(env, capsys):
 
 
 @respx.mock
-async def test_approve_builder_skips_without_main_key(env, capsys):
-    await seed_account(env)
-    rc = await _approve_builder("all", None)
+async def test_approve_builder_skips_without_main_key(cli_env, capsys):
+    _, db_path = cli_env
+    await seed_cli_accounts(db_path)
+    assert await _approve_builder("all", None) == 1
     out = capsys.readouterr().out
-    assert rc == 1
     assert "WARN" in out and "skipped" in out
