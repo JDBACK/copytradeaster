@@ -330,3 +330,138 @@ class TestWeights:
         await client.balance("copyc1")
         assert ("req", 5) in seen
         assert len(route.calls) == 1
+
+
+class TestEx2ReadOnlyGetRetries:
+    @respx.mock
+    async def test_signed_and_public_get_retry_transient_errors_with_fresh_nonces(
+        self, monkeypatch
+    ):
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("copytradeaster.aster.trading_api.asyncio.sleep", fake_sleep)
+
+        # 1) Signed GET position_risk: -1000 Signature check failed -> 503 non-JSON HTML -> 200 OK
+        pr_route = respx.get(f"{BASE}/fapi/v3/positionRisk").mock(
+            side_effect=[
+                httpx.Response(400, json={"code": -1000, "msg": "Signature check failed"}),
+                httpx.Response(503, text="<html>503 Service Unavailable</html>"),
+                httpx.Response(200, json=[]),
+            ]
+        )
+        # 2) Signed GET balance: ReadTimeout -> 200 OK
+        bal_route = respx.get(f"{BASE}/fapi/v3/balance").mock(
+            side_effect=[
+                httpx.ReadTimeout("timed out"),
+                httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "asset": "USDT",
+                            "balance": "100",
+                            "crossWalletBalance": "100",
+                            "crossUnPnl": "0",
+                            "availableBalance": "100",
+                            "maxWithdrawAmount": "100",
+                        }
+                    ],
+                ),
+            ]
+        )
+        # 3) Signed GET unscoped open_orders(symbol=None): -1000 -> 200 OK
+        oo_route = respx.get(f"{BASE}/fapi/v3/openOrders").mock(
+            side_effect=[
+                httpx.Response(400, json={"code": -1000, "msg": "System error"}),
+                httpx.Response(200, json=[]),
+            ]
+        )
+        # 4) Public GET server_time: 504 -> 200 OK
+        time_route = respx.get(f"{BASE}/fapi/v3/time").mock(
+            side_effect=[
+                httpx.Response(504, text="Gateway Timeout"),
+                httpx.Response(200, json={"serverTime": 1700000000000}),
+            ]
+        )
+
+        client = make_client()
+        assert await client.position_risk("copyc1") == []
+        assert len(pr_route.calls) == 3
+        # Every retry MUST sign with a strictly fresh nonce
+        nonces = [int(dict(sent_pairs(call))["nonce"]) for call in pr_route.calls]
+        assert len(set(nonces)) == 3 and nonces == sorted(nonces)
+
+        balances = await client.balance("copyc1")
+        assert len(balances) == 1 and len(bal_route.calls) == 2
+
+        assert await client.open_orders("copyc1") == []
+        assert len(oo_route.calls) == 2
+
+        assert await client.server_time() == 1700000000000
+        assert len(time_route.calls) == 2
+
+        # Bounded backoffs observed (2 for positionRisk + 1 each for balance, openOrders, time)
+        assert sleeps == [0.2, 0.4, 0.2, 0.2, 0.2]
+
+    @respx.mock
+    async def test_mutations_rate_limits_and_business_errors_are_never_retried(self, monkeypatch):
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        monkeypatch.setattr("copytradeaster.aster.trading_api.asyncio.sleep", fake_sleep)
+
+        post_order = respx.post(f"{BASE}/fapi/v3/order").respond(
+            status_code=503, json={"code": -1000, "msg": "Signature check failed"}
+        )
+        del_order = respx.delete(f"{BASE}/fapi/v3/order").respond(
+            status_code=400, json={"code": -1000, "msg": "Unknown"}
+        )
+        post_margin = respx.post(f"{BASE}/fapi/v3/positionMargin").respond(
+            status_code=504, json={"code": -1007, "msg": "Timeout"}
+        )
+        get_bal_429 = respx.get(f"{BASE}/fapi/v3/balance").respond(
+            status_code=429, json={"code": -1003, "msg": "Rate limit"}
+        )
+        get_order_2013 = respx.get(f"{BASE}/fapi/v3/order").respond(
+            status_code=400, json={"code": -2013, "msg": "Order does not exist"}
+        )
+        get_pr_perm = respx.get(f"{BASE}/fapi/v3/positionRisk").respond(
+            status_code=400, json={"code": -1000, "msg": "Persistent error"}
+        )
+
+        client = make_client()
+        req = PlaceOrderRequest(
+            symbol="BTCUSDT",
+            side=Side.BUY,
+            type="MARKET",
+            quantity=D("0.01"),
+            new_client_order_id="ct-no-retry",
+        )
+        with pytest.raises(AsterError):
+            await client.place_order("copyc1", req)
+        with pytest.raises(AsterError):
+            await client.cancel_order("copyc1", "BTCUSDT", orig_client_order_id="ct-no-retry")
+        with pytest.raises(AsterError):
+            await client.modify_position_margin("copyc1", "BTCUSDT", D("10"), add=False)
+        with pytest.raises(RateLimitError):
+            await client.balance("copyc1")
+        assert await client.query_order("copyc1", "BTCUSDT", orig_client_order_id="gone") is None
+
+        # ZERO retries on POST, DELETE, HTTP 429, and business error -2013
+        assert len(post_order.calls) == 1
+        assert len(del_order.calls) == 1
+        assert len(post_margin.calls) == 1
+        assert len(get_bal_429.calls) == 1
+        assert len(get_order_2013.calls) == 1
+        assert sleeps == []
+
+        # Persistent -1000 on GET stops cleanly after 1 + GET_MAX_RETRIES (3) attempts
+        with pytest.raises(AsterError) as exc_info:
+            await client.position_risk("copyc1")
+        assert exc_info.value.code == -1000
+        assert len(get_pr_perm.calls) == 3
+        assert sleeps == [0.2, 0.4]

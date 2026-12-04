@@ -6,6 +6,7 @@ body stays empty (matches the official example). Dry-run never sends HTTP.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -34,6 +35,9 @@ from copytradeaster.logging_utils import get_logger
 log = get_logger(__name__)
 
 UNKNOWN_CODES = {-1000, -1006, -1007}
+TRANSIENT_HTTP_STATUSES = {503, 504}
+GET_MAX_RETRIES = 2
+GET_RETRY_BACKOFF_S: tuple[float, ...] = (0.2, 0.4)
 
 
 class AsterError(Exception):
@@ -167,8 +171,17 @@ def _wrap_transport_error(exc: Exception) -> AsterError:
     return AsterError(-1006, f"transport error: {kind}{target}", None)
 
 
+def _is_retryable_get_error(exc: AsterError) -> bool:
+    """Return True for transient unknown/5xx failures safe to retry on idempotent GETs."""
+    if isinstance(exc, RateLimitError):
+        return False
+    return exc.code in UNKNOWN_CODES or exc.http_status in TRANSIENT_HTTP_STATUSES
+
+
 class AsterClient:
     EXCHANGE_INFO_TTL_S = 3600.0
+    GET_MAX_RETRIES = GET_MAX_RETRIES
+    GET_RETRY_BACKOFF_S = GET_RETRY_BACKOFF_S
 
     def __init__(
         self,
@@ -207,22 +220,43 @@ class AsterClient:
             from urllib.parse import urlencode
 
             url += "?" + urlencode(list(params.items()))
-        await self._limiter.acquire_request(weight)
-        try:
-            resp = await self._http.request(method, url, content=b"")
-        except httpx.TransportError as exc:
-            raise _wrap_transport_error(exc) from exc
-        if resp.status_code >= 400:
-            raise self._parse_error(resp.status_code, _safe_json(resp))
-        body = _safe_json(resp)
-        if (
-            isinstance(body, dict)
-            and "code" in body
-            and isinstance(body.get("code"), int)
-            and body["code"] < 0
-        ):
-            raise self._parse_error(resp.status_code, body)
-        return body
+        is_get = method.upper() == "GET"
+        max_attempts = (1 + self.GET_MAX_RETRIES) if is_get else 1
+        for attempt in range(max_attempts):
+            await self._limiter.acquire_request(weight)
+            try:
+                try:
+                    resp = await self._http.request(method, url, content=b"")
+                except httpx.TransportError as exc:
+                    raise _wrap_transport_error(exc) from exc
+                if resp.status_code >= 400:
+                    raise self._parse_error(resp.status_code, _safe_json(resp))
+                body = _safe_json(resp)
+                if (
+                    isinstance(body, dict)
+                    and "code" in body
+                    and isinstance(body.get("code"), int)
+                    and body["code"] < 0
+                ):
+                    raise self._parse_error(resp.status_code, body)
+                return body
+            except AsterError as exc:
+                if not is_get or attempt + 1 >= max_attempts or not _is_retryable_get_error(exc):
+                    raise
+                delay = self.GET_RETRY_BACKOFF_S[min(attempt, len(self.GET_RETRY_BACKOFF_S) - 1)]
+                log.warning(
+                    "transient GET failure; retrying method=%s path=%s attempt=%d/%d "
+                    "code=%s status=%s",
+                    method,
+                    path,
+                    attempt + 1,
+                    max_attempts,
+                    exc.code,
+                    exc.http_status,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def _signed(
         self,
@@ -233,10 +267,11 @@ class AsterClient:
         weight: int,
         is_order: bool = False,
     ) -> dict | list:
-        await self._limiter.acquire_request(weight)
-        if is_order:
-            await self._limiter.acquire_order(account_id)
-        if self._dry_run and method != "GET":
+        is_get = method.upper() == "GET"
+        if self._dry_run and not is_get:
+            await self._limiter.acquire_request(weight)
+            if is_order:
+                await self._limiter.acquire_order(account_id)
             # Check dry_run BEFORE burning a durable SQLite nonce or signing.
             log.info(
                 "DRY-RUN signed request method=%s path=%s account_id=%s",
@@ -245,24 +280,54 @@ class AsterClient:
                 account_id,
             )
             return {}
-        identity = self._identities.identity(account_id)
-        key = self._keys.private_key(account_id)
-        nonce = await self._nonces.next_nonce(identity.signer)
-        _, full = prepare_signed_request(params, identity, key, nonce)
-        url = self._base_url + path + "?" + full
-        try:
-            resp = await self._http.request(method, url, content=b"")
-        except httpx.TransportError as exc:
-            raise _wrap_transport_error(exc) from exc
-        if resp.status_code >= 400:
-            raise self._parse_error(resp.status_code, _safe_json(resp))
-        body = _safe_json(resp)
-        if isinstance(body, dict) and isinstance(body.get("code"), int) and body["code"] < 0:
-            raise self._parse_error(resp.status_code, body)
-        # Do not log ``qs``/``full``: even without the final signature the
-        # signed query carries wallet identity and nonce fields.
-        log.debug("signed request method=%s path=%s account_id=%s", method, path, account_id)
-        return body
+        max_attempts = (1 + self.GET_MAX_RETRIES) if is_get else 1
+        for attempt in range(max_attempts):
+            await self._limiter.acquire_request(weight)
+            if is_order:
+                await self._limiter.acquire_order(account_id)
+            identity = self._identities.identity(account_id)
+            key = self._keys.private_key(account_id)
+            nonce = await self._nonces.next_nonce(identity.signer)
+            _, full = prepare_signed_request(params, identity, key, nonce)
+            url = self._base_url + path + "?" + full
+            try:
+                try:
+                    resp = await self._http.request(method, url, content=b"")
+                except httpx.TransportError as exc:
+                    raise _wrap_transport_error(exc) from exc
+                if resp.status_code >= 400:
+                    raise self._parse_error(resp.status_code, _safe_json(resp))
+                body = _safe_json(resp)
+                if (
+                    isinstance(body, dict)
+                    and isinstance(body.get("code"), int)
+                    and body["code"] < 0
+                ):
+                    raise self._parse_error(resp.status_code, body)
+                # Do not log ``qs``/``full``: even without the final signature the
+                # signed query carries wallet identity and nonce fields.
+                log.debug(
+                    "signed request method=%s path=%s account_id=%s", method, path, account_id
+                )
+                return body
+            except AsterError as exc:
+                if not is_get or attempt + 1 >= max_attempts or not _is_retryable_get_error(exc):
+                    raise
+                delay = self.GET_RETRY_BACKOFF_S[min(attempt, len(self.GET_RETRY_BACKOFF_S) - 1)]
+                log.warning(
+                    "transient signed GET failure; retrying method=%s path=%s account_id=%s "
+                    "attempt=%d/%d code=%s status=%s",
+                    method,
+                    path,
+                    account_id,
+                    attempt + 1,
+                    max_attempts,
+                    exc.code,
+                    exc.http_status,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     # --- public (unsigned) ----------------------------------------------------
 

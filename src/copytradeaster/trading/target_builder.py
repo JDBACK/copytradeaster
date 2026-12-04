@@ -50,6 +50,33 @@ from copytradeaster.trading.planner import (
 log = get_logger(__name__)
 
 LIQUIDATION_MMR_CUSHION = Decimal("0.01")
+ISOLATED_MARGIN_REDUCE_BUFFER_PCT = Decimal("0.02")
+ISOLATED_MARGIN_REDUCE_MIN_CUSHION_USDT = Decimal("0.25")
+ISOLATED_MARGIN_REDUCE_FLOOR_USDT = Decimal("1.00")
+
+
+def isolated_margin_reduce_cushion(
+    initial_margin: Decimal,
+    notional: Decimal,
+    fee_buffer: Decimal,
+) -> Decimal:
+    """Safety cushion added to the isolated margin reduction floor (EX-1).
+
+    Prevents AsterDex ``-4051`` (Isolated balance insufficient) when live mark
+    price drifts adversely or exchange fee/MMR reserves eat into free margin
+    between snapshot read and ``POST /fapi/v3/positionMargin(type=2)``.
+    Uses ``max(1.00, 2% * initial_margin)`` scaled down cleanly for tiny
+    micro-positions (``< 50 USDT`` margin) plus ``notional * fee_buffer``.
+    """
+    if initial_margin <= 0:
+        return Decimal(0)
+    pct_cushion = initial_margin * ISOLATED_MARGIN_REDUCE_BUFFER_PCT
+    min_floor = min(
+        ISOLATED_MARGIN_REDUCE_FLOOR_USDT,
+        max(ISOLATED_MARGIN_REDUCE_MIN_CUSHION_USDT, initial_margin * Decimal("0.05")),
+    )
+    fee_reserve = max(Decimal(0), notional) * max(Decimal(0), fee_buffer)
+    return max(min_floor, pct_cushion) + fee_reserve
 
 
 @dataclass(slots=True)
@@ -1637,13 +1664,17 @@ async def _compute_existing_leg_deposit_share(
                             )
                 elif raw_delta < 0:
                     base_price = max(follower_pos.entry_price, follower_pos.mark_price)
+                    notional = current_abs * base_price if base_price > 0 else Decimal(0)
                     initial_margin = (
-                        current_abs * base_price / Decimal(max(1, follower_pos.leverage))
+                        notional / Decimal(max(1, follower_pos.leverage))
                         if base_price > 0
                         else actual_collateral
                     )
                     unpnl_loss = max(Decimal(0), -follower_pos.unrealized_profit)
-                    safe_floor = initial_margin + unpnl_loss
+                    cushion = isolated_margin_reduce_cushion(
+                        initial_margin, notional, ctx.fee_buffer
+                    )
+                    safe_floor = initial_margin + unpnl_loss + cushion
                     safe_target = max(desired_margin, safe_floor)
                     reducible = floor_to_step(
                         max(Decimal(0), actual_collateral - safe_target),

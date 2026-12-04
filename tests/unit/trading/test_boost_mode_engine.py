@@ -444,7 +444,8 @@ async def test_isolated_margin_topup_and_safe_reduction_end_to_end(tmp_path):
         rows = await stack.fake.position_risk("copyc1", "BTCUSDT")
         assert rows[0].isolated_margin == D("300")
 
-        # Leader drops share to 0.10 (100 < 250 initial): clamps reduction at 250 floor
+        # Leader drops share to 0.10 (100 < 250 initial): clamps reduction at buffered floor
+        # (250 initial + 2% = 5.00 + 12,500 * 0.001 fee_buffer = 12.50 -> 267.50) to prevent -4051
         btc_floor = _master_pos(
             "BTCUSDT",
             "1.0",
@@ -458,7 +459,7 @@ async def test_isolated_margin_topup_and_safe_reduction_end_to_end(tmp_path):
         )
         await stack.reconciler.reconcile(m4, reason="margin-floor")
         rows = await stack.fake.position_risk("copyc1", "BTCUSDT")
-        assert rows[0].isolated_margin == D("250")
+        assert rows[0].isolated_margin == D("267.50")
         rep_idle_floor = await stack.reconciler.reconcile(m4, reason="floor-idle")
         assert rep_idle_floor.per_account["copyc1"] == 0
     finally:
@@ -1671,6 +1672,78 @@ async def test_mid_trade_leverage_drop_and_small_account_margin_topup_20261203(t
         assert (await stack.reconciler.reconcile(m_jitter, reason="tiny-jitter")).per_account[
             "copyc1"
         ] == 0
+        assert stack.fake.margin_adjust_log == []
+    finally:
+        await stack.db.close()
+
+
+async def test_ex1_margin_reduce_cushion_prevents_4051_near_floor(tmp_path):
+    """EX-1 regression: isolated margin reduction keeps a safety cushion above
+    initial_margin + unpnl_loss so inter-request mark drift/fees cannot trigger -4051."""
+    from copytradeaster.trading.target_builder import isolated_margin_reduce_cushion
+
+    # Pure cushion scaling across micro, small, real Testnet, and larger positions
+    assert isolated_margin_reduce_cushion(D("5"), D("50"), D("0.001")) == D("0.30")
+    assert isolated_margin_reduce_cushion(D("20"), D("400"), D("0.001")) == D("1.40")
+    assert isolated_margin_reduce_cushion(D("94.19"), D("5651.40"), D("0.001")) == D("7.5352")
+    assert isolated_margin_reduce_cushion(D("250"), D("12500"), D("0.001")) == D("17.50")
+
+    # End-to-end repro of Testnet kick_day14_12h BTCUSDT:SHORT near-floor reduction
+    stack = await _build_boost_stack(tmp_path, balance="1000")
+    stack.fake.symbol_prices["BTCUSDT"] = D("51845")
+    try:
+        leg_open = _master_pos(
+            "BTCUSDT",
+            "-0.109",
+            entry="51845",
+            mark="51845",
+            leverage=60,
+            pos_side=PosSide.SHORT,
+            isolated_margin="94.19",
+            deposit_share="0.0942",
+        )
+        await stack.trades.open_trade("BTCUSDT", "SHORT", None, direction=-1)
+        m_open = MasterState(
+            available_usdt=D("905.81"), equity_usdt=D("1000"), positions={leg_open.key: leg_open}
+        )
+        await stack.reconciler.reconcile(m_open, reason="ex1-open")
+
+        # Top up isolated margin by +9.81 USDT (to ~104 USDT wallet)
+        leg_topup = _master_pos(
+            "BTCUSDT",
+            "-0.109",
+            entry="51845",
+            mark="51845",
+            leverage=60,
+            pos_side=PosSide.SHORT,
+            isolated_margin="104.00",
+            deposit_share="0.1040",
+        )
+        m_topup = MasterState(
+            available_usdt=D("896.00"), equity_usdt=D("1000"), positions={leg_topup.key: leg_topup}
+        )
+        await stack.reconciler.reconcile(m_topup, reason="ex1-topup")
+        stack.fake.margin_adjust_log.clear()
+
+        # Price moves against SHORT (uPnL loss = 2.82 USDT) while leader lowers share
+        # toward initial margin: buffered floor (~104.54) > wallet (~104.00) -> 0 unsafe type=2!
+        stack.fake.symbol_prices["BTCUSDT"] = D("51871")
+        stack.fake.unrealized_profits[("copyc1", "BTCUSDT:SHORT")] = D("-2.82")
+        leg_drop = _master_pos(
+            "BTCUSDT",
+            "-0.109",
+            entry="51845",
+            mark="51871",
+            leverage=60,
+            pos_side=PosSide.SHORT,
+            isolated_margin="94.19",
+            deposit_share="0.0942",
+        )
+        m_drop = MasterState(
+            available_usdt=D("905.81"), equity_usdt=D("1000"), positions={leg_drop.key: leg_drop}
+        )
+        rep = await stack.reconciler.reconcile(m_drop, reason="ex1-near-floor-reduce")
+        assert rep.per_account["copyc1"] == 0
         assert stack.fake.margin_adjust_log == []
     finally:
         await stack.db.close()
