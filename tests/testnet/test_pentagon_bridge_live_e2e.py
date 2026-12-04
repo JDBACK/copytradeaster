@@ -203,6 +203,7 @@ async def _ensure_provisioned_follower_db(base_cfg: Settings) -> tuple[Path, str
         )
         assert spec is not None and spec.loader is not None
         prov = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = prov
         spec.loader.exec_module(prov)
         args = prov._parser().parse_args(
             [
@@ -1026,6 +1027,15 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
         )
         assert await _find_pos(audit, fid, "BTCUSDT", PosSide.LONG) is None
 
+        # Restore safe SL distance on leader so the breached-SL reentry-deferral guard
+        # never races Testnet mark jitter, while confirming moving SL does NOT auto-reenter!
+        mark_reenter = await _fetch_live_mark(pub_http, "BTCUSDT")
+        safe_reenter_sl = _round_tick(mark_reenter * D("0.94"), btc_flt.tick_size, down=True)
+        cur_btc_long = cur_btc_long.model_copy(
+            update={"mark_price": float(mark_reenter), "sl_price": float(safe_reenter_sl)}
+        )
+        await push_confirmed([cur_btc_long, btc_short_s4, eth_scaled], position_count=3)
+
         # Reconcile -> observe own-SL close, keep auto re-entry OFF, emit ONE REENTRY_PROMPT!
         await runtime.reconcile_all()
         assert await _find_pos(audit, fid, "BTCUSDT", PosSide.LONG) is None
@@ -1064,16 +1074,6 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
             )
             == 1
         )
-
-        # Restore safe SL distance on leader before operator confirms re-entry
-        # (and confirm moving leader SL does NOT auto-reenter the latched follower!).
-        mark_reenter = await _fetch_live_mark(pub_http, "BTCUSDT")
-        safe_reenter_sl = _round_tick(mark_reenter * D("0.94"), btc_flt.tick_size, down=True)
-        cur_btc_long = cur_btc_long.model_copy(
-            update={"mark_price": float(mark_reenter), "sl_price": float(safe_reenter_sl)}
-        )
-        await push_confirmed([cur_btc_long, btc_short_s4, eth_scaled], position_count=3)
-        assert await _find_pos(audit, fid, "BTCUSDT", PosSide.LONG) is None
 
         # Operator clicks one-click Confirm Re-Entry -> immediate live re-entry on Testnet!
         decision = await service.confirm_reentry(OWNER_TG_ID, prompt.token)
@@ -1145,15 +1145,20 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
         await app.reconciler.reconcile(stale_snap, reason="s8-stale-block-check")
         assert await _find_pos(audit, fid, "XAUUSDT", PosSide.LONG) is None
 
-        # Resume heartbeat with fresh publisher -> bridge recovers READY!
+        # Restart publisher (new epoch): heartbeat alone MUST stay fail-closed until full
+        # master-state resync arrives (Wave 1-5 epoch-mismatch resync guard), then recover READY.
+        active_tracker = tracker
         publisher = SignalBridgePublisher(
             base_url=app.bridge_server.base_url,
             token=BRIDGE_TOKEN,
             heartbeat_seconds=1.5,
             timeout_seconds=10.0,
-            state_provider=lambda: (True, len(tracker.active_positions)),
+            state_provider=lambda: (True, len(active_tracker.active_positions)),
         )
         await publisher.start()
+        await asyncio.sleep(1.8)
+        assert app.ready is False and app._master_entry_admitted() is False
+        await push_confirmed([cur_btc_long, btc_short_s4, eth_scaled], position_count=3)
         rec_deadline = time.monotonic() + 10.0
         while time.monotonic() < rec_deadline:
             if app.ready and app._master_entry_admitted():
@@ -1171,6 +1176,7 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
         slice_indices = (40, 41, 42, 43, 44, 48, 49)
         live_btc_anchor = await _fetch_live_mark(pub_http, "BTCUSDT")
         replay_tracker = PositionTracker(confirm_frames=2)
+        active_tracker = replay_tracker
 
         def _remap_snapshot_to_live(raw_item: dict[str, Any], live_mark: D):
             snap_dict = dict(raw_item.get("snapshot") or {})
@@ -1233,10 +1239,12 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
             await app.wait_master_deltas(timeout_s=60.0)
             await app.executor.wait_until_idle(fid)
             if idx == 41:
-                p41 = await _find_pos(audit, fid, "BTCUSDT", PosSide.SHORT)
-                assert p41 is not None and p41.position_amt < 0
-                assert p41.leverage == 50
-                slice_opened_qty = p41.position_amt
+                assert await _find_pos(audit, fid, "BTCUSDT", PosSide.SHORT) is None
+            elif idx == 42:
+                p42 = await _find_pos(audit, fid, "BTCUSDT", PosSide.SHORT)
+                assert p42 is not None and p42.position_amt < 0
+                assert p42.leverage == 50
+                slice_opened_qty = p42.position_amt
             elif idx == 43:
                 tps_43 = await _leg_orders(
                     audit, fid, "BTCUSDT", PosSide.SHORT, "TAKE_PROFIT_MARKET"
@@ -1247,6 +1255,7 @@ async def test_pentagon_signal_bridge_full_live_e2e(tmp_path: Path) -> None:
         assert slice_opened_qty < 0 and slice_tp_attached is True
         # After idx 48 & 49 (2-frame confirmed NO_POSITIONS close), follower MUST be 100% FLAT!
         await _assert_all_flat(audit, fid)
+        active_tracker = tracker
 
         # =====================================================================
         # SCENARIO 9: Mid-Profit Hedge Mode 1:1 Join & Liquidation Parity
