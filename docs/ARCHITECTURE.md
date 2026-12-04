@@ -67,7 +67,7 @@ The signer nonce is persisted in SQLite (`NonceStore.next_nonce`) BEFORE sending
 
 Downstream Signal Bridge v1 master ingestion (`CT_MASTER_SOURCE=signal_bridge`):
 
-- `protocol.py` and `server.py`: Signal Bridge v1 wire contracts (`POST /bridge/v1/state`, `POST /bridge/v1/heartbeat`, `GET /bridge/v1/health`) with constant-time bearer auth on loopback;
+- `protocol.py` and `server.py`: Signal Bridge v1 wire contracts (`POST /bridge/v1/master-state`, `POST /bridge/v1/heartbeat`, `GET /bridge/v1/follower-snapshot`, `GET /bridge/v1/health`) with constant-time bearer auth on loopback;
 - `source.py`, `heartbeat.py`, `projection.py`, `aliases.py`, and `runtime.py`: `SignalBridgeSource` monotonic `seq` reception, heartbeat staleness gating (`bridge_stale`), `copy_trades` episode syncing, symbol alias divisor/venue sanity guards with latched ratios, and `App` lifecycle wiring.
 
 ### `risk/`

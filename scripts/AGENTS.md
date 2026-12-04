@@ -26,7 +26,7 @@ Map of `scripts/`: operational launchers, testnet operators, load/soak runners, 
 | `hybrid_load_test.py` | Hybrid REAL + SHADOW campaign over shared core on a cloned DB (`0600`, flat pre-check, cleanup in `finally`, healed-vs-unhealed journal audit). | `uv run python scripts/hybrid_load_test.py --symbol SOLUSDT --followers 30 --cycles 100 --max-followers 30` |
 | `testnet_soak.py` | Multi-follower REAL testnet soak with forced listenKey reconnect, graceful restart, and real `SIGKILL` recovery. Requires both `CT_TESTNET=1` and `CT_SOAK=1`. | `CT_TESTNET=1 CT_SOAK=1 uv run python scripts/testnet_soak.py --symbol SOLUSDT --cycles 6 --max-followers 10` |
 | `provision_scale_testnet.py` | Provisions 25 to 30 funded REAL testnet followers (`approveAgent` + `faucet/claim` + HEDGE normalization) into an isolated `0600` DB with zero `wallet*.txt` output. | `uv run python scripts/provision_scale_testnet.py --db data/scale-30real.sqlite3 --count 28` |
-| `run_mainnet_pentagon_e2e.py` | Controlled Signal Bridge mainnet E2E harness (S0-S10) gated behind `CT_RUN_REAL_MAINNET_E2E=YES_REAL_MONEY`, `--confirm-real-mainnet`, tiny notional/equity caps, and flat pre/post assertions. Never run without explicit authorization. | `CT_RUN_REAL_MAINNET_E2E=YES_REAL_MONEY uv run python scripts/run_mainnet_pentagon_e2e.py --confirm-real-mainnet` |
+| `run_mainnet_pentagon_e2e.py` | Controlled Signal Bridge mainnet E2E harness (S0-S10) gated behind `CT_RUN_REAL_MAINNET_E2E=YES_REAL_MONEY`, pinned agent/0600 credential checks, tiny notional/equity caps, and flat pre/post assertions. Never run without explicit authorization. | `CT_RUN_REAL_MAINNET_E2E=YES_REAL_MONEY uv run python scripts/run_mainnet_pentagon_e2e.py` |
 
 ## Repo and cluster checks (read-only)
 

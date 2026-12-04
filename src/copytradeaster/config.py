@@ -270,6 +270,8 @@ class Settings(BaseSettings):
                 "CT_SYMBOL_WHITELIST must not be empty",
             ),
             (self.telegram_outbox_poll_interval_s > 0, "CT_TELEGRAM_OUTBOX_POLL_INTERVAL_S"),
+            (self.auto_reentry_max_attempts_per_episode >= 0, "CT_AUTO_REENTRY_MAX_ATTEMPTS >= 0"),
+            (self.auto_reentry_cooldown_s >= 0, "CT_AUTO_REENTRY_COOLDOWN_S must be non-negative"),
             (self.log_backup_count >= 0, "CT_LOG_BACKUP_COUNT must be non-negative"),
             (
                 not self.testnet_ip_whitelist_override or self.is_testnet,
