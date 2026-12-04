@@ -1,142 +1,57 @@
-# Политика ручного закрытия позиции follower
+# Политика внешнего закрытия позиции follower
 
-Статус: **IMPLEMENTED / upgrade continuity OFFLINE VERIFIED; current live smoke ASTER TESTNET VERIFIED**
-Дата решения и реализации: **2026-09-12**
+Статус: реализовано и подтверждено offline и signed Aster Testnet (дата решения: 2026-09-12, upgrade continuity закрыта 2026-09-13).
 
-## Коротко
+## Продуктовое правило
 
-Если follower сам закрыл позицию, пока master всё ещё держит эту сделку, движок
-не должен переоткрывать позицию этого follower. Закрытие считается отказом от
-текущего master episode; повторный вход возможен только после новой master-сделки
-или явного re-arm.
+Если follower закрыл свою позицию вне движка (вручную, по ликвидации или ADL), пока master удерживает текущий торговый эпизод, движок фиксирует отказ от этого эпизода и не переоткрывает позицию автоматически.
 
-## Сценарий
+После такого перехода движок обязан:
 
-Master открыл позицию, и она была скопирована на несколько follower-аккаунтов.
-Один follower заходит в Aster и сам закрывает свою позицию, пока master всё ещё
-держит ту же сделку. Причина закрытия не важна: это может быть фиксация прибыли
-или эмоциональное закрытие убытка.
+1. оставить затронутую ногу конкретного follower во flat;
+2. запретить автоматический `MARKET_OPEN` в рамках того же master `trade_id`;
+3. сохранять запрет через периодические сверки и рестарт процесса;
+4. при ручном повторном открытии follower в том же эпизоде закрыть этот объём (`zero-target`) и отменить оставшиеся bot-owned Stop/TP без снятия блокировки;
+5. разрешить новый вход только после открытия нового master эпизода (`copy_trades.trade_id`) или отдельного подтверждённого re-arm.
 
-Правило относится к конкретному follower, символу и направлению позиции. Остальные
-followers продолжают копирование без изменений.
+Правило применяется независимо от знака P&L и изолировано по `(account_id, symbol, position_side, episode_trade_id)`. Остальные followers и другие символы продолжают работу без изменений.
 
-## Подтверждённое прежнее поведение
+## Разделение причин перехода во flat
 
-До этой реализации authoritative follower snapshot видел только факт, что позиция стала flat.
-При активном master это трактуется как расхождение `actual != target`, поэтому:
+Движок не смешивает четыре разных источника flat-состояния:
 
-- на следующем событии master или периодической authoritative-сверке движок может
-  снова отправить `MARKET_OPEN` для этого follower;
-- стандартный интервал периодической сверки — `reconcile_interval_s = 15` секунд;
-- размер новой позиции пересчитывается по текущему балансу, цене, Stop и risk policy,
-  поэтому он не обязан совпасть с прежним;
-- после входа движок снова приводит защитные Stop/TP к целевому состоянию.
+1. **Подтверждённое закрытие движка**: новая `CONFIRMED` команда `MARKET_CLOSE` того же эпизода, чей сохранённый биржевой `executed_qty` (миграция `61`) покрывает предыдущий authoritative `qty`. Запрошенный объём и ответ `-2022 already flat` (`executed_qty = 0`) доказательством не считаются.
+2. **Собственный защитный ордер движка**: linked bot-owned Stop или TP, подтверждённый биржей как `FILLED`, записывает durable маркер `own_protective_filled` (миграция `61`) для текущего эпизода. Повторный вход в том же эпизоде остаётся заблокированным, при этом внешний latch не ставится.
+3. **Намеренный dust-flat**: пропорциональное сокращение ниже `stepSize` сохраняет отдельный sticky-маркер `sync_basis.zero_target` (миграция `12`), не смешиваясь с внешним закрытием.
+4. **Внешнее или недоказанное закрытие (`EXTERNAL_OR_UNKNOWN`)**: любой полный authoritative переход `non-zero` во `flat` без одного из доказательств выше защёлкивает `external_close_blocked = 1`.
 
-Прежнее поведение было подтверждено зелёной offline-регрессией
-`tests/integration/test_end_to_end_fake.py::TestDustReductionNoReentry::test_manual_close_with_nonzero_target_still_recovers`:
-тест прямо требовал восстановить вручную закрытую позицию. После изменения
-контракта этот исторический тест удалён и заменён обратной регрессией
-`test_manual_close_blocks_reentry_until_new_episode_and_after_restart`.
+## Реализация в коде и схеме БД
 
-Закрытие через собственный подтверждённый Stop/TP движка имеет отдельный
-durable `OWN_PROTECTIVE_FILLED` guard и не переоткрывает позицию до новой master-сделки.
-Dust-flat, намеренно созданный пропорциональным сокращением, также имеет отдельный
-sticky-маркер. Эти случаи нельзя смешивать с ручным закрытием follower.
+- **Миграция `60`** (`src/copytradeaster/storage/migrations.py`): добавляет в `sync_basis` поля `episode_trade_id`, `last_observed_qty`, `last_engine_close_key`, `external_close_blocked` и `external_close_reason`.
+- **Миграция `61`**: добавляет `execution_commands.executed_qty` и `sync_basis.own_protective_filled`.
+- **Миграция `62` (upgrade continuity)**: для активных эпизодов, обновлённых со старых версий (`60` или `61`), где уже наблюдался flat при наличии linked Stop/TP без сохранённого доказательства `FILLED`, ставит карантин `external_close_reason = 'UPGRADE_FLAT_CAUSE_UNKNOWN'`. Карантин не объявляет fill доказанным, переживает сбой следующего `query_order` и снимается новым master `trade_id`.
+- **Наблюдение и защита от шума** (`trading/external_close.py`, `trading/coordinator.py`): observation обновляется только после полного authoritative REST snapshot (`balance`, `positionRisk`, `openOrders`). Ошибка любого REST-запроса не создаёт ложный переход; Mini App private stream в классификации не участвует.
+- **Граница эпизода и уведомления**: `CopyTradeRepo.open_trade()` сбрасывает latch только при новом master `trade_id`; `SyncBasisRepo.rearm_external_close()` держит persistence-шов для будущего подтверждаемого re-arm. Причина пропуска `EXTERNAL_FOLLOWER_CLOSE` формирует понятную карточку уведомления.
 
-Follower private stream Mini App обновляет presentation snapshot и не является
-торговым разрешением на повторный вход. Обнаружение расхождения выполняется через
-authoritative reconciliation.
+## Матрица инвариантов (покрыто тестами)
 
-## Действующее product-правило
-
-Ручное или иное внешнее полное закрытие follower при ещё активном master считается
-явным отказом follower от текущей master-сделки, а не обычным drift для ремонта.
-
-После такого закрытия движок должен:
-
-1. оставить конкретного follower flat;
-2. не выполнять автоматический повторный вход в рамках того же master episode;
-3. сохранить этот запрет после периодических сверок и рестарта процесса;
-4. разрешить повторный вход только после новой master-сделки или явного
-   подтверждённого re-arm для этого follower.
-
-P&L закрытия — положительный, отрицательный или нулевой — не меняет правило.
-Новая master-сделка означает новый episode, а не просто очередную проверку того же
-самого открытого master-положения.
-
-## Реализация
-
-- Migration #60 расширяет `sync_basis` полями `episode_trade_id`,
-  `last_observed_qty`, `last_engine_close_key`, `external_close_blocked` и
-  `external_close_reason`. Маркер тем самым привязан к account/symbol/position side
-  и точному `copy_trades.trade_id`, переживает restart и не смешивается с dust.
-- Coordinator обновляет observation только после полного follower snapshot
-  (`balance + openOrders + positionRisk`). Ошибка любого REST-read не создаёт
-  переход и не меняет маркер; private stream/UI не участвуют в решении.
-- При `non-zero → flat` journal-cursor отличает новую подтверждённую
-  `MARKET_CLOSE` движка, но доказательством служит только сохранённый в journal
-  фактически исполненный биржей `executed_qty` (migration #61), покрывающий
-  предыдущий authoritative qty. Запрошенная quantity, `-2022 already flat`
-  (исполнение `0`) и один лишь position-delta без order provenance не считаются
-  доказательством. Для linked bot-owned Stop/TP подтверждённый `FILLED`
-  сохраняется отдельным episode-bound маркером `own_protective_filled` (#61).
-  Если ни одна причина не доказана, безопасная
-  классификация — `EXTERNAL_OR_UNKNOWN`, без re-entry.
-- Migration #62 отдельно обрабатывает upgrade с `e6f0d0f`/версий #60–#61:
-  старый процесс не сохранял успешный результат `query_order(...)=FILLED`.
-  Для active episode с наблюдённым flat, linked bot-owned Stop/TP и без
-  dust/external/new-proof маркера миграция ставит
-  `external_close_reason=UPGRADE_FLAT_CAUSE_UNKNOWN`. Это карантин неизвестной
-  причины, **не** утверждение о фактическом protective fill. Он сохраняется при
-  ошибке следующего `query_order` и снимается только новым master `trade_id`
-  (или отдельно подтверждённым re-arm). Возможна консервативная блокировка
-  старого flat, который был вызван иной причиной: прежняя SQLite не позволяет
-  достоверно восстановить источник закрытия.
-- Блокированная нога получает zero-target и при flat, и после ручного
-  same-episode reopen: открытый объём закрывается, оставшиеся bot-owned Stop/TP
-  отменяются, но latch не снимается ни исполнением, ни очередным reconcile.
-- `CopyTradeRepo.open_trade()` сбрасывает старый latch и observation baseline
-  только на границе нового master episode. `SyncBasisRepo.rearm_external_close()`
-  предоставляет persistence-seam для будущего отдельно подтверждаемого re-arm.
-- Skip `EXTERNAL_FOLLOWER_CLOSE` создаёт понятное уведомление: позиция закрыта вне
-  копитрейдинга, повторный вход отключён до следующей сделки master.
-- Executor теперь сохраняет в journal per-action `trade_id`, который уже входил
-  в command identity; ранее coordinator-планы ошибочно записывали nullable
-  `plan.trade_id`, поэтому engine-close нельзя было надёжно связать с episode.
-
-## Минимальная acceptance-матрица
-
-| Сценарий | Результат / evidence |
+| Сценарий | Требуемое поведение |
 |---|---|
-| Ручное закрытие follower независимо от P&L | PASS offline + REAL Testnet: follower остаётся flat; P&L не является входом классификатора |
-| Ручной reopen в том же episode | PASS offline + REAL Testnet: latch закрывает ненулевой объём и не ставит новый Stop |
-| Очередное событие master по другому символу | PASS offline: latch сохраняется, нового `MARKET_OPEN` нет |
-| Периодическая authoritative-сверка | PASS offline + REAL Testnet: несколько reconcile оставляют follower flat |
-| Пересборка ядра на той же SQLite | PASS offline + REAL Testnet: новый Coordinator восстанавливает latch; полный App/process restart этим тестом не доказан |
-| Master закрыл старую и открыл новую сделку | PASS offline + REAL Testnet: новый `trade_id` снимает старый запрет, вход проходит обычные gates |
-| Явный re-arm в том же episode | Persistence-seam покрыт unit; публичный подтверждаемый UI/CLI action ещё не выставлен |
-| Сработал собственный Stop/TP движка | PASS offline: durable `OWN_PROTECTIVE_FILLED` переживает следующую ошибку `query_order`; external latch не ставится |
-| Upgrade старого flat с linked Stop/TP (#60/#61 → #62) | PASS offline: неизвестная причина карантинируется, следующий `query_order` может отказать без re-entry; новая master-сделка снимает блок |
-| Engine dust-close | PASS offline: `zero_target` ставится, external latch не ставится |
-| Нулевой/частичный engine-close при полном requested qty | PASS offline: фактический `executed_qty` не маскирует внешний переход в flat |
-| Временная ошибка чтения follower | PASS offline: неполный snapshot не ставит marker; следующий полный read фиксирует переход |
+| Ручное закрытие follower (прибыль, убыток или ноль) | Latch фиксируется, повторного `MARKET_OPEN` нет |
+| Ручной reopen в том же эпизоде | Нога получает zero-target, открытый объём закрывается, latch сохраняется |
+| События master по другому символу или периодический reconcile | Заблокированная нога остаётся flat |
+| Пересборка `Coordinator`/`Executor` на той же SQLite | Latch восстанавливается из `sync_basis` |
+| Закрытие старой и открытие новой сделки master | Новый `trade_id` снимает latch, вход проходит обычные gates |
+| Срабатывание собственного Stop или TP движка | Сохраняется durable `own_protective_filled`, переживает ошибку `query_order` |
+| Upgrade со старого flat с linked Stop/TP (`#60`/`#61` к `#62`) | Ставится карантин `UPGRADE_FLAT_CAUSE_UNKNOWN` до нового `trade_id` |
+| Engine dust-close | Ставится `zero_target`, внешний latch не ставится |
+| Частичный или нулевой `MARKET_CLOSE` (`-2022`) | Не маскирует внешний переход во flat |
+| Временный сбой REST-чтения follower | Неполный снимок не изменяет observation |
 
-Основная offline-регрессия:
-`tests/integration/test_end_to_end_fake.py::TestDustReductionNoReentry::test_manual_close_blocks_reentry_until_new_episode_and_after_restart`.
-Подписанный сценарий:
-`tests/testnet/test_one_way_engine_e2e.py::test_external_follower_close_stays_flat_until_next_master_episode`.
-Эксклюзивный Aster Testnet rerun 2026-09-12: **PASS за 68.86s**, включая direct
-reduce-only close follower, restart Coordinator, реальную новую master episode и
-финальный signed audit `main/copyc1 = flat + zero open orders`.
-Повторный эксклюзивный прогон после финального аудита (вместе с margin-mode
-сценарием) также прошёл: оба live-теста **2 passed за 173.23s**; bot после
-`SIGCONT` снова достиг `READY`.
+Основные регрессии: `tests/integration/test_end_to_end_fake.py` (`test_manual_close_blocks_reentry_until_new_episode_and_after_restart`) и signed Testnet `tests/testnet/test_one_way_engine_e2e.py` (`test_external_follower_close_stays_flat_until_next_master_episode`).
 
-## Остаточное ограничение
+## Остаточные границы
 
-Пользовательского same-episode re-arm пока нет в Telegram/Mini App/CLI. До появления
-отдельного подтверждаемого control-plane action нормальный путь — ждать следующую
-master-сделку. Liquidation/ADL безопасно попадают в `EXTERNAL_OR_UNKNOWN` и не
-переоткрываются, но отдельная user-facing классификация этих причин не реализована.
-Полный `App`/OS-process restart остаётся отдельным P2 proof gap: проверена
-пересборка Coordinator/Executor с той же SQLite, не полная перезагрузка процесса.
+1. Пользовательский подтверждаемый same-episode re-arm пока не выведен в Telegram, Mini App или CLI; штатный путь остаётся ожидание следующей сделки мастера.
+2. Ликвидация и ADL безопасно попадают в `EXTERNAL_OR_UNKNOWN` без переоткрытия, но отдельной пользовательской классификации этих причин нет.
+3. Полный `App`/OS-process restart поверх этого latch остаётся открытым P2 proof gap (проверена пересборка `Coordinator`/`Executor` на общей SQLite).

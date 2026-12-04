@@ -22,6 +22,7 @@ SCAN = [
     ROOT / "tests" / "AGENTS.md",
     ROOT / "scripts" / "AGENTS.md",
     ROOT / "miniapp" / "AGENTS.md",
+    ROOT / "miniapp" / "README.md",
 ]
 
 
