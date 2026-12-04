@@ -63,6 +63,13 @@ The signer nonce is persisted in SQLite (`NonceStore.next_nonce`) BEFORE sending
 
 `master/projector.py` (`MasterProjector`) and `master/events.py` normalize `UserStream` events, manage `copy_trades` episodes, and emit deltas to `DeltaDispatcher`. On live Aster, `ACCOUNT_UPDATE` can arrive ~7 ms before `ORDER_TRADE_UPDATE(x=TRADE)` with the same `E`; this lead is isolated in `_au_drift` and self-heals in `_apply_fill` without losing `dirty_symbols` during brownouts.
 
+### `bridge/`
+
+Downstream Signal Bridge v1 master ingestion (`CT_MASTER_SOURCE=signal_bridge`):
+
+- `protocol.py` and `server.py`: Signal Bridge v1 wire contracts (`POST /bridge/v1/state`, `POST /bridge/v1/heartbeat`, `GET /bridge/v1/health`) with constant-time bearer auth on loopback;
+- `source.py`, `heartbeat.py`, `projection.py`, `aliases.py`, and `runtime.py`: `SignalBridgeSource` monotonic `seq` reception, heartbeat staleness gating (`bridge_stale`), `copy_trades` episode syncing, symbol alias divisor/venue sanity guards with latched ratios, and `App` lifecycle wiring.
+
 ### `risk/`
 
 Pure I/O-free risk math (`engine.py`, `account_budget.py`):
@@ -82,7 +89,7 @@ Leverage governs margin and liquidation distance but does not change monetary ri
 
 Execution core:
 
-- `coordinator.py`, `coordinator_gates.py`, `coordinator_notify.py`, `snapshot_reader.py`, `target_builder.py`, `target_guards.py`, `external_close.py`, `post_execution.py`: recomputes affected followers; snapshots read `positionRisk` first and then scoped `openOrders` (cutting weight from 50w to 11-14w), and `degraded` clears only on a full sweep;
+- `coordinator.py`, `coordinator_gates.py`, `coordinator_margin.py`, `coordinator_notify.py`, `coordinator_reentry.py`, `snapshot_reader.py`, `target_builder.py`, `target_existing.py`, `target_deposit_share.py`, `target_deposit_share_existing.py`, `target_guards.py`, `external_close.py`, `external_close_provenance.py`, `post_execution.py`: recomputes affected followers (including 1:1 `deposit_share` sizing, isolated-margin EX-1 parity/cushion, external-close provenance, and re-entry/auto-reentry flows); snapshots read `positionRisk` first and then scoped `openOrders` (cutting weight from 50w to 11-14w), and `degraded` clears only on a full sweep;
 - `planner.py`: pure diff of actual vs target into a minimal DAG (`ExecutionPlan`);
 - `executor.py`, `executor_orders.py`, `recovery.py`, `recovery_boot.py`: durable journal execution, action dispatch, and unified `UNKNOWN` resolver for runtime and boot;
 - `reconciler.py`, `sweep.py`: full periodic reconciliation sweep;
@@ -103,7 +110,7 @@ SQLite WAL (`busy_timeout=30000`, `PRAGMA synchronous=FULL`, `0700`/`0600` permi
 
 - `migrations.py`: 66 migrations (0-based indices `0..65`, with downstream migration `65` adding `reentry_prompts` and `sync_basis` reentry columns) and allowlist `ALLOWED_PRAGMA_TABLES` (re-exported as `_ALLOWED_PRAGMA_TABLES` in `database.py`);
 - `database.py`: async context manager `Database` and `Database.write_lock`;
-- `repositories.py` (facade) over `accounts.py`, `trading_repos.py`, `sync_basis_repo.py`, `telegram_users_repo.py`, `outbox_repo.py`, `onboarding_repos.py`, `telegram_repos.py`, `history.py`, `history_coverage.py`, `episodes.py`, `episode_allocations.py`, `events.py`, `sql_helpers.py`.
+- `repositories.py` (facade) over `accounts.py`, `trading_repos.py`, `sync_basis_repo.py`, `reentry_repo.py`, `telegram_users_repo.py`, `outbox_repo.py`, `onboarding_repos.py`, `telegram_repos.py`, `history.py`, `history_coverage.py`, `episodes.py`, `episode_allocations.py`, `events.py`, `sql_helpers.py`.
 
 ### `credentials/`
 
